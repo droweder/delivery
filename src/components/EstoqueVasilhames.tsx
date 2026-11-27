@@ -1,6 +1,6 @@
 import React, { useState, useEffect } from 'react';
 import { MovimentacaoEstoque, Produto, TipoMovimentacaoEstoque, Usuario } from '../types';
-import { formatarMoeda, formatarDataHora } from '../lib/thermalPrinter';
+import { formatarMoeda, formatarDataHora, imprimirReciboDevolucaoCasco } from '../lib/thermalPrinter';
 import {
   Layers,
   Flame,
@@ -77,6 +77,7 @@ export const EstoqueVasilhames: React.FC<Props> = ({
   const [pendenciaSelecionada, setPendenciaSelecionada] = useState<any | null>(null);
   const [qtdLiquidar, setQtdLiquidar] = useState(1);
   const [motivoLiquidar, setMotivoLiquidar] = useState('');
+  const [imprimirReciboCasco, setImprimirReciboCasco] = useState(true);
   const [salvandoLiquidacao, setSalvandoLiquidacao] = useState(false);
 
   // Form State para Novo Ajuste / Entrada
@@ -157,6 +158,16 @@ export const EstoqueVasilhames: React.FC<Props> = ({
       });
 
       if (res.ok) {
+        const snapshot = {
+          clienteNome: pendenciaSelecionada.clienteNome,
+          telefone: pendenciaSelecionada.telefone,
+          tipoVasilhame: pendenciaSelecionada.tipoVasilhame,
+          quantidadeDevolvida: qtdLiquidar,
+          pendenteAnterior: Number(pendenciaSelecionada.quantidadePendente || 0),
+          pendenteAtual: Math.max(0, Number(pendenciaSelecionada.quantidadePendente || 0) - qtdLiquidar),
+          motivo: motivoLiquidar || 'Devolução física de casco na base / portaria',
+          operador: usuarioLogado?.nome || 'Operador de Base',
+        };
         setModalLiquidarAberto(false);
         setPendenciaSelecionada(null);
         setMotivoLiquidar('');
@@ -164,6 +175,9 @@ export const EstoqueVasilhames: React.FC<Props> = ({
         await carregarBalanco();
         await carregarMovimentacoes();
         await carregarPendencias();
+        if (imprimirReciboCasco) {
+          imprimirReciboDevolucaoCasco(snapshot);
+        }
       }
     } catch (err) {
       console.error('Erro ao liquidar pendência:', err);
@@ -977,6 +991,16 @@ export const EstoqueVasilhames: React.FC<Props> = ({
                   className="w-full p-2 rounded-lg border border-slate-300 bg-white"
                 />
               </div>
+
+              <label className="flex items-center gap-2 text-xs font-semibold text-slate-700 cursor-pointer select-none">
+                <input
+                  type="checkbox"
+                  checked={imprimirReciboCasco}
+                  onChange={(e) => setImprimirReciboCasco(e.target.checked)}
+                  className="rounded border-slate-300 text-emerald-600 focus:ring-emerald-500"
+                />
+                <span>🖨️ Imprimir comprovante térmico de devolução do casco</span>
+              </label>
 
               <div className="pt-2 flex items-center justify-end gap-2">
                 <button

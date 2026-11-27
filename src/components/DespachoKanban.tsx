@@ -58,7 +58,13 @@ export const DespachoKanban: React.FC<Props> = ({
   onPedidoAtualizado = () => {},
 }) => {
   const [selecionados, setSelecionados] = useState<string[]>([]);
-  const [entregadorDestino, setEntregadorDestino] = useState<string>(entregadores[0]?.id || 'e1');
+  const [entregadorDestino, setEntregadorDestino] = useState<string>(entregadores[0]?.id || '');
+
+  React.useEffect(() => {
+    if ((!entregadorDestino || !entregadores.some((e) => e.id === entregadorDestino)) && entregadores.length > 0) {
+      setEntregadorDestino(entregadores[0].id);
+    }
+  }, [entregadores, entregadorDestino]);
   const [despachando, setDespachando] = useState(false);
   const [filtroEntregador, setFiltroEntregador] = useState<string>('TODOS');
   const [alertaPushEnviado, setAlertaPushEnviado] = useState<string | null>(null);
@@ -78,7 +84,11 @@ export const DespachoKanban: React.FC<Props> = ({
       const res = await fetch('/api/entregador/devolver-pedido', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ pedidoId: pedido.id, motivo }),
+        body: JSON.stringify({
+          pedidoId: pedido.id,
+          entregadorId: pedido.entregadorId,
+          motivoDevolucao: motivo,
+        }),
       });
       if (!res.ok) {
         const err = await res.json().catch(() => ({}));

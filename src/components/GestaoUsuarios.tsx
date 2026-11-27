@@ -28,6 +28,8 @@ import {
   Filter,
   Check,
   AlertCircle,
+  Eye,
+  EyeOff,
 } from 'lucide-react';
 import { ModuloHeader } from './ModuloHeader';
 import { MainTab } from './Navbar';
@@ -149,7 +151,7 @@ const LISTA_PERMISSOES_DETALHADAS: Array<{
   {
     chave: 'gerenciarUsuarios',
     titulo: 'Gestão de Usuários & Permissões',
-    descricao: 'Criar novos usuários, alterar PINs e definir acessos de cada operador.',
+    descricao: 'Criar novos usuários, alterar senhas e definir acessos de cada operador.',
     categoria: 'Sistema & Cadastros',
   },
   {
@@ -250,6 +252,11 @@ export const GestaoUsuarios: React.FC<Props> = ({
   const [usuarioModal, setUsuarioModal] = useState<Partial<Usuario> | null>(null);
   const [isEditando, setIsEditando] = useState(false);
   const [salvando, setSalvando] = useState(false);
+  const [mostrarSenhaModal, setMostrarSenhaModal] = useState(false);
+  const [modalTrocarSenhaUser, setModalTrocarSenhaUser] = useState<Usuario | null>(null);
+  const [novaSenhaDireta, setNovaSenhaDireta] = useState('');
+  const [confirmarSenhaDireta, setConfirmarSenhaDireta] = useState('');
+  const [trocandoSenha, setTrocandoSenha] = useState(false);
   const [mensagemSucesso, setMensagemSucesso] = useState<string | null>(null);
   const [mensagemErro, setMensagemErro] = useState<string | null>(null);
 
@@ -280,6 +287,7 @@ export const GestaoUsuarios: React.FC<Props> = ({
       cargo: 'Atendente',
       perfil: 'ATENDENTE_PDV',
       ativo: true,
+      senha: '',
       pinAcesso: '',
       permissoes: {
         emitirPedidos: true,
@@ -295,14 +303,50 @@ export const GestaoUsuarios: React.FC<Props> = ({
         importarErp: false,
       },
     });
+    setMostrarSenhaModal(false);
     setIsEditando(false);
     setMensagemErro(null);
   };
 
   const abrirModalEditar = (u: Usuario) => {
-    setUsuarioModal({ ...u, pinAcesso: '', permissoes: { ...u.permissoes } });
+    setUsuarioModal({ ...u, senha: '', pinAcesso: '', permissoes: { ...u.permissoes } });
+    setMostrarSenhaModal(false);
     setIsEditando(true);
     setMensagemErro(null);
+  };
+
+  const handleConfirmarTrocaSenhaDireta = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!modalTrocarSenhaUser) return;
+    if (novaSenhaDireta.trim().length < 4) {
+      alert('A nova senha deve conter pelo menos 4 caracteres.');
+      return;
+    }
+    if (novaSenhaDireta.trim() !== confirmarSenhaDireta.trim()) {
+      alert('As senhas digitadas não conferem.');
+      return;
+    }
+    setTrocandoSenha(true);
+    try {
+      const res = await fetch(`/api/usuarios/${modalTrocarSenhaUser.id}/alterar-senha`, {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ novaSenha: novaSenhaDireta.trim() }),
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        throw new Error(data.error || 'Erro ao alterar senha');
+      }
+      setModalTrocarSenhaUser(null);
+      setNovaSenhaDireta('');
+      setConfirmarSenhaDireta('');
+      setMensagemSucesso(data.mensagem || 'Senha alterada com sucesso!');
+      setTimeout(() => setMensagemSucesso(null), 4000);
+    } catch (err: any) {
+      alert(err?.message || 'Erro ao alterar senha.');
+    } finally {
+      setTrocandoSenha(false);
+    }
   };
 
   const fecharModal = () => {
@@ -418,6 +462,15 @@ export const GestaoUsuarios: React.FC<Props> = ({
       setMensagemErro('Nome e login são campos obrigatórios.');
       return;
     }
+    const senhaInformada = String(usuarioModal.senha || usuarioModal.pinAcesso || '').trim();
+    if (!isEditando && senhaInformada.length < 4) {
+      setMensagemErro('Informe uma senha de acesso com pelo menos 4 caracteres para o novo usuário.');
+      return;
+    }
+    if (isEditando && senhaInformada.length > 0 && senhaInformada.length < 4) {
+      setMensagemErro('Se desejar alterar a senha, informe pelo menos 4 caracteres.');
+      return;
+    }
 
     try {
       setSalvando(true);
@@ -525,7 +578,7 @@ export const GestaoUsuarios: React.FC<Props> = ({
                     <th className="py-2 px-3">Perfil / Nível</th>
                     <th className="py-2 px-3">Cargo / Função</th>
                     <th className="py-2 px-3">Contato</th>
-                    <th className="py-2 px-3 text-center">PIN Acesso</th>
+                    <th className="py-2 px-3 text-center">Senha</th>
                     <th className="py-2 px-3 text-center">Permissões</th>
                     <th className="py-2 px-3 text-center">Status</th>
                     <th className="py-2 px-3 text-right">Ações</th>
@@ -623,12 +676,21 @@ export const GestaoUsuarios: React.FC<Props> = ({
                           )}
                         </td>
 
-                        {/* PIN Acesso */}
+                        {/* Senha */}
                         <td className="py-1.5 px-3 text-center whitespace-nowrap">
-                          <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded-md bg-slate-100 dark:bg-slate-800 text-slate-700 dark:text-slate-300 font-mono text-[10px] font-bold" title="PIN de acesso configurado">
-                            <KeyRound className="w-3 h-3 text-slate-400" />
-                            <span>••••</span>
-                          </span>
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setModalTrocarSenhaUser(u);
+                              setNovaSenhaDireta('');
+                              setConfirmarSenhaDireta('');
+                            }}
+                            className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-slate-100 hover:bg-blue-50 dark:bg-slate-800 dark:hover:bg-blue-950/60 text-slate-700 hover:text-blue-700 dark:text-slate-300 border border-slate-200 dark:border-slate-700 text-[10px] font-bold cursor-pointer transition-colors"
+                            title="Definir ou alterar senha de acesso"
+                          >
+                            <KeyRound className="w-3 h-3 text-blue-500" />
+                            <span>Trocar Senha</span>
+                          </button>
                         </td>
 
                         {/* Permissões */}
@@ -955,19 +1017,34 @@ export const GestaoUsuarios: React.FC<Props> = ({
 
                   <div>
                     <label className="block font-bold text-slate-700 dark:text-slate-300 mb-1 flex items-center justify-between">
-                      <span>PIN Rápido (4 dígitos)</span>
+                      <span>Senha de Acesso {isEditando ? '' : '*'}</span>
                       <span className="text-[10px] text-slate-400">
-                        {isEditando ? 'Deixe em branco para manter o atual' : 'Usado no caixa/móvel'}
+                        {isEditando ? 'Em branco mantém a atual' : 'Mín. 4 caracteres'}
                       </span>
                     </label>
-                    <input
-                      type="password"
-                      maxLength={6}
-                      value={usuarioModal.pinAcesso || ''}
-                      onChange={(e) => setUsuarioModal({ ...usuarioModal, pinAcesso: e.target.value })}
-                      placeholder={isEditando ? '•••• (mantém o atual)' : 'Ex: 4 números'}
-                      className="w-full p-2.5 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 text-slate-900 dark:text-white font-mono focus:outline-hidden focus:border-blue-500"
-                    />
+                    <div className="relative">
+                      <input
+                        type={mostrarSenhaModal ? 'text' : 'password'}
+                        value={usuarioModal.senha ?? ''}
+                        onChange={(e) =>
+                          setUsuarioModal({
+                            ...usuarioModal,
+                            senha: e.target.value,
+                            pinAcesso: e.target.value,
+                          })
+                        }
+                        placeholder={isEditando ? '•••••• (mantém a atual)' : 'Digite a senha de login'}
+                        className="w-full p-2.5 pr-10 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 text-slate-900 dark:text-white font-mono focus:outline-hidden focus:border-blue-500"
+                      />
+                      <button
+                        type="button"
+                        onClick={() => setMostrarSenhaModal(!mostrarSenhaModal)}
+                        className="absolute right-2.5 top-1/2 -translate-y-1/2 text-slate-400 hover:text-slate-600 dark:hover:text-slate-200 cursor-pointer"
+                        title={mostrarSenhaModal ? 'Ocultar senha' : 'Mostrar senha'}
+                      >
+                        {mostrarSenhaModal ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
+                      </button>
+                    </div>
                   </div>
 
                   <div>
@@ -1117,6 +1194,75 @@ export const GestaoUsuarios: React.FC<Props> = ({
                 >
                   <Check className="w-4 h-4" />
                   <span>{salvando ? 'Salvando...' : isEditando ? 'Salvar Alterações' : 'Criar Colaborador'}</span>
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
+
+      {/* Mini-Modal Direto de Troca de Senha */}
+      {modalTrocarSenhaUser && (
+        <div className="fixed inset-0 bg-black/60 backdrop-blur-xs flex items-center justify-center p-4 z-50 animate-fade-in">
+          <div className="bg-[#eaecf0] dark:bg-slate-900 border border-slate-300 dark:border-slate-700 rounded-2xl w-full max-w-sm overflow-hidden shadow-2xl">
+            <div className="px-4 py-3 border-b border-slate-200 dark:border-slate-800 flex items-center justify-between bg-slate-50 dark:bg-slate-800/80">
+              <div className="flex items-center gap-2">
+                <KeyRound className="w-4 h-4 text-blue-600" />
+                <h3 className="font-bold text-xs text-slate-900 dark:text-white">
+                  Alterar Senha — {modalTrocarSenhaUser.nome}
+                </h3>
+              </div>
+              <button
+                type="button"
+                onClick={() => setModalTrocarSenhaUser(null)}
+                className="text-slate-400 hover:text-slate-700 dark:hover:text-white text-sm font-bold"
+              >
+                ✕
+              </button>
+            </div>
+            <form onSubmit={handleConfirmarTrocaSenhaDireta} className="p-4 space-y-3 text-xs">
+              <div>
+                <label className="block font-bold text-slate-700 dark:text-slate-300 mb-1">
+                  Nova Senha (mín. 4 caracteres) *
+                </label>
+                <input
+                  type="password"
+                  required
+                  minLength={4}
+                  value={novaSenhaDireta}
+                  onChange={(e) => setNovaSenhaDireta(e.target.value)}
+                  placeholder="Digite a nova senha"
+                  className="w-full p-2.5 rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 text-slate-900 dark:text-white font-mono"
+                />
+              </div>
+              <div>
+                <label className="block font-bold text-slate-700 dark:text-slate-300 mb-1">
+                  Confirmar Nova Senha *
+                </label>
+                <input
+                  type="password"
+                  required
+                  minLength={4}
+                  value={confirmarSenhaDireta}
+                  onChange={(e) => setConfirmarSenhaDireta(e.target.value)}
+                  placeholder="Repita a nova senha"
+                  className="w-full p-2.5 rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 text-slate-900 dark:text-white font-mono"
+                />
+              </div>
+              <div className="pt-2 border-t border-slate-200 dark:border-slate-800 flex justify-end gap-2">
+                <button
+                  type="button"
+                  onClick={() => setModalTrocarSenhaUser(null)}
+                  className="px-3 py-1.5 rounded-xl bg-slate-200 dark:bg-slate-800 text-slate-700 dark:text-slate-300 font-bold"
+                >
+                  Cancelar
+                </button>
+                <button
+                  type="submit"
+                  disabled={trocandoSenha}
+                  className="px-4 py-1.5 rounded-xl bg-blue-600 hover:bg-blue-700 text-white font-black cursor-pointer disabled:opacity-50"
+                >
+                  {trocandoSenha ? 'Salvando...' : 'Confirmar Nova Senha'}
                 </button>
               </div>
             </form>

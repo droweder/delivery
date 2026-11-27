@@ -23,9 +23,10 @@ interface Props {
   turnos: TurnoEntregador[];
   buscaExterno?: string;
   onAbrirTurno?: () => void;
+  onIrParaAcerto?: () => void;
 }
 
-export const AbaHistoricoJornadas: React.FC<Props> = ({ turnos, buscaExterno, onAbrirTurno }) => {
+export const AbaHistoricoJornadas: React.FC<Props> = ({ turnos, buscaExterno, onAbrirTurno, onIrParaAcerto }) => {
   const [busca, setBusca] = useState('');
   const [filtroStatus, setFiltroStatus] = useState<string>('TODOS');
   const [dataFiltro, setDataFiltro] = useState<string>('');
@@ -286,6 +287,14 @@ export const AbaHistoricoJornadas: React.FC<Props> = ({ turnos, buscaExterno, on
                               </span>
                             )}
                           </div>
+                        ) : onIrParaAcerto ? (
+                          <button
+                            type="button"
+                            onClick={onIrParaAcerto}
+                            className="px-2 py-1 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white font-bold text-[10px] transition-colors cursor-pointer font-sans"
+                          >
+                            Fechar Turno / Caixa ➔
+                          </button>
                         ) : (
                           <span className="text-slate-400 italic text-xs">Aberto</span>
                         )}

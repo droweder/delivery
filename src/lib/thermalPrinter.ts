@@ -1,4 +1,20 @@
-import { Pedido } from '../types';
+import { Empresa, Pedido } from '../types';
+
+function getEmpresaHeaderInfo(empresa?: Empresa | null): { nome: string; telefone: string; cidadeUf: string } {
+  let emp = empresa;
+  if (!emp && typeof window !== 'undefined') {
+    try {
+      const salvo = localStorage.getItem('delivery_auth_empresa');
+      if (salvo) emp = JSON.parse(salvo);
+    } catch {}
+  }
+  const nomeFallback = typeof window !== 'undefined' ? localStorage.getItem('delivery_empresa_nome') : null;
+  return {
+    nome: (emp?.nomeFantasia || nomeFallback || 'DISK ENTREGA & CONVENIÊNCIA').toUpperCase(),
+    telefone: emp?.telefone || '(11) 98765-4321',
+    cidadeUf: emp?.cidade ? `${emp.cidade}${emp.estado ? ` - ${emp.estado}` : ''}` : 'Água Mineral, Gás GLP & Bebidas',
+  };
+}
 
 export function formatarMoeda(valor: number): string {
   return new Intl.NumberFormat('pt-BR', { style: 'currency', currency: 'BRL' }).format(valor);
@@ -16,15 +32,16 @@ export function formatarDataHora(isoString?: string): string {
   });
 }
 
-export function gerarTextoComandaTermica(pedido: Pedido): string {
+export function gerarTextoComandaTermica(pedido: Pedido, empresa?: Empresa | null): string {
   const linha = '========================================';
   const linhaDiv = '----------------------------------------';
+  const infoEmp = getEmpresaHeaderInfo(empresa);
 
   let txt = '';
   txt += `${linha}\n`;
-  txt += `       DISK ENTREGA & CONVENIENCIA      \n`;
-  txt += `        AGUA, GAS & BEBIDAS GELADAS     \n`;
-  txt += `      TEL / WHATSAPP: (11) 98765-4321   \n`;
+  txt += `  ${infoEmp.nome.slice(0, 36).padEnd(36, ' ')}  \n`;
+  txt += `  ${infoEmp.cidadeUf.slice(0, 36).padEnd(36, ' ')}  \n`;
+  txt += `  TEL / WHATSAPP: ${infoEmp.telefone.slice(0, 20)}  \n`;
   txt += `${linha}\n`;
   txt += `PEDIDO: ${pedido.codigo}    DATA: ${formatarDataHora(pedido.criadoEm)}\n`;
   txt += `STATUS: ${pedido.status}\n`;
@@ -101,7 +118,8 @@ export function gerarTextoComandaTermica(pedido: Pedido): string {
   return txt;
 }
 
-export function imprimirComanda(pedido: Pedido) {
+export function imprimirComanda(pedido: Pedido, empresa?: Empresa | null) {
+  const infoEmp = getEmpresaHeaderInfo(empresa);
   const printableHtml = `
     <!DOCTYPE html>
     <html>
@@ -131,9 +149,9 @@ export function imprimirComanda(pedido: Pedido) {
         </style>
       </head>
       <body>
-        <div class="center bold" style="font-size: 14px;">DISK ENTREGA & CONVENIENCIA</div>
-        <div class="center">Agua Mineral - Gas GLP - Bebidas</div>
-        <div class="center">Tel / WhatsApp: (11) 98765-4321</div>
+        <div class="center bold" style="font-size: 14px;">${infoEmp.nome}</div>
+        <div class="center">${infoEmp.cidadeUf}</div>
+        <div class="center">Tel / WhatsApp: ${infoEmp.telefone}</div>
         <div class="double-divider"></div>
         
         <div class="flex-between bold">
@@ -144,6 +162,8 @@ export function imprimirComanda(pedido: Pedido) {
         ${
           pedido.tipoEntrega === 'AGENDADA' && pedido.dataHoraEntregaAgendada
             ? `<div class="box-aviso">⏰ ENTREGA AGENDADA: ${formatarDataHora(pedido.dataHoraEntregaAgendada)}</div>`
+            : pedido.tipoEntrega === 'RETIRADA_BALCAO'
+            ? '<div class="box-aviso">🏪 RETIRADA NO BALCÃO (PRESENCIAL)</div>'
             : '<div><strong>Entrega:</strong> Imediata</div>'
         }
         ${pedido.entregadorNome ? `<div><strong>Entregador:</strong> ${pedido.entregadorNome}</div>` : ''}
@@ -233,4 +253,130 @@ export function imprimirComanda(pedido: Pedido) {
       printWindow.print();
     }, 250);
   }
+}
+
+function imprimirDocumentoTermico80mm(titulo: string, corpoHtml: string, empresa?: Empresa | null) {
+  const infoEmp = getEmpresaHeaderInfo(empresa);
+  const html = `
+    <!DOCTYPE html>
+    <html>
+      <head>
+        <title>${titulo}</title>
+        <style>
+          @page { size: 80mm auto; margin: 0mm; }
+          body {
+            font-family: 'Courier New', Courier, monospace;
+            font-size: 12px;
+            line-height: 1.3;
+            margin: 0;
+            padding: 8px;
+            width: 76mm;
+            color: #000;
+            background: #fff;
+          }
+          .center { text-align: center; }
+          .bold { font-weight: bold; }
+          .divider { border-bottom: 1px dashed #000; margin: 5px 0; }
+          .double-divider { border-bottom: 2px solid #000; margin: 6px 0; }
+          .flex-between { display: flex; justify-content: space-between; }
+          .box-aviso { border: 1px solid #000; padding: 5px; margin: 6px 0; font-size: 11px; font-weight: bold; }
+        </style>
+      </head>
+      <body>
+        <div class="center bold" style="font-size: 14px;">${infoEmp.nome}</div>
+        <div class="center">${infoEmp.cidadeUf}</div>
+        <div class="center">Tel / WhatsApp: ${infoEmp.telefone}</div>
+        <div class="double-divider"></div>
+        ${corpoHtml}
+        <div class="double-divider"></div>
+        <div class="center" style="margin-top: 18px;">_______________________________</div>
+        <div class="center" style="font-size: 10px;">Assinatura / Conferencia</div>
+        <div class="center bold" style="margin-top: 6px;">Obrigado pela Preferencia!</div>
+      </body>
+    </html>
+  `;
+  const printWindow = window.open('', '_blank', 'width=400,height=550');
+  if (printWindow) {
+    printWindow.document.write(html);
+    printWindow.document.close();
+    printWindow.focus();
+    setTimeout(() => {
+      printWindow.print();
+    }, 250);
+  }
+}
+
+export function imprimirReciboQuitacaoFiado(
+  dados: {
+    clienteNome: string;
+    telefone?: string;
+    valorPago: number;
+    formaPagamento: string;
+    saldoAnterior: number;
+    saldoAtual: number;
+    operador?: string;
+  },
+  empresa?: Empresa | null
+) {
+  const agora = formatarDataHora(new Date().toISOString());
+  const formaLabel = String(dados.formaPagamento || 'DINHEIRO').replace(/_/g, ' ');
+  const corpo = `
+    <div class="center bold" style="font-size: 13px;">COMPROVANTE DE QUITACAO / FIADO</div>
+    <div class="center" style="font-size: 10px;">Emitido em: ${agora}</div>
+    <div class="divider"></div>
+    <div><strong>CLIENTE:</strong> ${dados.clienteNome}</div>
+    ${dados.telefone ? `<div><strong>TELEFONE:</strong> ${dados.telefone}</div>` : ''}
+    ${dados.operador ? `<div><strong>ATENDENTE:</strong> ${dados.operador}</div>` : ''}
+    <div class="divider"></div>
+    <div class="flex-between"><span>Saldo Anterior:</span><span>${formatarMoeda(dados.saldoAnterior)}</span></div>
+    <div class="flex-between bold" style="font-size: 13px; margin: 3px 0;">
+      <span>VALOR RECEBIDO:</span>
+      <span>${formatarMoeda(dados.valorPago)}</span>
+    </div>
+    <div class="flex-between"><span>Forma de Pagto:</span><span class="bold">${formaLabel}</span></div>
+    <div class="double-divider"></div>
+    <div class="box-aviso flex-between">
+      <span>SALDO RESTANTE:</span>
+      <span>${dados.saldoAtual <= 0 ? 'QUITADO (R$ 0,00)' : formatarMoeda(dados.saldoAtual)}</span>
+    </div>
+  `;
+  imprimirDocumentoTermico80mm(`Recibo Fiado - ${dados.clienteNome}`, corpo, empresa);
+}
+
+export function imprimirReciboDevolucaoCasco(
+  dados: {
+    clienteNome: string;
+    telefone?: string;
+    tipoVasilhame: string;
+    quantidadeDevolvida: number;
+    pendenteAnterior: number;
+    pendenteAtual: number;
+    motivo?: string;
+    operador?: string;
+  },
+  empresa?: Empresa | null
+) {
+  const agora = formatarDataHora(new Date().toISOString());
+  const corpo = `
+    <div class="center bold" style="font-size: 13px;">COMPROVANTE DE DEVOLUCAO DE CASCO</div>
+    <div class="center" style="font-size: 10px;">Emitido em: ${agora}</div>
+    <div class="divider"></div>
+    <div><strong>CLIENTE:</strong> ${dados.clienteNome}</div>
+    ${dados.telefone ? `<div><strong>TELEFONE:</strong> ${dados.telefone}</div>` : ''}
+    ${dados.operador ? `<div><strong>ATENDENTE:</strong> ${dados.operador}</div>` : ''}
+    <div class="divider"></div>
+    <div><strong>VASILHAME:</strong> ${dados.tipoVasilhame === 'P20L' ? 'Galao Agua 20L' : 'Botijao Gas P13'}</div>
+    <div class="flex-between"><span>Pendencia Anterior:</span><span>${dados.pendenteAnterior} un</span></div>
+    <div class="flex-between bold" style="font-size: 13px; margin: 3px 0;">
+      <span>DEVOLVIDO NA BASE:</span>
+      <span>${dados.quantidadeDevolvida} un</span>
+    </div>
+    ${dados.motivo ? `<div style="font-size: 10px;"><strong>OBS:</strong> ${dados.motivo}</div>` : ''}
+    <div class="double-divider"></div>
+    <div class="box-aviso flex-between">
+      <span>PENDENCIA RESTANTE:</span>
+      <span>${dados.pendenteAtual <= 0 ? 'ZERO PENDENCIAS' : `${dados.pendenteAtual} un`}</span>
+    </div>
+  `;
+  imprimirDocumentoTermico80mm(`Recibo Casco - ${dados.clienteNome}`, corpo, empresa);
 }

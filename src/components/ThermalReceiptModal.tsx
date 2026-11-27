@@ -11,6 +11,19 @@ interface Props {
 export const ThermalReceiptModal: React.FC<Props> = ({ pedido, onClose }) => {
   if (!pedido) return null;
 
+  let empresaInfo: { nomeFantasia?: string; telefone?: string; cidade?: string; estado?: string; cnpj?: string } | null = null;
+  if (typeof window !== 'undefined') {
+    try {
+      const salvo = localStorage.getItem('delivery_auth_empresa');
+      if (salvo) empresaInfo = JSON.parse(salvo);
+    } catch {}
+  }
+  const nomeExibicao = empresaInfo?.nomeFantasia || (typeof window !== 'undefined' ? localStorage.getItem('delivery_empresa_nome') : null) || 'Disk Entrega & Conveniência';
+  const telefoneExibicao = empresaInfo?.telefone || '(11) 98765-4321';
+  const subtituloExibicao = empresaInfo?.cidade
+    ? `${empresaInfo.cidade}${empresaInfo.estado ? ` / ${empresaInfo.estado}` : ''}${empresaInfo.cnpj ? ` • CNPJ: ${empresaInfo.cnpj}` : ''}`
+    : 'Água Mineral, Gás GLP & Bebidas';
+
   return (
     <div
       id="thermal-receipt-modal"
@@ -45,9 +58,9 @@ export const ThermalReceiptModal: React.FC<Props> = ({ pedido, onClose }) => {
         <div className="p-3 bg-slate-100 max-h-[65vh] overflow-y-auto">
           <div className="bg-[#eaecf0] p-3.5 rounded-lg shadow-xs border border-slate-200 font-mono text-[11px] text-slate-800 space-y-2.5">
             <div className="text-center border-b border-dashed border-slate-300 pb-2">
-              <div className="font-black text-xs tracking-wider uppercase text-slate-900">Logi-Gás Pro • Conveniência</div>
-              <div className="text-[10px] text-slate-500">Água Mineral, Gás GLP & Bebidas</div>
-              <div className="text-[10px] text-slate-500">WhatsApp / Tel: (11) 98765-4321</div>
+              <div className="font-black text-xs tracking-wider uppercase text-slate-900">{nomeExibicao}</div>
+              <div className="text-[10px] text-slate-500">{subtituloExibicao}</div>
+              <div className="text-[10px] text-slate-500">WhatsApp / Tel: {telefoneExibicao}</div>
             </div>
 
             <div className="flex justify-between font-black text-xs">
@@ -145,7 +158,7 @@ export const ThermalReceiptModal: React.FC<Props> = ({ pedido, onClose }) => {
 
             <div className="border-t border-dashed border-slate-300 pt-2 text-center text-[9px] text-slate-400">
               <div>*** COMPROVANTE NÃO FISCAL - BACKUP ROTA ***</div>
-              <div>Logi-Gás Pro • Impressão ESC/POS 80mm</div>
+              <div>{nomeExibicao} • Impressão ESC/POS 80mm</div>
             </div>
           </div>
         </div>

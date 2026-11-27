@@ -1,4 +1,4 @@
-import { FormaPagamento, Pedido, SyncQueueItem, PagamentoItem, CascoItemRecolhimento } from '../types';
+import { FormaPagamento, ItemPedido, Pedido, SyncQueueItem, PagamentoItem, CascoItemRecolhimento } from '../types';
 
 const DB_NAME = 'DiskEntregaOfflineDB';
 const DB_VERSION = 1;
@@ -64,23 +64,34 @@ export function initIndexedDB(): Promise<IDBDatabase> {
   });
 }
 
-// Salva toda a carga de pedidos despachados para o entregador na base local (Wi-Fi da Base)
+// Salva a carga de pedidos despachados para o entregador no cache local automático (preservando pendências offline na fila)
 export async function salvarCargaOffline(entregadorId: string, pedidos: Pedido[]): Promise<void> {
   const db = await initIndexedDB();
   return new Promise((resolve, reject) => {
-    const tx = db.transaction(['pedidos_entregador', 'meta_cache'], 'readwrite');
+    const tx = db.transaction(['pedidos_entregador', 'fila_sincronizacao', 'meta_cache'], 'readwrite');
     const pedidosStore = tx.objectStore('pedidos_entregador');
+    const syncStore = tx.objectStore('fila_sincronizacao');
     const metaStore = tx.objectStore('meta_cache');
 
-    pedidos.forEach((pedido) => {
-      pedidosStore.put(pedido);
-    });
+    const syncReq = syncStore.getAll();
+    syncReq.onsuccess = () => {
+      const filaAtual = (syncReq.result || []) as SyncQueueItem[];
+      const idsComPendenciaOffline = new Set(
+        filaAtual.filter((item) => item.entregadorId === entregadorId).map((item) => item.pedidoId)
+      );
 
-    metaStore.put({
-      key: `ultima_carga_${entregadorId}`,
-      timestamp: new Date().toISOString(),
-      qtdPedidos: pedidos.length,
-    });
+      pedidos.forEach((pedido) => {
+        if (!idsComPendenciaOffline.has(pedido.id)) {
+          pedidosStore.put(pedido);
+        }
+      });
+
+      metaStore.put({
+        key: `ultima_carga_${entregadorId}`,
+        timestamp: new Date().toISOString(),
+        qtdPedidos: pedidos.length,
+      });
+    };
 
     tx.oncomplete = () => {
       window.dispatchEvent(new CustomEvent('offline-db-updated'));
@@ -120,7 +131,9 @@ export async function darBaixaOffline(
     vasilhamesRecolhidos: { P13: number; P20L: number; [key: string]: number };
     vasilhamesPendentes: { P13: number; P20L: number; [key: string]: number };
     cascosDetalhados?: CascoItemRecolhimento[];
+    itensEntregues?: ItemPedido[];
     observacaoEntrega?: string;
+    atualizarGpsCliente?: boolean;
     latConfirmacao?: number;
     lngConfirmacao?: number;
   }
@@ -159,6 +172,35 @@ export async function darBaixaOffline(
         pedidoExistente.entregueEm = timestampOffline;
         pedidoExistente.origemOffline = true;
         pedidoExistente.sincronizado = false;
+
+        if (dados.itensEntregues && dados.itensEntregues.length > 0) {
+          const itensFiltrados = dados.itensEntregues
+            .filter((it) => Number(it.quantidade) > 0)
+            .map((it) => ({
+              ...it,
+              quantidade: Number(it.quantidade),
+              subtotal: Number(it.precoUnitario || 0) * Number(it.quantidade),
+              vasilhamesRecolhidosEsperados:
+                it.tipoVenda === 'RECARGA' && it.tipoVasilhame !== 'NENHUM' ? Number(it.quantidade) : 0,
+            }));
+          const novoSubtotal = itensFiltrados.reduce((acc, it) => acc + it.subtotal, 0);
+          pedidoExistente.itens = itensFiltrados;
+          pedidoExistente.subtotal = novoSubtotal;
+          pedidoExistente.total = Math.max(
+            0,
+            novoSubtotal + (pedidoExistente.taxaEntrega || 0) - (pedidoExistente.desconto || 0)
+          );
+        }
+
+        if (
+          dados.atualizarGpsCliente &&
+          typeof dados.latConfirmacao === 'number' &&
+          typeof dados.lngConfirmacao === 'number' &&
+          pedidoExistente.cliente
+        ) {
+          pedidoExistente.cliente.lat = dados.latConfirmacao;
+          pedidoExistente.cliente.lng = dados.lngConfirmacao;
+        }
 
         if (dados.cascosDetalhados) {
           pedidoExistente.cascosRecolhidos = dados.cascosDetalhados;
@@ -206,6 +248,73 @@ export async function darBaixaOffline(
       return { sincronizadoImediato: syncResult.sincronizados > 0, syncItem };
     } catch (e) {
       console.warn('Tentativa de sincronização imediata falhou (permanecerá na fila offline):', e);
+    }
+  }
+
+  return { sincronizadoImediato: false, syncItem };
+}
+
+// Registra devolução completa do pedido localmente no IndexedDB e adiciona à Fila de Sincronização
+export async function devolverPedidoOffline(
+  pedidoId: string,
+  entregadorId: string,
+  dados: {
+    motivoDevolucao: string;
+    observacao?: string;
+  }
+): Promise<{ sincronizadoImediato: boolean; syncItem: SyncQueueItem }> {
+  const db = await initIndexedDB();
+  const timestampOffline = new Date().toISOString();
+  const idempotencyKey = `sync_dev_${entregadorId}_${pedidoId}_${Date.now()}`;
+
+  const syncItem: SyncQueueItem = {
+    id: idempotencyKey,
+    idempotencyKey,
+    tipoAcao: 'DEVOLVER_PEDIDO',
+    pedidoId,
+    entregadorId,
+    timestampOffline,
+    payload: {
+      motivoDevolucao: dados.motivoDevolucao,
+      observacaoDevolucao: dados.observacao,
+    },
+    tentativas: 0,
+  };
+
+  await new Promise<void>((resolve, reject) => {
+    const tx = db.transaction(['pedidos_entregador', 'fila_sincronizacao'], 'readwrite');
+    const pedidosStore = tx.objectStore('pedidos_entregador');
+    const syncStore = tx.objectStore('fila_sincronizacao');
+
+    const getReq = pedidosStore.get(pedidoId);
+    getReq.onsuccess = () => {
+      const pedidoExistente = getReq.result as Pedido | undefined;
+      if (pedidoExistente) {
+        pedidoExistente.status = 'DEVOLVIDO_CORRECAO';
+        pedidoExistente.devolvidoParaCorrecao = true;
+        pedidoExistente.motivoDevolucao = dados.motivoDevolucao;
+        pedidoExistente.observacaoDevolucao = dados.observacao;
+        pedidoExistente.devolvidoEm = timestampOffline;
+        pedidoExistente.sincronizado = false;
+        pedidosStore.put(pedidoExistente);
+      }
+      syncStore.put(syncItem);
+    };
+
+    tx.oncomplete = () => {
+      window.dispatchEvent(new CustomEvent('offline-db-updated'));
+      resolve();
+    };
+
+    tx.onerror = () => reject(tx.error);
+  });
+
+  if (!isDeviceOffline()) {
+    try {
+      const syncResult = await sincronizarFilaComServidor(entregadorId);
+      return { sincronizadoImediato: syncResult.sincronizados > 0, syncItem };
+    } catch (e) {
+      console.warn('Tentativa de devolução imediata falhou (permanecerá na fila offline):', e);
     }
   }
 

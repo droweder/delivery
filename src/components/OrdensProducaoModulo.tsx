@@ -90,11 +90,9 @@ export const OrdensProducaoModulo: React.FC<Props> = ({
     setCarregando(true);
     setErro(null);
     try {
-      const token = localStorage.getItem('delivery_token');
       const res = await fetch('/api/producao/ordens', {
         headers: {
           'Content-Type': 'application/json',
-          ...(token ? { Authorization: `Bearer ${token}` } : {}),
         },
       });
       if (!res.ok) throw new Error('Falha ao carregar ordens de produção');
@@ -126,11 +124,9 @@ export const OrdensProducaoModulo: React.FC<Props> = ({
     const buscarEstrutura = async () => {
       setCarregandoEstrutura(true);
       try {
-        const token = localStorage.getItem('delivery_token');
         const res = await fetch(`/api/produtos/${produtoSelecionadoId}/estrutura`, {
           headers: {
             'Content-Type': 'application/json',
-            ...(token ? { Authorization: `Bearer ${token}` } : {}),
           },
         });
         if (res.ok) {
@@ -150,19 +146,17 @@ export const OrdensProducaoModulo: React.FC<Props> = ({
   // Transições de Status
   const handleAvancarStatus = async (op: OrdemProducao, novoStatus: StatusOrdemProducao) => {
     try {
-      const token = localStorage.getItem('delivery_token');
       const res = await fetch(`/api/producao/ordens/${op.id}/status`, {
         method: 'PUT',
         headers: {
           'Content-Type': 'application/json',
-          ...(token ? { Authorization: `Bearer ${token}` } : {}),
         },
         body: JSON.stringify({ status: novoStatus }),
       });
 
       if (!res.ok) {
         const err = await res.json();
-        throw new Error(err.erro || 'Falha ao atualizar status da OP');
+        throw new Error(err.error || err.erro || 'Falha ao atualizar status da OP');
       }
 
       setSucesso(
@@ -184,18 +178,16 @@ export const OrdensProducaoModulo: React.FC<Props> = ({
   const handleExcluirOp = async (opId: string) => {
     if (!confirm('Deseja realmente cancelar/excluir esta Ordem de Produção?')) return;
     try {
-      const token = localStorage.getItem('delivery_token');
       const res = await fetch(`/api/producao/ordens/${opId}`, {
         method: 'DELETE',
         headers: {
           'Content-Type': 'application/json',
-          ...(token ? { Authorization: `Bearer ${token}` } : {}),
         },
       });
 
       if (!res.ok) {
         const err = await res.json();
-        throw new Error(err.erro || 'Falha ao excluir OP');
+        throw new Error(err.error || err.erro || 'Falha ao excluir OP');
       }
 
       setSucesso('Ordem de Produção cancelada com sucesso.');
@@ -221,7 +213,6 @@ export const OrdensProducaoModulo: React.FC<Props> = ({
     setSalvandoOp(true);
     setErro(null);
     try {
-      const token = localStorage.getItem('delivery_token');
       let dataPrevisaoFormatada: string | undefined = undefined;
       if (dataPrevisao) {
         dataPrevisaoFormatada = horaPrevisao ? `${dataPrevisao}T${horaPrevisao}:00` : `${dataPrevisao}T12:00:00`;
@@ -241,14 +232,13 @@ export const OrdensProducaoModulo: React.FC<Props> = ({
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
-          ...(token ? { Authorization: `Bearer ${token}` } : {}),
         },
         body: JSON.stringify(payload),
       });
 
       if (!res.ok) {
         const errData = await res.json();
-        throw new Error(errData.erro || 'Falha ao criar ordem de produção');
+        throw new Error(errData.error || errData.erro || 'Falha ao criar ordem de produção');
       }
 
       setSucesso('Ordem de Produção criada com sucesso!');

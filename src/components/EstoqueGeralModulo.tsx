@@ -69,11 +69,9 @@ export const EstoqueGeralModulo: React.FC<Props> = ({
 
   const carregarHistorico = async () => {
     try {
-      const token = localStorage.getItem('delivery_token');
       const res = await fetch('/api/estoque/movimentacoes?limit=50', {
         headers: {
           'Content-Type': 'application/json',
-          ...(token ? { Authorization: `Bearer ${token}` } : {}),
         },
       });
       if (res.ok) {
@@ -109,12 +107,10 @@ export const EstoqueGeralModulo: React.FC<Props> = ({
     setErro(null);
 
     try {
-      const token = localStorage.getItem('delivery_token');
       const res = await fetch('/api/estoque/movimentar', {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
-          ...(token ? { Authorization: `Bearer ${token}` } : {}),
         },
         body: JSON.stringify({
           produtoId: produtoMovimento.id,
@@ -126,7 +122,7 @@ export const EstoqueGeralModulo: React.FC<Props> = ({
 
       if (!res.ok) {
         const errData = await res.json();
-        throw new Error(errData.erro || 'Falha ao registrar movimentação de estoque');
+        throw new Error(errData.error || errData.erro || 'Falha ao registrar movimentação de estoque');
       }
 
       setSucesso(

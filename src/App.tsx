@@ -525,7 +525,7 @@ export default function App() {
   };
 
   // Handlers de Cadastros Hub
-  const handleSalvarProduto = async (prod: Produto) => {
+  const handleSalvarProduto = async (prod: Partial<Produto> & { id?: string }): Promise<Produto> => {
     const isEdicao = Boolean(prod.id && produtos.some((p) => p.id === prod.id));
     const url = isEdicao ? `/api/produtos/${prod.id}` : '/api/produtos';
     const method = isEdicao ? 'PUT' : 'POST';
@@ -539,7 +539,9 @@ export default function App() {
       const err = await res.json();
       throw new Error(err.error || 'Erro ao salvar produto');
     }
+    const produtoSalvo: Produto = await res.json();
     await carregarDadosServidor();
+    return produtoSalvo;
   };
 
   const handleExcluirProduto = async (id: string) => {
@@ -642,6 +644,15 @@ export default function App() {
     if (!res.ok) {
       const err = await res.json();
       throw new Error(err.error || 'Erro ao salvar usuário');
+    }
+    await carregarDadosServidor();
+  };
+
+  const handleToggleAtivoUsuario = async (id: string) => {
+    const res = await authFetch(`/api/usuarios/${id}/toggle-ativo`, { method: 'PUT' });
+    if (!res.ok) {
+      const err = await res.json();
+      throw new Error(err.error || 'Erro ao alterar status do usuário');
     }
     await carregarDadosServidor();
   };
@@ -845,6 +856,7 @@ export default function App() {
                   onDespacharPedidos={handleDespacharPedidos}
                   onVisualizarComanda={(p) => setPedidoComandaModal(p)}
                   onPedidoAtualizado={carregarDadosServidor}
+                  onAbrirTurnoModal={() => setModalAberturaTurnoApp(true)}
                 />
               )}
 
@@ -877,6 +889,7 @@ export default function App() {
                   onDespacharPedidos={handleDespacharPedidos}
                   onVisualizarComanda={(p) => setPedidoComandaModal(p)}
                   onPedidoAtualizado={carregarDadosServidor}
+                  onAbrirTurnoModal={() => setModalAberturaTurnoApp(true)}
                 />
               )}
 
@@ -947,22 +960,11 @@ export default function App() {
               )}
 
               {activeTab === 'jornadas' && (
-                <>
-                  <AbaHistoricoJornadas
-                    turnos={turnos}
-                    onAbrirTurno={() => setModalAberturaTurnoApp(true)}
-                  />
-                  <AberturaTurnoModal
-                    isOpen={modalAberturaTurnoApp}
-                    onClose={() => setModalAberturaTurnoApp(false)}
-                    entregadores={entregadores}
-                    veiculos={veiculos}
-                    onTurnoIniciado={() => {
-                      carregarDadosServidor();
-                      setModalAberturaTurnoApp(false);
-                    }}
-                  />
-                </>
+                <AbaHistoricoJornadas
+                  turnos={turnos}
+                  onAbrirTurno={() => setModalAberturaTurnoApp(true)}
+                  onIrParaAcerto={() => setActiveTab('acerto')}
+                />
               )}
 
               {activeTab === 'cadastros' && (
@@ -994,6 +996,7 @@ export default function App() {
                   onSalvarColaborador={handleSalvarColaborador}
                   onExcluirColaborador={handleExcluirColaborador}
                   onImportarProdutosErp={handleImportarProdutosErp}
+                  onClienteAtualizado={carregarDadosServidor}
                 />
               )}
 
@@ -1001,7 +1004,6 @@ export default function App() {
                 <GestaoUsuarios
                   usuarios={usuarios}
                   entregadores={entregadores}
-                  usuarioAtual={usuarioLogado}
                   usuarioLogado={usuarioLogado}
                   activeTab={activeTab}
                   setActiveTab={setActiveTab}
@@ -1010,6 +1012,7 @@ export default function App() {
                   pedidosEmRotaCount={emRotaCount}
                   pedidosEntreguesCount={entreguesCount}
                   onSalvarUsuario={handleSalvarUsuario}
+                  onToggleAtivo={handleToggleAtivoUsuario}
                   onExcluirUsuario={handleExcluirUsuario}
                 />
               )}
@@ -1034,6 +1037,18 @@ export default function App() {
 
       {/* Thermal Receipt Preview Modal */}
       <ThermalReceiptModal pedido={pedidoComandaModal} onClose={() => setPedidoComandaModal(null)} />
+
+      {/* Global Shift / Cash Register Opening Modal */}
+      <AberturaTurnoModal
+        isOpen={modalAberturaTurnoApp}
+        onClose={() => setModalAberturaTurnoApp(false)}
+        entregadores={entregadores}
+        veiculos={veiculos}
+        onTurnoIniciado={() => {
+          carregarDadosServidor();
+          setModalAberturaTurnoApp(false);
+        }}
+      />
     </div>
   );
 }

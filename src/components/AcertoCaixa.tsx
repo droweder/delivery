@@ -18,6 +18,7 @@ import {
   PlayCircle,
   Gauge,
   Bike,
+  ArrowLeftRight,
 } from 'lucide-react';
 import { ModuloHeader } from './ModuloHeader';
 import { MainTab } from './Navbar';
@@ -64,6 +65,7 @@ export const AcertoCaixa: React.FC<Props> = ({
   const [cascosP13Contados, setCascosP13Contados] = useState<string>('');
   const [cascosP20LContados, setCascosP20LContados] = useState<string>('');
   const [observacoesFechamento, setObservacoesFechamento] = useState('');
+  const [encerrarTurnoNoAcerto, setEncerrarTurnoNoAcerto] = useState(true);
   const [fechando, setFechando] = useState(false);
   const [estornandoId, setEstornandoId] = useState<string | null>(null);
   const [pedidosSelecionadosIds, setPedidosSelecionadosIds] = useState<string[]>([]);
@@ -71,6 +73,10 @@ export const AcertoCaixa: React.FC<Props> = ({
   const [historicoFechamentos, setHistoricoFechamentos] = useState<FechamentoCaixaEntregador[]>([]);
   const [visualizarHistorico, setVisualizarHistorico] = useState(false);
   const [modalAberturaTurno, setModalAberturaTurno] = useState(false);
+  const [modalTransferenciaAberto, setModalTransferenciaAberto] = useState(false);
+  const [entregadorDestinoTransferencia, setEntregadorDestinoTransferencia] = useState('');
+  const [motivoTransferencia, setMotivoTransferencia] = useState('');
+  const [transferindoCaixa, setTransferindoCaixa] = useState(false);
 
   const entregadorSelecionado = entregadores.find((e) => e.id === entregadorId) || entregadores[0];
 
@@ -158,18 +164,25 @@ export const AcertoCaixa: React.FC<Props> = ({
     });
   });
 
-  const totalCartaoEsperado = totalDebitoEsperado + totalCreditoEsperado;
-  const totalGeralRotas =
-    totalDinheiroEsperado + totalPixEsperado + totalCartaoEsperado + totalFiadoEsperado;
-
-  // Diferença de caixa (apenas em cima do dinheiro físico)
-  const valorInformadoNum = Number(dinheiroContado) || 0;
-  const diferencaDinheiro = valorInformadoNum - totalDinheiroEsperado;
-
-  // Turno ativo do entregador selecionado
+  // Turno ativo do entregador selecionado e pedidos ainda em rota
   const turnoAtivo = turnos.find(
     (t) => t.entregadorId === entregadorId && t.status === 'EM_ANDAMENTO'
   );
+  const pedidosEmRotaEntregador = pedidos.filter(
+    (p) => p.entregadorId === entregadorId && p.status === 'EM_ROTA'
+  );
+
+  const totalCartaoEsperado = totalDebitoEsperado + totalCreditoEsperado;
+  const trocoInicialTurno = turnoAtivo ? Number(turnoAtivo.trocoInicial || 0) : 0;
+  const incluirTrocoInicialNoAcerto = Boolean(turnoAtivo && encerrarTurnoNoAcerto);
+  const totalDinheiroComTrocoEsperado =
+    totalDinheiroEsperado + (incluirTrocoInicialNoAcerto ? trocoInicialTurno : 0);
+  const totalGeralRotas =
+    totalDinheiroEsperado + totalPixEsperado + totalCartaoEsperado + totalFiadoEsperado;
+
+  // Diferença de caixa (em cima do dinheiro físico das vendas + troco inicial concedido no turno)
+  const valorInformadoNum = Number(dinheiroContado) || 0;
+  const diferencaDinheiro = valorInformadoNum - totalDinheiroComTrocoEsperado;
 
   const handleEstornarBaixa = async (pedidoId: string, pedidoCodigo: string) => {
     if (!confirm(`Deseja estornar a entrega do pedido ${pedidoCodigo}? O pedido retornará ao status EM ROTA e qualquer fiado ou vasilhames associados serão revertidos.`)) {
@@ -185,6 +198,7 @@ export const AcertoCaixa: React.FC<Props> = ({
         throw new Error(err.erro || 'Falha ao estornar baixa do pedido');
       }
       onAcertoConcluido();
+      await carregarHistorico();
     } catch (err: any) {
       alert('Erro ao estornar baixa: ' + err.message);
     } finally {
@@ -193,14 +207,24 @@ export const AcertoCaixa: React.FC<Props> = ({
   };
 
   const handleFecharCaixa = async () => {
-    if (pedidosSelecionados.length === 0 && !turnoAtivo) {
-      alert('Selecione pelo menos um pedido entregue ou encerre o turno ativo pendente.');
+    if (pedidosSelecionados.length === 0 && !(turnoAtivo && encerrarTurnoNoAcerto)) {
+      alert('Selecione pelo menos um pedido entregue ou marque para encerrar o turno ativo.');
       return;
+    }
+
+    if (turnoAtivo && encerrarTurnoNoAcerto && pedidosEmRotaEntregador.length > 0) {
+      if (
+        !confirm(
+          `Este entregador ainda possui ${pedidosEmRotaEntregador.length} pedido(s) EM ROTA na rua.\n\nDeseja realmente encerrar o turno agora? (Dica: desmarque "Encerrar turno" para fazer apenas uma Sangria / Acerto Parcial).`
+        )
+      ) {
+        return;
+      }
     }
 
     setFechando(true);
     try {
-      // 1. Processa acerto de caixa dos pedidos selecionados
+      // 1. Processa acerto de caixa (ou sangria parcial) dos pedidos selecionados
       if (pedidosSelecionados.length > 0) {
         const res = await fetch('/api/acerto/fechamento', {
           method: 'POST',
@@ -212,6 +236,7 @@ export const AcertoCaixa: React.FC<Props> = ({
             cascosP13Recolhidos: cascosP13Contados ? Number(cascosP13Contados) : totalCascosP13Calculados,
             cascosP20LRecolhidos: cascosP20LContados ? Number(cascosP20LContados) : totalCascosP20LCalculados,
             observacoes: observacoesFechamento,
+            acertoParcial: Boolean(turnoAtivo && !encerrarTurnoNoAcerto),
           }),
         });
 
@@ -220,8 +245,8 @@ export const AcertoCaixa: React.FC<Props> = ({
         setUltimoFechamento(data.fechamento);
       }
 
-      // 2. Se houver turno ativo, encerra o turno e devolve veículo com kmFinal
-      if (turnoAtivo) {
+      // 2. Se houver turno ativo e usuário optou por encerrar, fecha turno e devolve veículo com kmFinal
+      if (turnoAtivo && encerrarTurnoNoAcerto) {
         const kmFinalNum = kmFinalInput ? Number(kmFinalInput) : turnoAtivo.kmInicial;
         const resTurno = await fetch('/api/turnos/fechar', {
           method: 'POST',
@@ -248,10 +273,47 @@ export const AcertoCaixa: React.FC<Props> = ({
       setCascosP20LContados('');
       setObservacoesFechamento('');
       onAcertoConcluido();
+      await carregarHistorico();
     } catch (err: any) {
       alert('Erro no fechamento: ' + err.message);
     } finally {
       setFechando(false);
+    }
+  };
+
+  const handleTransferirCaixaSemConferencia = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!entregadorDestinoTransferencia) {
+      alert('Selecione o entregador que vai assumir este caixa e rota.');
+      return;
+    }
+    setTransferindoCaixa(true);
+    try {
+      const res = await fetch('/api/turnos/transferir', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          entregadorOrigemId: entregadorId,
+          entregadorDestinoId: entregadorDestinoTransferencia,
+          motivo: motivoTransferencia.trim() || 'Troca emergencial sem conferência prévia',
+        }),
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        throw new Error(data.error || 'Erro ao transferir caixa/rota');
+      }
+      setModalTransferenciaAberto(false);
+      setMotivoTransferencia('');
+      setEntregadorId(entregadorDestinoTransferencia);
+      onAcertoConcluido();
+      await carregarHistorico();
+      alert(
+        `Transferência realizada! ${data.resumo?.pedidosEntreguesTransferidos || 0} pedido(s) entregue(s), ${data.resumo?.pedidosEmRotaTransferidos || 0} em rota e R$ ${Number(data.resumo?.trocoRepassado || 0).toFixed(2)} de troco repassados sem conferência.`
+      );
+    } catch (err: any) {
+      alert('Falha na transferência: ' + (err?.message || err));
+    } finally {
+      setTransferindoCaixa(false);
     }
   };
 
@@ -279,6 +341,24 @@ export const AcertoCaixa: React.FC<Props> = ({
             ))}
           </select>
         </div>
+
+        {/* Botão Transferir Caixa sem Conferência */}
+        {(turnoAtivo || pedidosParaAcerto.length > 0 || pedidosEmRotaEntregador.length > 0) &&
+          entregadores.filter((e) => e.id !== entregadorId && e.status !== 'FOLGA').length > 0 && (
+            <button
+              type="button"
+              onClick={() => {
+                const primeiroDestino = entregadores.find((e) => e.id !== entregadorId && e.status !== 'FOLGA');
+                setEntregadorDestinoTransferencia(primeiroDestino?.id || '');
+                setModalTransferenciaAberto(true);
+              }}
+              className="flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-amber-500 hover:bg-amber-400 text-slate-950 text-xs font-black transition-all shadow-xs active:scale-95 shrink-0 cursor-pointer"
+              title="Repassar pochete, troco e entregas para outro entregador sem conferir agora"
+            >
+              <ArrowLeftRight className="w-3.5 h-3.5" />
+              <span>Transferir Caixa</span>
+            </button>
+          )}
 
         {/* Botão Iniciar Turno */}
         <button
@@ -345,7 +425,7 @@ export const AcertoCaixa: React.FC<Props> = ({
                       </td>
                       <td className="py-1.5 px-3 font-bold text-slate-900">{f.entregadorNome}</td>
                       <td className="py-1.5 px-3 text-center font-mono font-bold text-slate-700">
-                        {f.pedidosConcluidosIds?.length || 0}
+                        {f.pedidosIds?.length || 0}
                       </td>
                       <td className="py-1.5 px-3 text-right font-mono text-slate-700">
                         {formatarMoeda(f.totalDinheiroEsperado)}
@@ -356,14 +436,14 @@ export const AcertoCaixa: React.FC<Props> = ({
                       <td className="py-1.5 px-3 text-right font-mono">
                         <span
                           className={`font-bold ${
-                            f.diferencaDinheiro === 0
+                            f.diferenca === 0
                               ? 'text-emerald-700'
-                              : f.diferencaDinheiro > 0
+                              : f.diferenca > 0
                               ? 'text-blue-700'
                               : 'text-rose-700'
                           }`}
                         >
-                          {f.diferencaDinheiro === 0 ? 'Exato' : formatarMoeda(f.diferencaDinheiro)}
+                          {f.diferenca === 0 ? 'Exato' : formatarMoeda(f.diferenca)}
                         </span>
                       </td>
                       <td className="py-1.5 px-3 text-center font-mono text-xs">
@@ -535,8 +615,24 @@ export const AcertoCaixa: React.FC<Props> = ({
             {/* Expected Summary Box */}
             <div className="p-3 rounded-lg bg-slate-900 text-white space-y-1.5 text-xs font-mono">
               <div className="flex justify-between text-slate-300">
-                <span className="text-[11px] font-bold text-emerald-300">💵 Dinheiro Físico Esperado:</span>
+                <span className="text-[11px] font-bold text-emerald-300">💵 Dinheiro das Vendas:</span>
                 <span className="font-black text-white text-xs">{formatarMoeda(totalDinheiroEsperado)}</span>
+              </div>
+              {trocoInicialTurno > 0 && incluirTrocoInicialNoAcerto && (
+                <div className="flex justify-between text-amber-200 text-[11px]">
+                  <span>🪙 Troco Inicial do Turno:</span>
+                  <span className="font-bold">+ {formatarMoeda(trocoInicialTurno)}</span>
+                </div>
+              )}
+              {trocoInicialTurno > 0 && !incluirTrocoInicialNoAcerto && (
+                <div className="flex justify-between text-sky-300 text-[10px]">
+                  <span>🪙 Troco Inicial (Sangria Parcial):</span>
+                  <span>Permanece c/ entregador</span>
+                </div>
+              )}
+              <div className="flex justify-between text-emerald-200 border-b border-slate-800 pb-1.5 text-[11px] font-black">
+                <span>💰 Dinheiro Total Esperado (Base):</span>
+                <span>{formatarMoeda(totalDinheiroComTrocoEsperado)}</span>
               </div>
               <div className="flex justify-between text-slate-300 text-[11px]">
                 <span className="text-purple-300">⚡ Chave PIX:</span>
@@ -594,20 +690,48 @@ export const AcertoCaixa: React.FC<Props> = ({
                   </div>
                 </div>
 
-                <div className="pt-2 border-t border-blue-200 dark:border-blue-800">
-                  <label className="block font-bold text-slate-800 dark:text-slate-200 mb-1 flex items-center gap-1">
-                    <Gauge className="w-3.5 h-3.5 text-blue-600" />
-                    Odômetro na Devolução (KM Final):
-                  </label>
+                {pedidosEmRotaEntregador.length > 0 && (
+                  <div className="p-2 rounded-lg bg-amber-100 border border-amber-300 text-amber-900 text-[11px] font-bold flex items-center gap-1.5">
+                    <AlertTriangle className="w-3.5 h-3.5 text-amber-600 shrink-0" />
+                    <span>
+                      Atenção: {pedidosEmRotaEntregador.length} pedido(s) ainda estão EM ROTA com este entregador.
+                    </span>
+                  </div>
+                )}
+
+                <label className="flex items-start gap-2 pt-2 border-t border-blue-200 dark:border-blue-800 cursor-pointer select-none">
                   <input
-                    type="number"
-                    min={turnoAtivo.kmInicial}
-                    value={kmFinalInput}
-                    onChange={(e) => setKmFinalInput(e.target.value)}
-                    placeholder={`Ex: ${turnoAtivo.kmInicial + 15}`}
-                    className="w-full px-2.5 py-1.5 rounded-lg border border-blue-300 dark:border-blue-700 bg-white dark:bg-slate-900 font-mono font-bold text-xs text-slate-900 dark:text-white"
+                    type="checkbox"
+                    checked={encerrarTurnoNoAcerto}
+                    onChange={(e) => setEncerrarTurnoNoAcerto(e.target.checked)}
+                    className="mt-0.5 rounded border-blue-300 text-blue-600 focus:ring-blue-500"
                   />
-                </div>
+                  <div>
+                    <span className="block font-bold text-slate-800 dark:text-slate-100 text-[11px]">
+                      Encerrar turno/jornada e devolver veículo ao concluir este acerto
+                    </span>
+                    <span className="block text-[10px] text-slate-600 dark:text-slate-400">
+                      Desmarque para fazer apenas uma <strong>Sangria / Acerto Parcial</strong> mantendo o turno e o troco em aberto na rua.
+                    </span>
+                  </div>
+                </label>
+
+                {encerrarTurnoNoAcerto && (
+                  <div className="pt-2 border-t border-blue-200 dark:border-blue-800">
+                    <label className="block font-bold text-slate-800 dark:text-slate-200 mb-1 flex items-center gap-1">
+                      <Gauge className="w-3.5 h-3.5 text-blue-600" />
+                      Odômetro na Devolução (KM Final):
+                    </label>
+                    <input
+                      type="number"
+                      min={turnoAtivo.kmInicial}
+                      value={kmFinalInput}
+                      onChange={(e) => setKmFinalInput(e.target.value)}
+                      placeholder={`Ex: ${turnoAtivo.kmInicial + 15}`}
+                      className="w-full px-2.5 py-1.5 rounded-lg border border-blue-300 dark:border-blue-700 bg-white dark:bg-slate-900 font-mono font-bold text-xs text-slate-900 dark:text-white"
+                    />
+                  </div>
+                )}
               </div>
             ) : (
               <div className="p-3 rounded-xl bg-slate-100 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 flex items-center justify-between text-xs">
@@ -634,7 +758,7 @@ export const AcertoCaixa: React.FC<Props> = ({
                   step="0.01"
                   value={dinheiroContado}
                   onChange={(e) => setDinheiroContado(e.target.value)}
-                  placeholder={totalDinheiroEsperado > 0 ? String(totalDinheiroEsperado) : '0.00'}
+                  placeholder={totalDinheiroComTrocoEsperado > 0 ? String(totalDinheiroComTrocoEsperado) : '0.00'}
                   className="w-full px-2.5 py-1.5 rounded-lg border border-slate-300 font-black text-xs text-slate-900 focus:ring-2 focus:ring-emerald-500/20"
                 />
               </div>
@@ -699,13 +823,35 @@ export const AcertoCaixa: React.FC<Props> = ({
             {/* Action Button: Finalizar Acerto */}
             <button
               id="btn-finalizar-acerto-turno"
-              disabled={fechando || (pedidosSelecionados.length === 0 && !turnoAtivo)}
+              disabled={fechando || (pedidosSelecionados.length === 0 && !(turnoAtivo && encerrarTurnoNoAcerto))}
               onClick={handleFecharCaixa}
-              className="w-full py-2 rounded-lg bg-slate-900 hover:bg-slate-800 disabled:opacity-40 text-white font-black text-xs flex items-center justify-center gap-1.5 transition-all shadow-xs active:scale-98"
+              className="w-full py-2 rounded-lg bg-slate-900 hover:bg-slate-800 disabled:opacity-40 text-white font-black text-xs flex items-center justify-center gap-1.5 transition-all shadow-xs active:scale-98 cursor-pointer"
             >
               <Lock className="w-3.5 h-3.5" />
-              <span>{fechando ? 'Processando Fechamento...' : 'Concluir Acerto & Fechar Turno'}</span>
+              <span>
+                {fechando
+                  ? 'Processando Fechamento...'
+                  : turnoAtivo && !encerrarTurnoNoAcerto
+                  ? 'Concluir Sangria (Manter Turno Aberto)'
+                  : 'Concluir Acerto & Fechar Turno'}
+              </span>
             </button>
+
+            {(turnoAtivo || pedidosParaAcerto.length > 0 || pedidosEmRotaEntregador.length > 0) &&
+              entregadores.filter((e) => e.id !== entregadorId && e.status !== 'FOLGA').length > 0 && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    const primeiroDestino = entregadores.find((e) => e.id !== entregadorId && e.status !== 'FOLGA');
+                    setEntregadorDestinoTransferencia(primeiroDestino?.id || '');
+                    setModalTransferenciaAberto(true);
+                  }}
+                  className="w-full py-2 rounded-lg bg-amber-100 hover:bg-amber-200 border border-amber-300 text-amber-950 font-black text-xs flex items-center justify-center gap-1.5 transition-all cursor-pointer"
+                >
+                  <ArrowLeftRight className="w-3.5 h-3.5 text-amber-700" />
+                  <span>Transferir Caixa / Rota p/ Outro Entregador (Sem Conferência)</span>
+                </button>
+              )}
           </div>
 
           {/* Last Settlement Card Receipt */}
@@ -739,6 +885,113 @@ export const AcertoCaixa: React.FC<Props> = ({
         </div>
       </div>
       )}
+      {/* Modal Transferência Rápida de Caixa Sem Conferência */}
+      {modalTransferenciaAberto && (
+        <div className="fixed inset-0 z-50 bg-black/60 backdrop-blur-xs flex items-center justify-center p-4 animate-fade-in">
+          <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 rounded-2xl w-full max-w-md overflow-hidden shadow-2xl">
+            <div className="px-5 py-3.5 border-b border-amber-200 dark:border-amber-800/60 flex items-center justify-between bg-amber-50 dark:bg-amber-950/40">
+              <div className="flex items-center gap-2">
+                <ArrowLeftRight className="w-5 h-5 text-amber-600" />
+                <div>
+                  <h3 className="font-black text-sm text-slate-900 dark:text-white">
+                    Transferir Caixa & Rota (Sem Conferência)
+                  </h3>
+                  <p className="text-[11px] text-amber-800 dark:text-amber-300">
+                    De {entregadorSelecionado?.nome} para outro entregador assumir
+                  </p>
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={() => setModalTransferenciaAberto(false)}
+                className="text-slate-400 hover:text-slate-700 dark:hover:text-white font-bold"
+              >
+                ✕
+              </button>
+            </div>
+
+            <form onSubmit={handleTransferirCaixaSemConferencia} className="p-5 space-y-4 text-xs">
+              <div className="p-3 rounded-xl bg-amber-50/80 dark:bg-amber-950/30 border border-amber-200 dark:border-amber-800 text-amber-900 dark:text-amber-200 text-[11px] leading-relaxed">
+                Use quando o entregador precisar parar com urgência e repassar a pochete (troco + dinheiro das entregas já feitas) e as rotas em aberto sem parar para conferir e fechar agora.
+              </div>
+
+              <div className="p-3 rounded-xl bg-slate-900 text-white space-y-1.5 font-mono text-[11px]">
+                <div className="flex justify-between">
+                  <span className="text-slate-300">Entregas já feitas (aguardando acerto):</span>
+                  <strong className="text-emerald-400">
+                    {pedidosParaAcerto.length} pedido(s) • {formatarMoeda(totalDinheiroEsperado)} esp.
+                  </strong>
+                </div>
+                <div className="flex justify-between">
+                  <span className="text-slate-300">Troco inicial do turno repassado:</span>
+                  <strong className="text-amber-300">{formatarMoeda(trocoInicialTurno)}</strong>
+                </div>
+                <div className="flex justify-between">
+                  <span className="text-slate-300">Entregas ainda EM ROTA na rua:</span>
+                  <strong className="text-sky-300">{pedidosEmRotaEntregador.length} pedido(s)</strong>
+                </div>
+                <div className="flex justify-between pt-1.5 border-t border-slate-700 font-black text-xs text-emerald-300">
+                  <span>Espécie Estimada Repassada:</span>
+                  <span>{formatarMoeda(totalDinheiroEsperado + trocoInicialTurno)}</span>
+                </div>
+              </div>
+
+              <div>
+                <label className="block font-bold text-slate-700 dark:text-slate-300 mb-1">
+                  Entregador que vai assumir o Caixa e Rota *
+                </label>
+                <select
+                  required
+                  value={entregadorDestinoTransferencia}
+                  onChange={(e) => setEntregadorDestinoTransferencia(e.target.value)}
+                  className="w-full p-2.5 rounded-xl border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 text-slate-900 dark:text-white font-bold"
+                >
+                  <option value="">Selecione quem vai assumir...</option>
+                  {entregadores
+                    .filter((e) => e.id !== entregadorId && e.status !== 'FOLGA')
+                    .map((ent) => (
+                      <option key={ent.id} value={ent.id}>
+                        🛵 {ent.nome} ({ent.veiculo})
+                      </option>
+                    ))}
+                </select>
+              </div>
+
+              <div>
+                <label className="block font-bold text-slate-700 dark:text-slate-300 mb-1">
+                  Motivo / Observação do Repasse
+                </label>
+                <input
+                  type="text"
+                  value={motivoTransferencia}
+                  onChange={(e) => setMotivoTransferencia(e.target.value)}
+                  placeholder="Ex: Troca de turno na corrida / imprevisto pessoal..."
+                  className="w-full p-2.5 rounded-xl border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 text-slate-900 dark:text-white"
+                />
+              </div>
+
+              <div className="pt-2 border-t border-slate-100 dark:border-slate-800 flex justify-end gap-2">
+                <button
+                  type="button"
+                  onClick={() => setModalTransferenciaAberto(false)}
+                  className="px-4 py-2 rounded-xl bg-slate-100 dark:bg-slate-800 text-slate-700 dark:text-slate-300 font-bold"
+                >
+                  Cancelar
+                </button>
+                <button
+                  type="submit"
+                  disabled={transferindoCaixa || !entregadorDestinoTransferencia}
+                  className="px-4 py-2 rounded-xl bg-amber-500 hover:bg-amber-600 text-slate-950 font-black shadow-md flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
+                >
+                  <ArrowLeftRight className="w-4 h-4" />
+                  <span>{transferindoCaixa ? 'Transferindo...' : 'Confirmar Transferência'}</span>
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
+
       {/* Modal Abertura de Turno */}
       <AberturaTurnoModal
         isOpen={modalAberturaTurno}

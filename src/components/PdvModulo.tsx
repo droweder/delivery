@@ -13,8 +13,10 @@ import {
   TipoVendaItem,
   Usuario,
 } from '../types';
-import {  formatarMoeda,
+import {
+  formatarMoeda,
   formatarDataHora,
+  imprimirReciboQuitacaoFiado,
 } from '../lib/thermalPrinter';
 import {
   Search,
@@ -59,6 +61,9 @@ import {
   Columns,
   Eye,
   EyeOff,
+  Store,
+  RefreshCw,
+  Ban,
 } from 'lucide-react';
 import { abrirWhatsApp, gerarMensagemWhatsApp } from '../utils/whatsapp';
 import { ModalImportarProdutosErp } from './ModalImportarProdutosErp';
@@ -98,6 +103,8 @@ interface Props {
   entregadores?: Entregador[];
   onDespacharPedidos?: (pedidosIds: string[], entregadorId: string, imprimir?: boolean) => Promise<void>;
   onVisualizarComanda?: (pedido: Pedido) => void;
+  onPedidoAtualizado?: () => void;
+  onAbrirTurnoModal?: () => void;
 }
 
 interface ItemCarrinho {
@@ -125,6 +132,8 @@ export const PdvModulo: React.FC<Props> = ({
   entregadores = [],
   onDespacharPedidos,
   onVisualizarComanda,
+  onPedidoAtualizado,
+  onAbrirTurnoModal,
 }) => {
   // Search & Client State
   const [buscaCliente, setBuscaCliente] = useState('');
@@ -227,7 +236,201 @@ export const PdvModulo: React.FC<Props> = ({
   // Pedidos por status para o Kanban integrado
   const pedidosPendentes = pedidos.filter((p) => p.status === 'PENDENTE');
   const pedidosEmRota = pedidos.filter((p) => p.status === 'EM_ROTA');
-  const entregadoresAtivos = entregadores.filter((e) => e.ativo);
+  const pedidosDevolvidos = pedidos.filter(
+    (p) => p.status === 'DEVOLVIDO_CORRECAO' || p.devolvidoParaCorrecao
+  );
+  const entregadoresAtivos = entregadores.filter((e) => e.status !== 'FOLGA');
+
+  // Último pedido válido do cliente selecionado (para botão Repetir Pedido)
+  const ultimoPedidoDoCliente = clienteSelecionado
+    ? pedidos.find((p) => p.clienteId === clienteSelecionado.id && p.status !== 'CANCELADO')
+    : undefined;
+
+  // Estados auxiliares Balcão / Fiado / Devolução
+  const [modalReceberFiadoPdv, setModalReceberFiadoPdv] = useState(false);
+  const [valorFiadoPdv, setValorFiadoPdv] = useState('');
+  const [formaFiadoPdv, setFormaFiadoPdv] = useState<FormaPagamento>('DINHEIRO');
+  const [imprimirReciboFiadoPdv, setImprimirReciboFiadoPdv] = useState(true);
+  const [recebendoFiadoPdv, setRecebendoFiadoPdv] = useState(false);
+  const [processandoDevolvidoId, setProcessandoDevolvidoId] = useState<string | null>(null);
+
+  const handleSelecionarClienteBalcao = async () => {
+    const existente = clientes.find((c) =>
+      /consumidor\s+balc[aã]o|cliente\s+balc[aã]o/i.test(c.nome)
+    );
+    if (existente) {
+      setClienteSelecionado(existente);
+      setBuscaCliente(existente.nome);
+      setTipoEntrega('RETIRADA_BALCAO');
+      setTaxaEntrega('0');
+      return;
+    }
+
+    const bairroPadrao = bairros[0];
+    const novoBalcao: Cliente = {
+      id: `c_balcao_${Date.now()}`,
+      nome: 'Consumidor Balcão',
+      telefone: '(00) 00000-0000',
+      endereco: 'Retirada no Balcão',
+      numero: 'S/N',
+      bairroId: bairroPadrao?.id || 'b1',
+      bairroNome: bairroPadrao?.nome || 'Balcão',
+      lat: -23.55052,
+      lng: -46.633308,
+      saldoDevedor: 0,
+      totalPedidos: 0,
+      vasilhamesPendentes: { P13: 0, P20L: 0 },
+    };
+
+    try {
+      if (onSalvarCliente) {
+        await onSalvarCliente(novoBalcao);
+      } else {
+        onNovoCliente(novoBalcao);
+      }
+      setClienteSelecionado(novoBalcao);
+      setBuscaCliente(novoBalcao.nome);
+      setTipoEntrega('RETIRADA_BALCAO');
+      setTaxaEntrega('0');
+    } catch (err: any) {
+      alert('Não foi possível selecionar o cliente balcão: ' + (err?.message || 'Erro'));
+    }
+  };
+
+  const handleRepetirUltimoPedido = () => {
+    if (!ultimoPedidoDoCliente) return;
+    const novosItens: ItemCarrinho[] = [];
+    ultimoPedidoDoCliente.itens.forEach((it) => {
+      const prod = produtos.find((p) => p.id === it.produtoId);
+      if (prod) {
+        novosItens.push({
+          produto: prod,
+          tipoVenda: it.tipoVenda || 'RECARGA',
+          quantidade: it.quantidade,
+        });
+      }
+    });
+    if (novosItens.length === 0) {
+      alert('Os produtos do último pedido não estão mais disponíveis no catálogo.');
+      return;
+    }
+    setCarrinho(novosItens);
+    if (ultimoPedidoDoCliente.formaPagamentoPrevista) {
+      setFormaPagamento(ultimoPedidoDoCliente.formaPagamentoPrevista);
+    }
+    setSucessoFeedback(
+      `Itens do pedido ${ultimoPedidoDoCliente.codigo} carregados no carrinho!`
+    );
+    setTimeout(() => setSucessoFeedback(null), 4000);
+  };
+
+  const handleCorrigirReenviarPedido = async (pedido: Pedido) => {
+    const notaCorrecao = window.prompt(
+      `Observação de correção para reenviar o pedido ${pedido.codigo} para fila (PENDENTE):`,
+      pedido.observacoes || ''
+    );
+    if (notaCorrecao === null) return;
+    setProcessandoDevolvidoId(pedido.id);
+    try {
+      const res = await fetch(`/api/pedidos/${pedido.id}/corrigir-reenviar`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          observacoes: notaCorrecao,
+          corrigidoPorNome: usuarioLogado?.nome || 'Atendente PDV',
+        }),
+      });
+      if (!res.ok) {
+        const err = await res.json().catch(() => ({}));
+        throw new Error(err.error || 'Falha ao reenviar pedido corrigido');
+      }
+      setSucessoFeedback(`Pedido ${pedido.codigo} corrigido e devolvido à fila PENDENTE!`);
+      onPedidoAtualizado?.();
+      setTimeout(() => setSucessoFeedback(null), 5000);
+    } catch (err: any) {
+      alert(err?.message || 'Erro ao corrigir pedido');
+    } finally {
+      setProcessandoDevolvidoId(null);
+    }
+  };
+
+  const handleCancelarPedidoDevolvido = async (pedido: Pedido) => {
+    if (!confirm(`Cancelar definitivamente o pedido ${pedido.codigo} de ${pedido.cliente?.nome}?`)) {
+      return;
+    }
+    setProcessandoDevolvidoId(pedido.id);
+    try {
+      const res = await fetch(`/api/pedidos/${pedido.id}/cancelar`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          motivo: 'Cancelado no PDV após devolução do entregador',
+        }),
+      });
+      if (!res.ok) {
+        const err = await res.json().catch(() => ({}));
+        throw new Error(err.error || 'Falha ao cancelar pedido');
+      }
+      setSucessoFeedback(`Pedido ${pedido.codigo} cancelado.`);
+      onPedidoAtualizado?.();
+      setTimeout(() => setSucessoFeedback(null), 5000);
+    } catch (err: any) {
+      alert(err?.message || 'Erro ao cancelar pedido');
+    } finally {
+      setProcessandoDevolvidoId(null);
+    }
+  };
+
+  const handleConfirmarFiadoPdv = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!clienteSelecionado) return;
+    const valorNum = Number(String(valorFiadoPdv).replace(',', '.'));
+    if (!Number.isFinite(valorNum) || valorNum <= 0) {
+      alert('Informe um valor válido maior que zero.');
+      return;
+    }
+    setRecebendoFiadoPdv(true);
+    try {
+      const res = await fetch(`/api/clientes/${clienteSelecionado.id}/liquidar-fiado`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          valorPago: valorNum,
+          formaPagamento: formaFiadoPdv,
+          usuarioResponsavel: usuarioLogado?.nome || 'Atendente Balcão',
+        }),
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        alert(data.error || 'Erro ao baixar fiado do cliente.');
+        return;
+      }
+      const snapshotRecibo = {
+        clienteNome: clienteSelecionado.nome,
+        telefone: clienteSelecionado.telefone,
+        valorPago: Number(data.valorAbatido),
+        formaPagamento: formaFiadoPdv,
+        saldoAnterior: Number(data.saldoAnterior),
+        saldoAtual: Number(data.saldoAtual),
+        operador: usuarioLogado?.nome || 'Atendente Balcão',
+      };
+      setClienteSelecionado((prev) => (prev ? { ...prev, saldoDevedor: data.saldoAtual } : null));
+      setModalReceberFiadoPdv(false);
+      setValorFiadoPdv('');
+      setSucessoFeedback(
+        `Recebido ${formatarMoeda(data.valorAbatido)} (${formaFiadoPdv.replace('_', ' ')}) de fiado! Saldo restante: ${formatarMoeda(data.saldoAtual)}.`
+      );
+      onPedidoAtualizado?.();
+      if (imprimirReciboFiadoPdv) {
+        imprimirReciboQuitacaoFiado(snapshotRecibo);
+      }
+      setTimeout(() => setSucessoFeedback(null), 5000);
+    } catch (err: any) {
+      alert(err?.message || 'Erro de conexão ao baixar fiado.');
+    } finally {
+      setRecebendoFiadoPdv(false);
+    }
+  };
 
   // Cálculo Dinâmico da Estimativa de Tempo de Entrega com base nas entregas pendentes
   const calcularPrevisaoEntrega = () => {
@@ -336,7 +539,10 @@ export const PdvModulo: React.FC<Props> = ({
     return acc + preco * item.quantidade;
   }, 0);
 
-  const valorTaxaEntrega = Math.max(0, parseFloat(String(taxaEntrega).replace(',', '.')) || 0);
+  const valorTaxaEntrega =
+    tipoEntrega === 'RETIRADA_BALCAO'
+      ? 0
+      : Math.max(0, parseFloat(String(taxaEntrega).replace(',', '.')) || 0);
   const valorDesconto = Math.max(0, parseFloat(String(desconto).replace(',', '.')) || 0);
   const total = Math.max(0, subtotal + (clienteSelecionado ? valorTaxaEntrega : 0) - valorDesconto);
 
@@ -669,8 +875,8 @@ export const PdvModulo: React.FC<Props> = ({
         setBuscaCliente(clienteAtualizado.telefone);
 
         // Se o bairro mudou e tem taxa, atualiza taxa do PDV
-        if (bairro && typeof bairro.taxa === 'number' && bairro.taxa >= 0) {
-          setTaxaEntrega(String(bairro.taxa));
+        if (bairro && typeof bairro.taxaEntrega === 'number' && bairro.taxaEntrega >= 0) {
+          setTaxaEntrega(String(bairro.taxaEntrega));
         }
 
         setModalNovoCliente(false);
@@ -705,8 +911,8 @@ export const PdvModulo: React.FC<Props> = ({
 
         setClienteSelecionado(novo);
         setBuscaCliente(novo.telefone);
-        if (bairro && typeof bairro.taxa === 'number' && bairro.taxa >= 0) {
-          setTaxaEntrega(String(bairro.taxa));
+        if (bairro && typeof bairro.taxaEntrega === 'number' && bairro.taxaEntrega >= 0) {
+          setTaxaEntrega(String(bairro.taxaEntrega));
         }
         setModalNovoCliente(false);
       }
@@ -752,6 +958,13 @@ export const PdvModulo: React.FC<Props> = ({
       );
       if (pagamentosValidos.length === 0) {
         alert('Informe ao menos uma forma de pagamento com valor maior que zero!');
+        return;
+      }
+      const somaPagamentos = pagamentosValidos.reduce((acc, p) => acc + Number(p.valor), 0);
+      if (Math.abs(somaPagamentos - total) > 0.05) {
+        alert(
+          `A soma dos pagamentos divididos (${formatarMoeda(somaPagamentos)}) deve ser igual ao total do pedido (${formatarMoeda(total)}).`
+        );
         return;
       }
       pagamentosPrevistosPayload = pagamentosValidos.map((p) => ({
@@ -818,7 +1031,11 @@ export const PdvModulo: React.FC<Props> = ({
       }
       const novoPedido = await res.json();
 
-      setSucessoFeedback(`Pedido ${novoPedido.codigo} criado com sucesso! Status: PENDENTE`);
+      setSucessoFeedback(
+        novoPedido.status === 'CONCLUIDO'
+          ? `Venda Balcão ${novoPedido.codigo} concluída! Estoque e financeiro atualizados.`
+          : `Pedido ${novoPedido.codigo} criado com sucesso! Status: ${novoPedido.status}`
+      );
       setUltimoPedidoCriado(novoPedido);
       onPedidoCriado(novoPedido, imprimirDireto);
 
@@ -887,6 +1104,61 @@ export const PdvModulo: React.FC<Props> = ({
         </button>
       </TopBarActions>
 
+      {/* Banner de Pedidos Devolvidos pelo Entregador para Correção */}
+      {pedidosDevolvidos.length > 0 && (
+        <div className="p-3 rounded-2xl bg-rose-50 dark:bg-rose-950/50 border border-rose-300 dark:border-rose-800 shadow-xs space-y-2 animate-fade-in">
+          <div className="flex items-center gap-2 text-rose-800 dark:text-rose-200 font-extrabold text-xs">
+            <AlertTriangle className="w-4 h-4 text-rose-600 shrink-0" />
+            <span>
+              {pedidosDevolvidos.length} pedido(s) devolvido(s) pelo entregador aguardando correção no balcão
+            </span>
+          </div>
+          <div className="space-y-1.5">
+            {pedidosDevolvidos.map((pDev) => (
+              <div
+                key={pDev.id}
+                className="flex flex-wrap items-center justify-between gap-2 bg-white/90 dark:bg-slate-900/90 px-3 py-2 rounded-xl border border-rose-200 dark:border-rose-800/70 text-xs"
+              >
+                <div className="min-w-0">
+                  <div className="font-bold text-slate-900 dark:text-white flex items-center gap-1.5 flex-wrap">
+                    <span className="font-mono text-rose-700 dark:text-rose-400">{pDev.codigo}</span>
+                    <span>— {pDev.cliente?.nome}</span>
+                    <span className="text-[10px] font-semibold text-slate-500">
+                      ({formatarMoeda(pDev.total)})
+                    </span>
+                  </div>
+                  {(pDev.motivoDevolucao || pDev.observacoes) && (
+                    <div className="text-[11px] text-rose-700 dark:text-rose-300 truncate max-w-xl">
+                      Motivo: {pDev.motivoDevolucao || pDev.observacoes}
+                    </div>
+                  )}
+                </div>
+                <div className="flex items-center gap-1.5 shrink-0">
+                  <button
+                    type="button"
+                    disabled={processandoDevolvidoId === pDev.id}
+                    onClick={() => handleCorrigirReenviarPedido(pDev)}
+                    className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-blue-600 hover:bg-blue-700 text-white font-bold text-[11px] cursor-pointer disabled:opacity-50"
+                  >
+                    <RefreshCw className="w-3 h-3" />
+                    <span>Corrigir e Reenviar</span>
+                  </button>
+                  <button
+                    type="button"
+                    disabled={processandoDevolvidoId === pDev.id}
+                    onClick={() => handleCancelarPedidoDevolvido(pDev)}
+                    className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-rose-600 hover:bg-rose-700 text-white font-bold text-[11px] cursor-pointer disabled:opacity-50"
+                  >
+                    <Ban className="w-3 h-3" />
+                    <span>Cancelar</span>
+                  </button>
+                </div>
+              </div>
+            ))}
+          </div>
+        </div>
+      )}
+
       {/* Alerta de Sucesso / Feedback de Pedido */}
       {sucessoFeedback && (
         <div className="flex flex-wrap items-center justify-between gap-2.5 bg-emerald-50 dark:bg-emerald-950/70 text-emerald-800 dark:text-emerald-300 border border-emerald-200 dark:border-emerald-800 p-3 rounded-xl text-xs font-bold animate-fade-in shadow-xs">
@@ -894,16 +1166,71 @@ export const PdvModulo: React.FC<Props> = ({
             <CheckCircle2 className="w-4 h-4 text-emerald-600 dark:text-emerald-400 shrink-0" />
             <span>{sucessoFeedback}</span>
           </div>
-          {ultimoPedidoCriado && ultimoPedidoCriado.cliente?.telefone && (
-            <button
-              onClick={() => abrirWhatsApp(ultimoPedidoCriado.cliente.telefone, gerarMensagemWhatsApp(ultimoPedidoCriado, 'CONFIRMACAO'))}
-              className="inline-flex items-center gap-1.5 px-3 py-1.5 bg-emerald-600 hover:bg-emerald-700 text-white rounded-lg text-xs font-extrabold shadow-sm transition-all cursor-pointer active:scale-95"
-              title="Disparar confirmação e resumo completo no WhatsApp do cliente"
-            >
-              <MessageCircle className="w-3.5 h-3.5" />
-              <span>Enviar Confirmação WhatsApp</span>
-            </button>
-          )}
+          <div className="flex flex-wrap items-center gap-2">
+            {ultimoPedidoCriado && onDespacharPedidos && entregadores.length > 0 && ultimoPedidoCriado.status === 'PENDENTE' && (
+              <div className="flex items-center gap-1.5 bg-white/80 dark:bg-slate-900/80 px-2 py-1 rounded-lg border border-emerald-300 dark:border-emerald-700">
+                <select
+                  value={entregadorDestinoKanban}
+                  onChange={(e) => setEntregadorDestinoKanban(e.target.value)}
+                  className="bg-transparent text-slate-900 dark:text-white text-xs font-bold focus:outline-none"
+                >
+                  {entregadores.map((ent) => (
+                    <option key={ent.id} value={ent.id}>
+                      🛵 {ent.nome}
+                    </option>
+                  ))}
+                </select>
+                <button
+                  type="button"
+                  disabled={despachandoKanban || !entregadorDestinoKanban}
+                  onClick={async () => {
+                    try {
+                      setDespachandoKanban(true);
+                      await onDespacharPedidos([ultimoPedidoCriado.id], entregadorDestinoKanban, false);
+                      setSucessoFeedback(`Pedido ${ultimoPedidoCriado.codigo} despachado para a rota!`);
+                      setUltimoPedidoCriado((prev) => (prev ? { ...prev, status: 'EM_ROTA' } : null));
+                    } catch (err: any) {
+                      alert('Erro ao despachar: ' + err.message);
+                    } finally {
+                      setDespachandoKanban(false);
+                    }
+                  }}
+                  className="px-2.5 py-1 bg-blue-600 hover:bg-blue-700 text-white rounded-md text-[11px] font-black transition-all cursor-pointer disabled:opacity-50"
+                >
+                  🛵 Despachar Agora
+                </button>
+                <button
+                  type="button"
+                  disabled={despachandoKanban || !entregadorDestinoKanban}
+                  onClick={async () => {
+                    try {
+                      setDespachandoKanban(true);
+                      await onDespacharPedidos([ultimoPedidoCriado.id], entregadorDestinoKanban, true);
+                      setSucessoFeedback(`Pedido ${ultimoPedidoCriado.codigo} impresso e despachado!`);
+                      setUltimoPedidoCriado((prev) => (prev ? { ...prev, status: 'EM_ROTA' } : null));
+                    } catch (err: any) {
+                      alert('Erro ao despachar: ' + err.message);
+                    } finally {
+                      setDespachandoKanban(false);
+                    }
+                  }}
+                  className="px-2.5 py-1 bg-slate-800 hover:bg-slate-900 text-white rounded-md text-[11px] font-black transition-all cursor-pointer disabled:opacity-50"
+                >
+                  🖨️ Despachar + Comanda
+                </button>
+              </div>
+            )}
+            {ultimoPedidoCriado && ultimoPedidoCriado.cliente?.telefone && (
+              <button
+                onClick={() => abrirWhatsApp(ultimoPedidoCriado.cliente.telefone, gerarMensagemWhatsApp(ultimoPedidoCriado, 'CONFIRMACAO'))}
+                className="inline-flex items-center gap-1.5 px-3 py-1.5 bg-emerald-600 hover:bg-emerald-700 text-white rounded-lg text-xs font-extrabold shadow-sm transition-all cursor-pointer active:scale-95"
+                title="Disparar confirmação e resumo completo no WhatsApp do cliente"
+              >
+                <MessageCircle className="w-3.5 h-3.5" />
+                <span>Enviar Confirmação WhatsApp</span>
+              </button>
+            )}
+          </div>
         </div>
       )}
 
@@ -1053,14 +1380,25 @@ export const PdvModulo: React.FC<Props> = ({
                 </div>
                 <h3 className="font-bold text-slate-900 text-xs sm:text-sm">1. Identificação do Cliente</h3>
               </div>
-              <button
-                id="btn-open-new-client-modal"
-                onClick={handleAbrirNovoCliente}
-                className="flex items-center gap-1 px-2 py-0.5 rounded-lg text-[11px] font-bold text-blue-700 bg-blue-100/80 hover:bg-blue-200 transition-colors border border-blue-300 cursor-pointer shadow-2xs"
-              >
-                <UserPlus className="w-3 h-3" />
-                Novo
-              </button>
+              <div className="flex items-center gap-1.5">
+                <button
+                  type="button"
+                  onClick={handleSelecionarClienteBalcao}
+                  title="Selecionar Consumidor Balcão para retirada presencial sem taxa"
+                  className="flex items-center gap-1 px-2 py-0.5 rounded-lg text-[11px] font-bold text-emerald-800 bg-emerald-100/90 hover:bg-emerald-200 transition-colors border border-emerald-300 cursor-pointer shadow-2xs"
+                >
+                  <Store className="w-3 h-3" />
+                  Balcão
+                </button>
+                <button
+                  id="btn-open-new-client-modal"
+                  onClick={handleAbrirNovoCliente}
+                  className="flex items-center gap-1 px-2 py-0.5 rounded-lg text-[11px] font-bold text-blue-700 bg-blue-100/80 hover:bg-blue-200 transition-colors border border-blue-300 cursor-pointer shadow-2xs"
+                >
+                  <UserPlus className="w-3 h-3" />
+                  Novo
+                </button>
+              </div>
             </div>
 
             {/* Aviso quando não há clientes cadastrados */}
@@ -1126,9 +1464,11 @@ export const PdvModulo: React.FC<Props> = ({
                     onClick={() => {
                       setClienteSelecionado(c);
                       setBuscaCliente(c.telefone);
-                      const b = bairros.find((b) => b.id === c.bairroId || b.nome.toLowerCase() === c.bairroNome?.toLowerCase());
-                      if (b && typeof b.taxa === 'number' && b.taxa >= 0) {
-                        setTaxaEntrega(String(b.taxa));
+                      const b = [...bairros, ...bairrosExtras].find(
+                        (bx) => bx.id === c.bairroId || bx.nome.toLowerCase() === c.bairroNome?.toLowerCase()
+                      );
+                      if (b && typeof b.taxaEntrega === 'number' && b.taxaEntrega >= 0) {
+                        setTaxaEntrega(String(b.taxaEntrega));
                       }
                     }}
                     className="p-2 hover:bg-slate-200/80 cursor-pointer transition-colors flex items-center justify-between text-xs"
@@ -1212,6 +1552,46 @@ export const PdvModulo: React.FC<Props> = ({
                   <div className="text-rose-600 font-bold text-[10px] pt-0.5 border-t border-rose-200">
                     [!] Cascos Pendentes: {clienteSelecionado.vasilhamesPendentes.P13} P13,{' '}
                     {clienteSelecionado.vasilhamesPendentes.P20L} Água
+                  </div>
+                )}
+
+                {(clienteSelecionado.saldoDevedor || 0) > 0 && (
+                  <div className="flex items-center justify-between gap-2 pt-1 border-t border-rose-200/80 text-[10px]">
+                    <span className="font-bold text-rose-700">
+                      Fiado em aberto: {formatarMoeda(clienteSelecionado.saldoDevedor || 0)}
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setValorFiadoPdv(Number(clienteSelecionado.saldoDevedor || 0).toFixed(2));
+                        setModalReceberFiadoPdv(true);
+                      }}
+                      className="px-2 py-0.5 rounded bg-emerald-600 hover:bg-emerald-700 text-white font-bold cursor-pointer"
+                    >
+                      Receber Fiado
+                    </button>
+                  </div>
+                )}
+
+                {ultimoPedidoDoCliente && (
+                  <div className="flex items-center justify-between gap-2 pt-1 border-t border-blue-200/70 text-[10px]">
+                    <span className="text-slate-600 truncate">
+                      Último ({ultimoPedidoDoCliente.codigo}):{' '}
+                      <strong>
+                        {ultimoPedidoDoCliente.itens
+                          .map((i) => `${i.quantidade}x ${i.nomeProduto}`)
+                          .join(', ')}
+                      </strong>
+                    </span>
+                    <button
+                      type="button"
+                      onClick={handleRepetirUltimoPedido}
+                      className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-blue-600 hover:bg-blue-700 text-white font-bold shrink-0 cursor-pointer"
+                      title="Copiar itens e pagamento do último pedido deste cliente"
+                    >
+                      <RefreshCw className="w-2.5 h-2.5" />
+                      <span>Repetir Pedido</span>
+                    </button>
                   </div>
                 )}
               </div>
@@ -1329,8 +1709,14 @@ export const PdvModulo: React.FC<Props> = ({
                 <div className="flex items-center bg-slate-200/80 p-0.5 rounded-lg border border-slate-300/70">
                   <button
                     type="button"
-                    onClick={() => setTipoEntrega('IMEDIATA')}
-                    className={`px-2 py-0.5 rounded-md text-[10px] font-bold transition-all ${
+                    onClick={() => {
+                      setTipoEntrega('IMEDIATA');
+                      if (clienteSelecionado && (Number(taxaEntrega) || 0) === 0) {
+                        const b = bairros.find((x) => x.id === clienteSelecionado.bairroId);
+                        if (b) setTaxaEntrega(String(b.taxaEntrega ?? 0));
+                      }
+                    }}
+                    className={`px-2 py-0.5 rounded-md text-[10px] font-bold transition-all cursor-pointer ${
                       tipoEntrega === 'IMEDIATA'
                         ? 'bg-blue-600 text-white shadow-xs'
                         : 'text-slate-700 hover:text-slate-950'
@@ -1340,8 +1726,14 @@ export const PdvModulo: React.FC<Props> = ({
                   </button>
                   <button
                     type="button"
-                    onClick={() => setTipoEntrega('AGENDADA')}
-                    className={`px-2 py-0.5 rounded-md text-[10px] font-bold transition-all ${
+                    onClick={() => {
+                      setTipoEntrega('AGENDADA');
+                      if (clienteSelecionado && (Number(taxaEntrega) || 0) === 0) {
+                        const b = bairros.find((x) => x.id === clienteSelecionado.bairroId);
+                        if (b) setTaxaEntrega(String(b.taxaEntrega ?? 0));
+                      }
+                    }}
+                    className={`px-2 py-0.5 rounded-md text-[10px] font-bold transition-all cursor-pointer ${
                       tipoEntrega === 'AGENDADA'
                         ? 'bg-amber-600 text-white shadow-xs'
                         : 'text-slate-700 hover:text-slate-950'
@@ -1349,10 +1741,34 @@ export const PdvModulo: React.FC<Props> = ({
                   >
                     ⏰ Agendada
                   </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setTipoEntrega('RETIRADA_BALCAO');
+                      setTaxaEntrega('0');
+                    }}
+                    className={`px-2 py-0.5 rounded-md text-[10px] font-bold transition-all cursor-pointer ${
+                      tipoEntrega === 'RETIRADA_BALCAO'
+                        ? 'bg-emerald-600 text-white shadow-xs'
+                        : 'text-slate-700 hover:text-slate-950'
+                    }`}
+                  >
+                    🏪 Balcão
+                  </button>
                 </div>
               </div>
 
-              {tipoEntrega === 'IMEDIATA' ? (
+              {tipoEntrega === 'RETIRADA_BALCAO' ? (
+                <div className="p-2 rounded-xl bg-emerald-50/90 border border-emerald-200 flex items-center justify-between text-[11px] text-emerald-900 shadow-2xs">
+                  <div className="flex items-center gap-1.5 font-medium">
+                    <Store className="w-3.5 h-3.5 text-emerald-600 shrink-0" />
+                    <span>Retirada no balcão (sem motoboy)</span>
+                  </div>
+                  <span className="font-bold text-[10px] bg-emerald-100 border border-emerald-300 px-2 py-0.2 rounded text-emerald-800">
+                    Baixa Direta
+                  </span>
+                </div>
+              ) : tipoEntrega === 'IMEDIATA' ? (
                 <div className="p-2 rounded-xl bg-blue-50/80 border border-blue-200 flex items-center justify-between text-[11px] text-blue-900 shadow-2xs">
                   <div className="flex items-center gap-1.5 font-medium">
                     <Clock className="w-3 h-3 text-blue-600 shrink-0" />
@@ -1591,20 +2007,34 @@ export const PdvModulo: React.FC<Props> = ({
                 id="btn-finalizar-pedido"
                 disabled={salvando || !clienteSelecionado || carrinho.length === 0}
                 onClick={() => handleFinalizarPedido(false)}
-                className="w-full flex items-center justify-center gap-1.5 py-2.5 rounded-xl bg-blue-600 hover:bg-blue-700 disabled:opacity-50 disabled:cursor-not-allowed text-white font-extrabold text-xs transition-all shadow-xs active:scale-98 cursor-pointer"
+                className={`w-full flex items-center justify-center gap-1.5 py-2.5 rounded-xl ${
+                  tipoEntrega === 'RETIRADA_BALCAO'
+                    ? 'bg-emerald-600 hover:bg-emerald-700'
+                    : 'bg-blue-600 hover:bg-blue-700'
+                } disabled:opacity-50 disabled:cursor-not-allowed text-white font-extrabold text-xs transition-all shadow-xs active:scale-98 cursor-pointer`}
               >
                 <CheckCircle2 className="w-3.5 h-3.5" />
-                <span>{salvando ? 'Gravando...' : 'Gravar Pedido (Pendente)'}</span>
+                <span>
+                  {salvando
+                    ? 'Gravando...'
+                    : tipoEntrega === 'RETIRADA_BALCAO'
+                    ? 'Concluir Venda no Balcão'
+                    : 'Gravar Pedido (Pendente)'}
+                </span>
               </button>
 
               <button
                 id="btn-finalizar-e-imprimir"
                 disabled={salvando || !clienteSelecionado || carrinho.length === 0}
                 onClick={() => handleFinalizarPedido(true)}
-                className="w-full flex items-center justify-center gap-1.5 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-700 disabled:opacity-50 disabled:cursor-not-allowed text-white font-bold text-xs transition-all shadow-xs active:scale-98 cursor-pointer"
+                className="w-full flex items-center justify-center gap-1.5 py-2 rounded-xl bg-slate-800 hover:bg-slate-900 disabled:opacity-50 disabled:cursor-not-allowed text-white font-bold text-xs transition-all shadow-xs active:scale-98 cursor-pointer"
               >
                 <Printer className="w-3.5 h-3.5" />
-                <span>Gravar e Imprimir Comanda</span>
+                <span>
+                  {tipoEntrega === 'RETIRADA_BALCAO'
+                    ? 'Concluir Balcão e Imprimir Recibo'
+                    : 'Gravar e Imprimir Comanda'}
+                </span>
               </button>
             </div>
           </div>
@@ -1833,7 +2263,7 @@ export const PdvModulo: React.FC<Props> = ({
                 </div>
               </div>
 
-              <div className="flex items-center justify-between pt-1.5 border-t border-amber-200/80 text-[10px] text-amber-900">
+              <div className="flex items-center justify-between pt-1.5 border-t border-amber-200/80 text-[10px] text-amber-900 flex-wrap gap-1.5">
                 <div className="flex items-center gap-2">
                   <span><strong>{pedidosPendentes.length}</strong> pendentes na base</span>
                   <span>•</span>
@@ -1842,14 +2272,26 @@ export const PdvModulo: React.FC<Props> = ({
                   <span><strong>{entregadoresAtivos.length}</strong> entregadores</span>
                 </div>
 
-                <button
-                  type="button"
-                  onClick={handleAplicarPrevisaoObservacao}
-                  className="px-2 py-0.5 rounded-lg bg-amber-200 hover:bg-amber-300 text-amber-950 font-bold text-[10px] border border-amber-400 transition-colors cursor-pointer"
-                  title="Inserir previsão calculada nas observações do pedido"
-                >
-                  + Inserir na Obs
-                </button>
+                <div className="flex items-center gap-1.5">
+                  {onAbrirTurnoModal && entregadores.length > 0 && !entregadores.some((e) => Boolean(e.turnoAtivoId)) && (
+                    <button
+                      type="button"
+                      onClick={onAbrirTurnoModal}
+                      className="px-2 py-0.5 rounded-lg bg-blue-600 hover:bg-blue-700 text-white font-bold text-[10px] transition-colors cursor-pointer"
+                      title="Abrir caixa/turno inicial de um entregador"
+                    >
+                      🔑 Abrir Turno de Entregador
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    onClick={handleAplicarPrevisaoObservacao}
+                    className="px-2 py-0.5 rounded-lg bg-amber-200 hover:bg-amber-300 text-amber-950 font-bold text-[10px] border border-amber-400 transition-colors cursor-pointer"
+                    title="Inserir previsão calculada nas observações do pedido"
+                  >
+                    + Inserir na Obs
+                  </button>
+                </div>
               </div>
             </div>
 
@@ -2376,6 +2818,97 @@ export const PdvModulo: React.FC<Props> = ({
                     <UserPlus className="w-4 h-4" />
                   )}
                   {salvandoCliente ? 'Salvando...' : clienteEmEdicaoId ? 'Salvar Alterações' : 'Cadastrar Cliente'}
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
+
+      {/* Modal: Receber Fiado do Cliente no PDV */}
+      {modalReceberFiadoPdv && clienteSelecionado && (
+        <div className="fixed inset-0 z-50 bg-black/50 backdrop-blur-xs flex items-center justify-center p-4">
+          <div className="bg-white rounded-2xl shadow-xl border border-slate-200 w-full max-w-sm overflow-hidden">
+            <div className="px-4 py-3 border-b border-slate-200 flex items-center justify-between bg-emerald-50">
+              <div className="flex items-center gap-2">
+                <DollarSign className="w-4 h-4 text-emerald-600" />
+                <h3 className="font-bold text-xs text-slate-900">
+                  Receber Fiado — {clienteSelecionado.nome}
+                </h3>
+              </div>
+              <button
+                type="button"
+                onClick={() => setModalReceberFiadoPdv(false)}
+                className="p-1 rounded-lg text-slate-400 hover:text-slate-600"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+            <form onSubmit={handleConfirmarFiadoPdv} className="p-4 space-y-3 text-xs">
+              <div className="p-2.5 rounded-xl bg-rose-50 border border-rose-200 flex items-center justify-between">
+                <span className="font-bold text-rose-800">Saldo Devedor</span>
+                <span className="text-sm font-black text-rose-600">
+                  {formatarMoeda(clienteSelecionado.saldoDevedor || 0)}
+                </span>
+              </div>
+              <div>
+                <div className="flex items-center justify-between mb-1">
+                  <label className="font-bold text-slate-700">Valor Recebido (R$) *</label>
+                  <button
+                    type="button"
+                    onClick={() => setValorFiadoPdv(Number(clienteSelecionado.saldoDevedor || 0).toFixed(2))}
+                    className="text-[11px] font-bold text-emerald-700 hover:underline cursor-pointer"
+                  >
+                    Quitar Total
+                  </button>
+                </div>
+                <input
+                  type="number"
+                  step="0.01"
+                  min="0.01"
+                  max={clienteSelecionado.saldoDevedor || undefined}
+                  required
+                  value={valorFiadoPdv}
+                  onChange={(e) => setValorFiadoPdv(e.target.value)}
+                  className="w-full p-2 rounded-xl border border-slate-300 bg-slate-50 text-slate-900 font-black text-sm"
+                />
+              </div>
+              <div>
+                <label className="block font-bold text-slate-700 mb-1">Forma de Pagamento Recebida:</label>
+                <select
+                  value={formaFiadoPdv}
+                  onChange={(e) => setFormaFiadoPdv(e.target.value as FormaPagamento)}
+                  className="w-full p-2 rounded-xl border border-slate-300 bg-slate-50 text-slate-900 font-bold text-xs"
+                >
+                  <option value="DINHEIRO">Dinheiro (Gaveta / Balcão)</option>
+                  <option value="PIX">PIX Instantâneo</option>
+                  <option value="CARTAO_DEBITO">Cartão de Débito</option>
+                  <option value="CARTAO_CREDITO">Cartão de Crédito</option>
+                </select>
+              </div>
+              <label className="flex items-center gap-2 text-xs font-semibold text-slate-700 cursor-pointer select-none">
+                <input
+                  type="checkbox"
+                  checked={imprimirReciboFiadoPdv}
+                  onChange={(e) => setImprimirReciboFiadoPdv(e.target.checked)}
+                  className="rounded border-slate-300 text-emerald-600 focus:ring-emerald-500"
+                />
+                <span>🖨️ Imprimir comprovante térmico de quitação</span>
+              </label>
+              <div className="flex justify-end gap-2 pt-2 border-t border-slate-100">
+                <button
+                  type="button"
+                  onClick={() => setModalReceberFiadoPdv(false)}
+                  className="px-3 py-1.5 rounded-xl bg-slate-100 text-slate-700 font-bold"
+                >
+                  Cancelar
+                </button>
+                <button
+                  type="submit"
+                  disabled={recebendoFiadoPdv}
+                  className="px-4 py-1.5 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white font-black cursor-pointer disabled:opacity-50"
+                >
+                  {recebendoFiadoPdv ? 'Baixando...' : 'Confirmar Baixa'}
                 </button>
               </div>
             </form>

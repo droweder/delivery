@@ -633,7 +633,7 @@ export const ModalEditarPedido: React.FC<Props> = ({
                   <button
                     type="button"
                     onClick={() => setTipoEntrega('IMEDIATA')}
-                    className={`px-2.5 py-1 rounded-md text-[11px] font-bold transition-colors ${
+                    className={`px-2.5 py-1 rounded-md text-[11px] font-bold transition-colors cursor-pointer ${
                       tipoEntrega === 'IMEDIATA'
                         ? 'bg-blue-600 text-white shadow-xs'
                         : 'text-slate-600 hover:text-slate-900'
@@ -644,7 +644,7 @@ export const ModalEditarPedido: React.FC<Props> = ({
                   <button
                     type="button"
                     onClick={() => setTipoEntrega('AGENDADA')}
-                    className={`px-2.5 py-1 rounded-md text-[11px] font-bold transition-colors ${
+                    className={`px-2.5 py-1 rounded-md text-[11px] font-bold transition-colors cursor-pointer ${
                       tipoEntrega === 'AGENDADA'
                         ? 'bg-amber-600 text-white shadow-xs'
                         : 'text-slate-600 hover:text-slate-900'
@@ -652,8 +652,29 @@ export const ModalEditarPedido: React.FC<Props> = ({
                   >
                     ⏰ Agendar Horário
                   </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setTipoEntrega('RETIRADA_BALCAO');
+                      setTaxaEntrega(0);
+                    }}
+                    className={`px-2.5 py-1 rounded-md text-[11px] font-bold transition-colors cursor-pointer ${
+                      tipoEntrega === 'RETIRADA_BALCAO'
+                        ? 'bg-emerald-600 text-white shadow-xs'
+                        : 'text-slate-600 hover:text-slate-900'
+                    }`}
+                  >
+                    🏪 Retirada Balcão
+                  </button>
                 </div>
               </div>
+
+              {tipoEntrega === 'RETIRADA_BALCAO' && (
+                <div className="p-2.5 bg-emerald-50 border border-emerald-200 rounded-lg text-xs text-emerald-900 font-semibold flex items-center justify-between">
+                  <span>🏪 Retirada presencial no balcão (taxa de entrega zerada automaticamente).</span>
+                  <span className="font-mono font-bold text-emerald-700">Frete: R$ 0,00</span>
+                </div>
+              )}
 
               {tipoEntrega === 'AGENDADA' && (
                 <div className="p-2.5 bg-amber-50/70 border border-amber-200 rounded-lg flex flex-wrap items-center gap-3 animate-fade-in text-xs">

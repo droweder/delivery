@@ -3,6 +3,7 @@ import {
   CascoItemRecolhimento,
   Entregador,
   FormaPagamento,
+  ItemPedido,
   NotificacaoPush,
   PagamentoItem,
   Pedido,
@@ -14,6 +15,7 @@ import { formatarMoeda, formatarDataHora } from '../lib/thermalPrinter';
 import { ModalBaixaEntrega } from './ModalBaixaEntrega';
 import {
   darBaixaOffline,
+  devolverPedidoOffline,
   isDeviceOffline,
   obterFilaSyncOffline,
   obterPedidosEntregadorOffline,
@@ -63,11 +65,74 @@ import {
   Plus,
   Trash2,
   Coins,
+  Compass,
+  Copy,
 } from 'lucide-react';
 import { ModalDevolverPedido } from './ModalDevolverPedido';
 import { ModuloHeader } from './ModuloHeader';
 import { MainTab } from './Navbar';
 import { SegmentedTabs, TabItem } from './SegmentedTabs';
+
+function calcularTelemetriaRuralOffline(
+  origem: { lat: number; lng: number } | null,
+  destinoLat?: number,
+  destinoLng?: number
+): {
+  temCoords: boolean;
+  latFmt: string;
+  lngFmt: string;
+  distanciaTexto: string;
+  direcaoCardeal: string;
+} {
+  const latNum = Number(destinoLat);
+  const lngNum = Number(destinoLng);
+  const temCoords =
+    typeof destinoLat === 'number' &&
+    typeof destinoLng === 'number' &&
+    Number.isFinite(latNum) &&
+    Number.isFinite(lngNum) &&
+    (latNum !== 0 || lngNum !== 0);
+
+  if (!temCoords) {
+    return {
+      temCoords: false,
+      latFmt: '--',
+      lngFmt: '--',
+      distanciaTexto: '',
+      direcaoCardeal: '',
+    };
+  }
+
+  let distanciaTexto = '';
+  let direcaoCardeal = '';
+  if (origem && Number.isFinite(origem.lat) && Number.isFinite(origem.lng)) {
+    const rad = Math.PI / 180;
+    const dLat = (latNum - origem.lat) * rad;
+    const dLng = (lngNum - origem.lng) * rad;
+    const a =
+      Math.sin(dLat / 2) ** 2 +
+      Math.cos(origem.lat * rad) * Math.cos(latNum * rad) * Math.sin(dLng / 2) ** 2;
+    const c = 2 * Math.atan2(Math.sqrt(a), Math.sqrt(1 - a));
+    const distKm = 6371 * c;
+    distanciaTexto = distKm < 1 ? `${Math.round(distKm * 1000)} m` : `${distKm.toFixed(1)} km`;
+
+    const y = Math.sin(dLng) * Math.cos(latNum * rad);
+    const x =
+      Math.cos(origem.lat * rad) * Math.sin(latNum * rad) -
+      Math.sin(origem.lat * rad) * Math.cos(latNum * rad) * Math.cos(dLng);
+    const brng = ((Math.atan2(y, x) * 180) / Math.PI + 360) % 360;
+    const pontos = ['N', 'NE', 'L', 'SE', 'S', 'SO', 'O', 'NO'];
+    direcaoCardeal = pontos[Math.round(brng / 45) % 8];
+  }
+
+  return {
+    temCoords: true,
+    latFmt: latNum.toFixed(5),
+    lngFmt: lngNum.toFixed(5),
+    distanciaTexto,
+    direcaoCardeal,
+  };
+}
 
 interface Props {
   entregadores: Entregador[];
@@ -92,7 +157,17 @@ export const AppEntregador: React.FC<Props> = ({
   pedidosEntreguesCount = 0,
   onPedidoAtualizadoNoServidor,
 }) => {
-  const [entregadorAtualId, setEntregadorAtualId] = useState<string>(entregadores[0]?.id || 'e1');
+  const [entregadorAtualId, setEntregadorAtualId] = useState<string>(
+    () => usuarioLogado?.entregadorIdVinculado || entregadores[0]?.id || ''
+  );
+
+  useEffect(() => {
+    if (usuarioLogado?.entregadorIdVinculado) {
+      setEntregadorAtualId(usuarioLogado.entregadorIdVinculado);
+    } else if ((!entregadorAtualId || !entregadores.some((e) => e.id === entregadorAtualId)) && entregadores.length > 0) {
+      setEntregadorAtualId(entregadores[0].id);
+    }
+  }, [usuarioLogado?.entregadorIdVinculado, entregadores, entregadorAtualId]);
   const [pedidosLocais, setPedidosLocais] = useState<Pedido[]>([]);
   const [filaSync, setFilaSync] = useState<SyncQueueItem[]>([]);
   const [carregandoCarga, setCarregandoCarga] = useState(false);
@@ -352,8 +427,12 @@ export const AppEntregador: React.FC<Props> = ({
       }
     };
 
-    // Conecta ao canal de Push SSE do servidor (Supabase Realtime Stream)
-    const eventSource = new EventSource(`/api/push/stream?entregadorId=${entregadorAtualId}`);
+    // Conecta ao canal de Push SSE do servidor (Supabase Realtime Stream) com Token JWT
+    const tokenAuth = localStorage.getItem('delivery_auth_token');
+    const sseUrl = `/api/push/stream?entregadorId=${encodeURIComponent(entregadorAtualId)}${
+      tokenAuth ? `&token=${encodeURIComponent(tokenAuth)}` : ''
+    }`;
+    const eventSource = new EventSource(sseUrl);
     eventSource.onmessage = (e) => {
       try {
         const payload = JSON.parse(e.data);
@@ -373,10 +452,25 @@ export const AppEntregador: React.FC<Props> = ({
       navigator.serviceWorker.addEventListener('message', handleServiceWorkerMessage);
     }
 
-    // Busca carga inicial
+    // Busca carga inicial automaticamente ao abrir/trocar entregador
     baixarCargaDaBase(true);
 
+    // Sincronização e carga automática contínua em segundo plano (sem precisar de botão manual)
+    const autoSyncTimer = setInterval(async () => {
+      if (!isDeviceOffline()) {
+        try {
+          const resSync = await sincronizarFilaComServidor(entregadorAtualId);
+          if (resSync.sincronizados > 0) {
+            await carregarDadosDoIndexedDB();
+            if (onPedidoAtualizadoNoServidor) onPedidoAtualizadoNoServidor();
+          }
+          await baixarCargaDaBase(true);
+        } catch {}
+      }
+    }, 15000);
+
     return () => {
+      clearInterval(autoSyncTimer);
       eventSource.close();
       window.removeEventListener('network-status-changed', handleNetwork);
       window.removeEventListener('online', handleNetwork);
@@ -393,7 +487,7 @@ export const AppEntregador: React.FC<Props> = ({
     setPedidoParaBaixa(pedido);
   };
 
-  // Confirmação de Baixa com dinâmica completa de recolhimento de cascos
+  // Confirmação de Baixa com dinâmica completa de recolhimento de cascos, itens parciais e GPS
   const handleConfirmarBaixaModal = async (dados: {
     formaPagamentoRealizada: FormaPagamento;
     pagamentosRealizados?: PagamentoItem[];
@@ -402,8 +496,12 @@ export const AppEntregador: React.FC<Props> = ({
     vasilhamesRecolhidos: { P13: number; P20L: number; [key: string]: number };
     vasilhamesPendentes: { P13: number; P20L: number; [key: string]: number };
     cascosDetalhados: CascoItemRecolhimento[];
+    itensEntregues?: ItemPedido[];
     observacaoEntrega: string;
     totalAjustado?: number;
+    atualizarGpsCliente?: boolean;
+    latConfirmacao?: number;
+    lngConfirmacao?: number;
   }) => {
     if (!pedidoParaBaixa) return;
 
@@ -416,7 +514,11 @@ export const AppEntregador: React.FC<Props> = ({
         vasilhamesRecolhidos: dados.vasilhamesRecolhidos,
         vasilhamesPendentes: dados.vasilhamesPendentes,
         cascosDetalhados: dados.cascosDetalhados,
+        itensEntregues: dados.itensEntregues,
         observacaoEntrega: dados.observacaoEntrega,
+        atualizarGpsCliente: dados.atualizarGpsCliente,
+        latConfirmacao: dados.latConfirmacao,
+        lngConfirmacao: dados.lngConfirmacao,
       });
 
       const codPedido = pedidoParaBaixa.codigo;
@@ -427,19 +529,21 @@ export const AppEntregador: React.FC<Props> = ({
       await carregarDadosDoIndexedDB();
       if (onPedidoAtualizadoNoServidor) onPedidoAtualizadoNoServidor();
 
-      let resumoCascos = '';
-      if (totalRecolhidos > 0) resumoCascos += ` (${totalRecolhidos} casco(s) recolhido(s))`;
-      if (totalPendentes > 0) resumoCascos += ` [⚠️ ${totalPendentes} Vale-Casco pendente gerado]`;
+      let resumoExtras = '';
+      if (dados.itensEntregues) resumoExtras += ' [Entrega parcial ajustada]';
+      if (dados.atualizarGpsCliente) resumoExtras += ' [GPS atualizado]';
+      if (totalRecolhidos > 0) resumoExtras += ` (${totalRecolhidos} casco(s) recolhido(s))`;
+      if (totalPendentes > 0) resumoExtras += ` [⚠️ ${totalPendentes} Vale-Casco pendente gerado]`;
 
       if (sincronizadoImediato) {
         setNotificacao({
           tipo: 'sucesso',
-          texto: `Pedido ${codPedido} entregue e sincronizado com o servidor!${resumoCascos}`,
+          texto: `Pedido ${codPedido} entregue e sincronizado com o servidor!${resumoExtras}`,
         });
       } else {
         setNotificacao({
           tipo: 'info',
-          texto: `Pedido ${codPedido} gravado OFFLINE no celular (IndexedDB)!${resumoCascos}`,
+          texto: `Pedido ${codPedido} gravado OFFLINE no celular (IndexedDB)!${resumoExtras}`,
         });
       }
     } catch (e: any) {
@@ -449,29 +553,22 @@ export const AppEntregador: React.FC<Props> = ({
 
   const handleConfirmarDevolucao = async (pedidoId: string, motivo: string, observacao: string) => {
     try {
-      const res = await fetch('/api/entregador/devolver-pedido', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          pedidoId,
-          entregadorId: entregadorAtualId,
-          motivoDevolucao: motivo,
-          observacao,
-        }),
+      const { sincronizadoImediato } = await devolverPedidoOffline(pedidoId, entregadorAtualId, {
+        motivoDevolucao: motivo,
+        observacao,
       });
 
-      if (!res.ok) {
-        const err = await res.json();
-        throw new Error(err.error || 'Erro ao devolver pedido');
+      await carregarDadosDoIndexedDB();
+      if (sincronizadoImediato && onPedidoAtualizadoNoServidor) {
+        onPedidoAtualizadoNoServidor();
       }
 
-      setPedidosLocais((prev) => prev.filter((p) => p.id !== pedidoId));
       setNotificacao({
-        tipo: 'sucesso',
-        texto: `Pedido devolvido com sucesso! O emitente/atendente receberá para correção.`,
+        tipo: sincronizadoImediato ? 'sucesso' : 'info',
+        texto: sincronizadoImediato
+          ? 'Pedido devolvido e sincronizado! O atendente do balcão já recebeu para correção.'
+          : 'Devolução gravada OFFLINE no aparelho (IndexedDB)! Será enviada ao balcão assim que voltar o sinal.',
       });
-      if (onPedidoAtualizadoNoServidor) onPedidoAtualizadoNoServidor();
-      await carregarDadosDoIndexedDB();
     } catch (err: any) {
       setNotificacao({ tipo: 'erro', texto: err.message || 'Erro ao devolver pedido' });
       throw err;
@@ -689,16 +786,47 @@ export const AppEntregador: React.FC<Props> = ({
             </div>
           </div>
 
-          {/* Mobile Top Actions (Wi-Fi Base Sync & Queue) */}
-          <div className="grid grid-cols-2 gap-2 my-2.5">
-            <button
-              onClick={() => baixarCargaDaBase(false)}
-              disabled={carregandoCarga || isOffline}
-              className="flex items-center justify-center gap-1.5 p-2 rounded-xl bg-blue-600/90 hover:bg-blue-600 disabled:opacity-40 text-white text-xs font-bold transition-all"
+          {/* Shift / Cash Register Status Strip */}
+          {entregadorAtual && (
+            <div
+              className={`mt-2 px-2.5 py-1.5 rounded-xl border text-[10px] font-bold flex items-center justify-between gap-2 ${
+                entregadorAtual.turnoAtivoId
+                  ? 'bg-emerald-950/50 border-emerald-700/50 text-emerald-200'
+                  : 'bg-amber-950/50 border-amber-700/50 text-amber-200'
+              }`}
             >
-              <DownloadCloud className={`w-3.5 h-3.5 ${carregandoCarga ? 'animate-bounce' : ''}`} />
-              <span>{carregandoCarga ? 'Baixando...' : 'Baixar Carga Wi-Fi'}</span>
-            </button>
+              {entregadorAtual.turnoAtivoId ? (
+                <>
+                  <span className="flex items-center gap-1.5 truncate">
+                    <span className="w-2 h-2 rounded-full bg-emerald-400 animate-pulse shrink-0" />
+                    <span className="truncate">
+                      Turno Ativo • {entregadorAtual.placa}
+                    </span>
+                  </span>
+                  <span className="font-mono text-emerald-300 shrink-0">
+                    Troco: {formatarMoeda(entregadorAtual.trocoInicialAtual || 0)}
+                  </span>
+                </>
+              ) : (
+                <span className="flex items-center gap-1.5">
+                  <AlertTriangle className="w-3.5 h-3.5 text-amber-400 shrink-0" />
+                  <span>Turno não iniciado na base (solicite abertura de caixa/veículo ao gerente).</span>
+                </span>
+              )}
+            </div>
+          )}
+
+          {/* Mobile Auto-Cache & Sync Strip (Carga Automática sem botão manual) */}
+          <div className="grid grid-cols-2 gap-2 my-2.5">
+            <div className="flex items-center gap-1.5 p-2 rounded-xl bg-slate-800/90 border border-slate-700 text-[11px] font-bold text-emerald-300">
+              <ShieldCheck className="w-4 h-4 text-emerald-400 shrink-0" />
+              <div className="leading-tight min-w-0">
+                <span className="block truncate">Cache Automático</span>
+                <span className="text-[10px] text-slate-400 font-normal block truncate">
+                  {carregandoCarga ? 'Atualizando rota...' : `${pedidosLocais.length} pedido(s) no aparelho`}
+                </span>
+              </div>
+            </div>
 
             <button
               onClick={sincronizarFila}
@@ -715,7 +843,7 @@ export const AppEntregador: React.FC<Props> = ({
                   ? 'Sincronizando...'
                   : filaSync.length > 0
                   ? `Sincronizar (${filaSync.length})`
-                  : 'Fila Sincronizada'}
+                  : 'Tudo Sincronizado'}
               </span>
             </button>
           </div>
@@ -820,42 +948,108 @@ export const AppEntregador: React.FC<Props> = ({
                       </div>
                     )}
 
-                    {/* Address & GPS shortcut */}
-                    <div className="p-2 rounded-xl bg-slate-900/80 border border-slate-700/60 text-xs space-y-1">
-                      <div className="flex items-start gap-1.5 text-slate-300">
-                        <MapPin className="w-3.5 h-3.5 text-red-400 shrink-0 mt-0.5" />
-                        <div>
-                          <span className="font-bold">
-                            {pedido.cliente.endereco}, {pedido.cliente.numero}
-                          </span>
-                          {pedido.cliente.complemento && (
-                            <span className="text-[10px] text-slate-400 block">
-                              Comp: {pedido.cliente.complemento}
-                            </span>
-                          )}
-                          {pedido.cliente.referencia && (
-                            <span className="text-[10px] text-amber-300 block">
-                              Ref: {pedido.cliente.referencia}
-                            </span>
-                          )}
-                        </div>
-                      </div>
-
-                      <div className="flex items-center justify-between pt-1 border-t border-slate-800 text-[10px]">
-                        <span className="text-slate-400">Tel: {pedido.cliente.telefone}</span>
-                        <a
-                          href={`https://www.google.com/maps/search/?api=1&query=${encodeURIComponent(
+                    {/* Address & GPS Satellite Rural Navigation */}
+                    {(() => {
+                      const telemetria = calcularTelemetriaRuralOffline(
+                        coordsGps,
+                        pedido.cliente.lat,
+                        pedido.cliente.lng
+                      );
+                      const mapsUrl = telemetria.temCoords
+                        ? `https://www.google.com/maps/dir/?api=1&destination=${pedido.cliente.lat},${pedido.cliente.lng}`
+                        : `https://www.google.com/maps/search/?api=1&query=${encodeURIComponent(
                             `${pedido.cliente.endereco}, ${pedido.cliente.numero}, ${pedido.cliente.bairroNome}`
-                          )}`}
-                          target="_blank"
-                          rel="noreferrer"
-                          className="flex items-center gap-1 text-blue-400 hover:text-blue-300 font-bold"
-                        >
-                          <Navigation className="w-3 h-3" />
-                          <span>Abrir GPS / Waze</span>
-                        </a>
-                      </div>
-                    </div>
+                          )}`;
+                      const wazeUrl = telemetria.temCoords
+                        ? `https://waze.com/ul?ll=${pedido.cliente.lat},${pedido.cliente.lng}&navigate=yes`
+                        : `https://waze.com/ul?q=${encodeURIComponent(
+                            `${pedido.cliente.endereco}, ${pedido.cliente.numero}`
+                          )}&navigate=yes`;
+
+                      return (
+                        <div className="p-2 rounded-xl bg-slate-900/80 border border-slate-700/60 text-xs space-y-1.5">
+                          <div className="flex items-start gap-1.5 text-slate-300">
+                            <MapPin className="w-3.5 h-3.5 text-red-400 shrink-0 mt-0.5" />
+                            <div className="min-w-0 flex-1">
+                              <span className="font-bold">
+                                {pedido.cliente.endereco}, {pedido.cliente.numero}
+                              </span>
+                              {pedido.cliente.complemento && (
+                                <span className="text-[10px] text-slate-400 block">
+                                  Comp: {pedido.cliente.complemento}
+                                </span>
+                              )}
+                              {pedido.cliente.referencia && (
+                                <span className="text-[10px] text-amber-300 block">
+                                  Ref: {pedido.cliente.referencia}
+                                </span>
+                              )}
+                            </div>
+                          </div>
+
+                          {telemetria.temCoords && (
+                            <div className="flex items-center justify-between gap-2 px-2 py-1 rounded-lg bg-slate-950/70 border border-slate-800 text-[10px]">
+                              <span className="font-mono text-emerald-300 flex items-center gap-1 truncate">
+                                <Compass className="w-3 h-3 text-emerald-400 shrink-0" />
+                                <span>
+                                  {telemetria.latFmt}, {telemetria.lngFmt}
+                                </span>
+                              </span>
+                              {telemetria.distanciaTexto && (
+                                <span className="font-bold text-amber-300 shrink-0">
+                                  📡 {telemetria.distanciaTexto} • {telemetria.direcaoCardeal}
+                                </span>
+                              )}
+                            </div>
+                          )}
+
+                          <div className="flex items-center justify-between gap-2 pt-1 border-t border-slate-800 text-[10px] flex-wrap">
+                            <span className="text-slate-400">Tel: {pedido.cliente.telefone}</span>
+                            <div className="flex items-center gap-2">
+                              {telemetria.temCoords && (
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    navigator.clipboard?.writeText(
+                                      `${pedido.cliente.lat.toFixed(6)}, ${pedido.cliente.lng.toFixed(6)}`
+                                    );
+                                    setNotificacao({
+                                      tipo: 'info',
+                                      texto: 'Coordenadas GPS copiadas para a área de transferência!',
+                                    });
+                                  }}
+                                  className="flex items-center gap-0.5 text-slate-300 hover:text-white font-bold cursor-pointer"
+                                  title="Copiar coordenadas GPS"
+                                >
+                                  <Copy className="w-3 h-3" />
+                                  <span>GPS</span>
+                                </button>
+                              )}
+                              <a
+                                href={mapsUrl}
+                                target="_blank"
+                                rel="noreferrer"
+                                className="flex items-center gap-1 text-blue-400 hover:text-blue-300 font-bold"
+                                title="Abrir rota no Google Maps por coordenadas GPS"
+                              >
+                                <Navigation className="w-3 h-3" />
+                                <span>Maps</span>
+                              </a>
+                              <a
+                                href={wazeUrl}
+                                target="_blank"
+                                rel="noreferrer"
+                                className="flex items-center gap-1 text-cyan-400 hover:text-cyan-300 font-bold"
+                                title="Abrir rota no Waze por coordenadas GPS"
+                              >
+                                <ExternalLink className="w-3 h-3" />
+                                <span>Waze</span>
+                              </a>
+                            </div>
+                          </div>
+                        </div>
+                      );
+                    })()}
 
                     {/* Items to deliver */}
                     <div className="space-y-1 text-xs">
@@ -1072,6 +1266,18 @@ export const AppEntregador: React.FC<Props> = ({
         onConfirmarBaixa={handleConfirmarBaixaModal}
         nomeOperadorOuEntregador={entregadorAtual?.nome || 'Entregador'}
         isOffline={isOffline}
+        coordsGpsAtual={coordsGps}
+      />
+
+      {/* ---------------------------------------------------------------------- */}
+      {/* MODAL DE DEVOLUÇÃO DE PEDIDO (ONLINE / OFFLINE)                        */}
+      {/* ---------------------------------------------------------------------- */}
+      <ModalDevolverPedido
+        pedido={pedidoParaDevolucao}
+        isOpen={Boolean(pedidoParaDevolucao)}
+        onClose={() => setPedidoParaDevolucao(null)}
+        onConfirmarDevolucao={handleConfirmarDevolucao}
+        nomeEntregador={entregadorAtual?.nome || 'Entregador'}
       />
     </div>
   );

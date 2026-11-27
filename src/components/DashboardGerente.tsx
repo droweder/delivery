@@ -1,4 +1,4 @@
-import React, { useState, useMemo } from 'react';
+import React, { useState, useMemo, useEffect } from 'react';
 import {
   TrendingUp,
   DollarSign,
@@ -125,6 +125,64 @@ export const DashboardGerente: React.FC<Props> = ({
   const [pedidoParaEditar, setPedidoParaEditar] = useState<Pedido | null>(null);
   const [modalEdicaoAberto, setModalEdicaoAberto] = useState(false);
 
+  // Recebimentos de Fiado realizados no balcão/cadastros
+  const [recebimentosFiado, setRecebimentosFiado] = useState<
+    Array<{
+      id: string;
+      clienteNome: string;
+      valorAbatido: number;
+      saldoAnterior: number;
+      saldoAtual: number;
+      formaPagamento: string;
+      usuarioResponsavel: string;
+      criadoEm: string;
+    }>
+  >([]);
+
+  useEffect(() => {
+    let ativo = true;
+    fetch('/api/financeiro/recebimentos-fiado')
+      .then((res) => (res.ok ? res.json() : []))
+      .then((data) => {
+        if (ativo && Array.isArray(data)) setRecebimentosFiado(data);
+      })
+      .catch(() => {});
+    return () => {
+      ativo = false;
+    };
+  }, [pedidos.length]);
+
+  const recebimentosFiadoPeriodo = useMemo(() => {
+    const agora = new Date();
+    const inicioHoje = new Date(agora.getFullYear(), agora.getMonth(), agora.getDate());
+    const inicioOntem = new Date(inicioHoje.getTime() - 24 * 60 * 60 * 1000);
+    const inicio7Dias = new Date(inicioHoje.getTime() - 7 * 24 * 60 * 60 * 1000);
+    const inicioMes = new Date(agora.getFullYear(), agora.getMonth(), 1);
+
+    return recebimentosFiado.filter((r) => {
+      const dt = new Date(r.criadoEm);
+      if (periodo === 'hoje') return dt >= inicioHoje;
+      if (periodo === 'ontem') return dt >= inicioOntem && dt < inicioHoje;
+      if (periodo === '7dias') return dt >= inicio7Dias;
+      if (periodo === 'mes') return dt >= inicioMes;
+      return true;
+    });
+  }, [recebimentosFiado, periodo]);
+
+  const resumoRecebimentosFiado = useMemo(() => {
+    return recebimentosFiadoPeriodo.reduce(
+      (acc, r) => {
+        const val = Number(r.valorAbatido) || 0;
+        acc.total += val;
+        if (r.formaPagamento === 'DINHEIRO') acc.dinheiro += val;
+        else if (r.formaPagamento === 'PIX') acc.pix += val;
+        else acc.cartao += val;
+        return acc;
+      },
+      { total: 0, dinheiro: 0, pix: 0, cartao: 0 }
+    );
+  }, [recebimentosFiadoPeriodo]);
+
   // Filtragem de Pedidos por Período
   const pedidosFiltradosPeriodo = useMemo(() => {
     const agora = new Date();
@@ -194,13 +252,22 @@ export const DashboardGerente: React.FC<Props> = ({
     };
 
     pedidosValidos.forEach((p) => {
-      const forma = p.formaPagamentoRealizada || p.formaPagamentoPrevista || 'DINHEIRO';
-      const valor = p.valorRecebido || p.total;
-      if (!porFormaPagamento[forma]) {
-        porFormaPagamento[forma] = { total: 0, count: 0 };
-      }
-      porFormaPagamento[forma].total += valor;
-      porFormaPagamento[forma].count += 1;
+      const listaPagamentos =
+        p.pagamentosRealizados && p.pagamentosRealizados.length > 0
+          ? p.pagamentosRealizados
+          : p.pagamentosPrevistos && p.pagamentosPrevistos.length > 0
+          ? p.pagamentosPrevistos
+          : [{ forma: p.formaPagamentoRealizada || p.formaPagamentoPrevista || 'DINHEIRO', valor: p.valorRecebido ?? p.total }];
+
+      listaPagamentos.forEach((pg) => {
+        const forma = pg.forma || 'DINHEIRO';
+        const valor = Number(pg.valor) || 0;
+        if (!porFormaPagamento[forma]) {
+          porFormaPagamento[forma] = { total: 0, count: 0 };
+        }
+        porFormaPagamento[forma].total += valor;
+        porFormaPagamento[forma].count += 1;
+      });
     });
 
     return {
@@ -308,9 +375,18 @@ export const DashboardGerente: React.FC<Props> = ({
       const pedidosDoEnt = pedidosValidos.filter((p) => p.entregadorId === ent.id);
       const concluidosOuEntregues = pedidosDoEnt.filter((p) => p.status === 'CONCLUIDO' || p.status === 'ENTREGUE');
       const faturamentoTotal = concluidosOuEntregues.reduce((acc, p) => acc + p.total, 0);
-      const totalDinheiro = concluidosOuEntregues
-        .filter((p) => (p.formaPagamentoRealizada || p.formaPagamentoPrevista) === 'DINHEIRO')
-        .reduce((acc, p) => acc + p.total, 0);
+      const totalDinheiro = concluidosOuEntregues.reduce((acc, p) => {
+        if (p.pagamentosRealizados && p.pagamentosRealizados.length > 0) {
+          return (
+            acc +
+            p.pagamentosRealizados
+              .filter((pg) => pg.forma === 'DINHEIRO')
+              .reduce((s, pg) => s + (Number(pg.valor) || 0), 0)
+          );
+        }
+        const forma = p.formaPagamentoRealizada || p.formaPagamentoPrevista;
+        return forma === 'DINHEIRO' ? acc + (p.valorRecebido ?? p.total) : acc;
+      }, 0);
 
       let cascosP13 = 0;
       let cascosP20L = 0;
@@ -356,10 +432,15 @@ export const DashboardGerente: React.FC<Props> = ({
         return false;
       }
 
-      // Filtro por forma de pagamento
+      // Filtro por forma de pagamento (considerando pagamentos múltiplos)
       if (filtroPagamento !== 'TODOS') {
-        const forma = p.formaPagamentoRealizada || p.formaPagamentoPrevista;
-        if (forma !== filtroPagamento) return false;
+        const listaPag =
+          p.pagamentosRealizados && p.pagamentosRealizados.length > 0
+            ? p.pagamentosRealizados.map((pg) => pg.forma)
+            : p.pagamentosPrevistos && p.pagamentosPrevistos.length > 0
+            ? p.pagamentosPrevistos.map((pg) => pg.forma)
+            : [p.formaPagamentoRealizada || p.formaPagamentoPrevista];
+        if (!listaPag.includes(filtroPagamento as FormaPagamento)) return false;
       }
 
       // Filtro por entregador
@@ -1184,6 +1265,74 @@ export const DashboardGerente: React.FC<Props> = ({
                 </div>
               </div>
             </div>
+          </div>
+
+          {/* 3. Recebimentos de Fiado no Balcão */}
+          <div className="border border-slate-200 rounded-lg p-4 bg-slate-50 space-y-3">
+            <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-200 pb-2">
+              <h4 className="font-bold text-xs uppercase tracking-wider text-slate-700">
+                3. Recebimentos de Fiado no Balcão (Quitação de Dívidas Anteriores)
+              </h4>
+              <span className="text-xs font-black text-emerald-700 bg-emerald-100 px-2.5 py-0.5 rounded-full">
+                Total Recebido no Período: R$ {resumoRecebimentosFiado.total.toFixed(2)}
+              </span>
+            </div>
+
+            <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 text-xs">
+              <div className="bg-[#eaecf0] p-2.5 rounded-lg border border-slate-200 flex justify-between items-center">
+                <span className="text-slate-600 font-semibold">💵 Em Dinheiro (Gaveta):</span>
+                <strong className="text-emerald-700">R$ {resumoRecebimentosFiado.dinheiro.toFixed(2)}</strong>
+              </div>
+              <div className="bg-[#eaecf0] p-2.5 rounded-lg border border-slate-200 flex justify-between items-center">
+                <span className="text-slate-600 font-semibold">⚡ Via PIX:</span>
+                <strong className="text-sky-700">R$ {resumoRecebimentosFiado.pix.toFixed(2)}</strong>
+              </div>
+              <div className="bg-[#eaecf0] p-2.5 rounded-lg border border-slate-200 flex justify-between items-center">
+                <span className="text-slate-600 font-semibold">💳 Via Cartão:</span>
+                <strong className="text-purple-700">R$ {resumoRecebimentosFiado.cartao.toFixed(2)}</strong>
+              </div>
+            </div>
+
+            {recebimentosFiadoPeriodo.length === 0 ? (
+              <p className="text-xs text-slate-500 italic">
+                Nenhum recebimento de fiado registrado no período selecionado.
+              </p>
+            ) : (
+              <div className="overflow-x-auto">
+                <table className="w-full text-left border-collapse text-xs">
+                  <thead>
+                    <tr className="border-b border-slate-200 text-[10px] uppercase text-slate-500">
+                      <th className="py-1.5 px-2">Data/Hora</th>
+                      <th className="py-1.5 px-2">Cliente</th>
+                      <th className="py-1.5 px-2">Forma</th>
+                      <th className="py-1.5 px-2">Operador</th>
+                      <th className="py-1.5 px-2 text-right">Valor Recebido</th>
+                      <th className="py-1.5 px-2 text-right">Saldo Restante</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-slate-200">
+                    {recebimentosFiadoPeriodo.map((r) => (
+                      <tr key={r.id}>
+                        <td className="py-1.5 px-2 text-slate-600 font-mono">
+                          {new Date(r.criadoEm).toLocaleString('pt-BR')}
+                        </td>
+                        <td className="py-1.5 px-2 font-bold text-slate-800">{r.clienteNome}</td>
+                        <td className="py-1.5 px-2 font-semibold text-slate-700">
+                          {String(r.formaPagamento).replace(/_/g, ' ')}
+                        </td>
+                        <td className="py-1.5 px-2 text-slate-600">{r.usuarioResponsavel}</td>
+                        <td className="py-1.5 px-2 text-right font-black text-emerald-700">
+                          R$ {Number(r.valorAbatido).toFixed(2)}
+                        </td>
+                        <td className="py-1.5 px-2 text-right font-semibold text-slate-700">
+                          R$ {Number(r.saldoAtual).toFixed(2)}
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            )}
           </div>
         </div>
       )}

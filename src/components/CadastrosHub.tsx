@@ -1,9 +1,9 @@
 import React, { useState, useRef, useEffect } from 'react';
 import { LocationPickerMap } from './LocationPickerMap';
-import { BairroTaxa, Cliente, Colaborador, Entregador, Produto, TipoVasilhame, Usuario, Veiculo, ItemEstruturaProduto, TipoItemProduto } from '../types';
+import { BairroTaxa, Cliente, Colaborador, Entregador, FormaPagamento, Produto, TipoVasilhame, Usuario, Veiculo, ItemEstruturaProduto, TipoItemProduto } from '../types';
 import { GestaoVeiculos } from './GestaoVeiculos';
 import { GestaoColaboradores } from './GestaoColaboradores';
-import { formatarMoeda } from '../lib/thermalPrinter';
+import { formatarMoeda, imprimirReciboQuitacaoFiado } from '../lib/thermalPrinter';
 import {
   FolderKanban,
   Package,
@@ -76,7 +76,7 @@ interface Props {
   pedidosPendentesCount?: number;
   pedidosEmRotaCount?: number;
   pedidosEntreguesCount?: number;
-  onSalvarProduto: (produto: Partial<Produto> & { id?: string }) => Promise<void>;
+  onSalvarProduto: (produto: Partial<Produto> & { id?: string }) => Promise<Produto | void>;
   onExcluirProduto: (id: string) => Promise<void>;
   onSalvarCliente: (cliente: Partial<Cliente> & { id?: string }) => Promise<void>;
   onExcluirCliente: (id: string) => Promise<void>;
@@ -89,6 +89,7 @@ interface Props {
   onSalvarColaborador?: (colab: Partial<Colaborador>) => Promise<void>;
   onExcluirColaborador?: (id: string) => Promise<void>;
   onImportarProdutosErp?: (produtosImportados: any[]) => Promise<void>;
+  onClienteAtualizado?: () => Promise<void> | void;
 }
 
 type AbaCadastro = 'PRODUTOS' | 'CLIENTES' | 'ENTREGADORES' | 'VEICULOS' | 'COLABORADORES' | 'BAIRROS';
@@ -121,6 +122,7 @@ export const CadastrosHub: React.FC<Props> = ({
   onSalvarColaborador = async () => {},
   onExcluirColaborador = async () => {},
   onImportarProdutosErp,
+  onClienteAtualizado,
 }) => {
   const [abaAtiva, setAbaAtiva] = useState<AbaCadastro>('PRODUTOS');
   const [busca, setBusca] = useState('');
@@ -131,6 +133,61 @@ export const CadastrosHub: React.FC<Props> = ({
   const [clienteModal, setClienteModal] = useState<Partial<Cliente> | null>(null);
   const [entregadorModal, setEntregadorModal] = useState<Partial<Entregador> | null>(null);
   const [bairroModal, setBairroModal] = useState<Partial<BairroTaxa> | null>(null);
+  const [fiadoModalCliente, setFiadoModalCliente] = useState<Cliente | null>(null);
+  const [valorReceberFiado, setValorReceberFiado] = useState('');
+  const [formaReceberFiado, setFormaReceberFiado] = useState<FormaPagamento>('DINHEIRO');
+  const [imprimirReciboFiado, setImprimirReciboFiado] = useState(true);
+  const [recebendoFiado, setRecebendoFiado] = useState(false);
+
+  const handleConfirmarReceberFiado = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!fiadoModalCliente) return;
+    const valorNum = Number(String(valorReceberFiado).replace(',', '.'));
+    if (!Number.isFinite(valorNum) || valorNum <= 0) {
+      exibirNotificacao('erro', 'Informe um valor maior que zero para receber.');
+      return;
+    }
+    setRecebendoFiado(true);
+    try {
+      const res = await fetch(`/api/clientes/${fiadoModalCliente.id}/liquidar-fiado`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          valorPago: valorNum,
+          formaPagamento: formaReceberFiado,
+          usuarioResponsavel: usuarioLogado?.nome || 'Atendente Balcão',
+        }),
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        exibirNotificacao('erro', data.error || 'Erro ao registrar recebimento de fiado.');
+        return;
+      }
+      const snapshotRecibo = {
+        clienteNome: fiadoModalCliente.nome,
+        telefone: fiadoModalCliente.telefone,
+        valorPago: Number(data.valorAbatido),
+        formaPagamento: formaReceberFiado,
+        saldoAnterior: Number(data.saldoAnterior),
+        saldoAtual: Number(data.saldoAtual),
+        operador: usuarioLogado?.nome || 'Atendente Balcão',
+      };
+      exibirNotificacao(
+        'sucesso',
+        `Recebido ${formatarMoeda(data.valorAbatido)} (${formaReceberFiado.replace('_', ' ')}) de ${fiadoModalCliente.nome}. Saldo restante: ${formatarMoeda(data.saldoAtual)}.`
+      );
+      setFiadoModalCliente(null);
+      setValorReceberFiado('');
+      await onClienteAtualizado?.();
+      if (imprimirReciboFiado) {
+        imprimirReciboQuitacaoFiado(snapshotRecibo);
+      }
+    } catch (err: any) {
+      exibirNotificacao('erro', err?.message || 'Falha de conexão ao receber fiado.');
+    } finally {
+      setRecebendoFiado(false);
+    }
+  };
 
   // Ficha Técnica e Filtro por Tipo de Produto
   const [filtroTipoProduto, setFiltroTipoProduto] = useState<string>('TODOS');
@@ -143,11 +200,9 @@ export const CadastrosHub: React.FC<Props> = ({
   const carregarEstruturaProduto = async (prodId: string) => {
     setCarregandoEstrutura(true);
     try {
-      const token = localStorage.getItem('delivery_token');
       const res = await fetch(`/api/produtos/${prodId}/estrutura`, {
         headers: {
           'Content-Type': 'application/json',
-          ...(token ? { Authorization: `Bearer ${token}` } : {}),
         },
       });
       if (res.ok) {
@@ -397,19 +452,21 @@ export const CadastrosHub: React.FC<Props> = ({
     if (!produtoModal?.nome) return;
     try {
       setSalvando(true);
-      await onSalvarProduto(produtoModal);
+      const prodSalvo = await onSalvarProduto(produtoModal);
+      const targetId = produtoModal.id || (prodSalvo as Produto | undefined)?.id;
 
       // Se for produto final e houver itens de estrutura definidos, salvar a receita
-      if (produtoModal.id && produtoModal.tipoItem === 'PRODUTO_FINAL') {
-        const token = localStorage.getItem('delivery_token');
-        await fetch(`/api/produtos/${produtoModal.id}/estrutura`, {
+      if (targetId && produtoModal.tipoItem === 'PRODUTO_FINAL') {
+        const resEst = await fetch(`/api/produtos/${targetId}/estrutura`, {
           method: 'POST',
           headers: {
             'Content-Type': 'application/json',
-            ...(token ? { Authorization: `Bearer ${token}` } : {}),
           },
           body: JSON.stringify({ itens: itensEstrutura }),
         });
+        if (!resEst.ok) {
+          throw new Error('Produto salvo, mas houve erro ao gravar a Ficha Técnica.');
+        }
       }
 
       setProdutoModal(null);
@@ -662,6 +719,77 @@ export const CadastrosHub: React.FC<Props> = ({
             setBusca('');
           }}
         />
+      </div>
+
+      {/* Guia de Configuração Rápida (Ordem Recomendada para Novos Usuários) */}
+      <div className="p-3 rounded-2xl bg-gradient-to-r from-slate-900 via-slate-900 to-blue-950 border border-slate-800 text-white shadow-xs space-y-2.5">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div className="flex items-center gap-2">
+            <div className="p-1.5 rounded-xl bg-amber-500/20 text-amber-300 border border-amber-500/30">
+              <Sparkles className="w-3.5 h-3.5" />
+            </div>
+            <div>
+              <h4 className="text-xs font-black tracking-tight text-white">
+                Guia de Configuração Rápida (Ordem Recomendada)
+              </h4>
+              <p className="text-[10px] text-slate-400">
+                Siga os passos abaixo para estruturar a operação antes da primeira venda
+              </p>
+            </div>
+          </div>
+          <span className="text-[10px] font-bold px-2 py-0.5 rounded-full bg-slate-800 border border-slate-700 text-slate-300">
+            {[bairros.length > 0, veiculos.length > 0, entregadores.length > 0, produtos.length > 0, clientes.length > 0].filter(Boolean).length} de 5 concluídos
+          </span>
+        </div>
+
+        <div className="grid grid-cols-2 sm:grid-cols-5 gap-2 text-[11px]">
+          {[
+            { aba: 'BAIRROS' as AbaCadastro, titulo: '1. Bairros & Taxas', qtd: bairros.length },
+            { aba: 'VEICULOS' as AbaCadastro, titulo: '2. Frota de Veículos', qtd: veiculos.length },
+            { aba: 'ENTREGADORES' as AbaCadastro, titulo: '3. Entregadores', qtd: entregadores.length },
+            { aba: 'PRODUTOS' as AbaCadastro, titulo: '4. Produtos & Preços', qtd: produtos.length },
+            { aba: 'CLIENTES' as AbaCadastro, titulo: '5. Clientes', qtd: clientes.length },
+          ].map((passo) => {
+            const pronto = passo.qtd > 0;
+            const ativa = abaAtiva === passo.aba;
+            return (
+              <button
+                key={passo.aba}
+                type="button"
+                onClick={() => {
+                  setAbaAtiva(passo.aba);
+                  setBusca('');
+                }}
+                className={`p-2 rounded-xl border text-left transition-all flex flex-col justify-between gap-1 cursor-pointer ${
+                  ativa
+                    ? 'bg-blue-600/30 border-blue-400 ring-1 ring-blue-400/50'
+                    : pronto
+                    ? 'bg-emerald-950/30 border-emerald-700/50 hover:bg-emerald-950/50'
+                    : 'bg-amber-950/30 border-amber-600/50 hover:bg-amber-950/50'
+                }`}
+              >
+                <span className="font-bold text-white truncate">{passo.titulo}</span>
+                <span
+                  className={`text-[10px] font-extrabold flex items-center gap-1 ${
+                    pronto ? 'text-emerald-300' : 'text-amber-300'
+                  }`}
+                >
+                  {pronto ? (
+                    <>
+                      <CheckCircle2 className="w-3 h-3 shrink-0" />
+                      <span>Pronto ({passo.qtd})</span>
+                    </>
+                  ) : (
+                    <>
+                      <AlertTriangle className="w-3 h-3 shrink-0" />
+                      <span>Pendente</span>
+                    </>
+                  )}
+                </span>
+              </button>
+            );
+          })}
+        </div>
       </div>
 
       {notificacao && (
@@ -961,9 +1089,22 @@ export const CadastrosHub: React.FC<Props> = ({
                       </td>
                       <td className="py-1.5 px-3 text-right">
                         {(cli.saldoDevedor || 0) > 0 ? (
-                          <span className="inline-block px-2 py-0.5 rounded bg-rose-50 dark:bg-rose-950/50 border border-rose-200 dark:border-rose-800 text-rose-600 dark:text-rose-400 font-black text-xs">
-                            {formatarMoeda(cli.saldoDevedor || 0)}
-                          </span>
+                          <div className="inline-flex items-center gap-1.5">
+                            <span className="inline-block px-2 py-0.5 rounded bg-rose-50 dark:bg-rose-950/50 border border-rose-200 dark:border-rose-800 text-rose-600 dark:text-rose-400 font-black text-xs">
+                              {formatarMoeda(cli.saldoDevedor || 0)}
+                            </span>
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setFiadoModalCliente(cli);
+                                setValorReceberFiado(Number(cli.saldoDevedor || 0).toFixed(2));
+                              }}
+                              title="Receber pagamento de fiado"
+                              className="px-2 py-0.5 rounded bg-emerald-600 hover:bg-emerald-700 text-white font-bold text-[11px] transition-colors shadow-2xs cursor-pointer"
+                            >
+                              Receber
+                            </button>
+                          </div>
                         ) : (
                           <span className="text-slate-400 font-medium text-xs">R$ 0,00</span>
                         )}
@@ -1334,7 +1475,51 @@ export const CadastrosHub: React.FC<Props> = ({
 
                 <div>
                   <label className="block font-bold text-slate-700 dark:text-slate-300 mb-1">
-                    Preço de Venda (R$) *
+                    Categoria *
+                  </label>
+                  <select
+                    value={produtoModal.categoria || 'CONVENIENCIA'}
+                    onChange={(e) => setProdutoModal({ ...produtoModal, categoria: e.target.value as any })}
+                    className="w-full p-2.5 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 text-slate-900 dark:text-white"
+                  >
+                    <option value="GAS">🔥 Gás GLP</option>
+                    <option value="AGUA">💧 Água Mineral</option>
+                    <option value="BEBIDAS">🍺 Bebidas</option>
+                    <option value="CONVENIENCIA">🛒 Conveniência</option>
+                    <option value="SALGADOS">🥟 Salgados</option>
+                    <option value="ALIMENTOS">🍽️ Alimentos</option>
+                    <option value="INSUMOS">🌾 Insumos</option>
+                    <option value="OUTROS">📦 Outros</option>
+                  </select>
+                </div>
+
+                <div>
+                  <label className="block font-bold text-slate-700 dark:text-slate-300 mb-1">
+                    Vasilhame / Casco Retornável
+                  </label>
+                  <select
+                    value={produtoModal.tipoVasilhame || 'NENHUM'}
+                    onChange={(e) => {
+                      const novoVasilhame = e.target.value as TipoVasilhame;
+                      const usaCasco = novoVasilhame !== 'NENHUM';
+                      setProdutoModal({
+                        ...produtoModal,
+                        tipoVasilhame: novoVasilhame,
+                        permiteVendaCasco: usaCasco ? true : Boolean(produtoModal.permiteVendaCasco),
+                      });
+                    }}
+                    className="w-full p-2.5 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 text-slate-900 dark:text-white"
+                  >
+                    <option value="NENHUM">Nenhum (Sem casco retornável)</option>
+                    <option value="P13">Botijão P13 (GLP 13kg)</option>
+                    <option value="P20L">Galão 20L (Água Mineral)</option>
+                    <option value="P45">Cilindro P45 (GLP 45kg)</option>
+                  </select>
+                </div>
+
+                <div>
+                  <label className="block font-bold text-slate-700 dark:text-slate-300 mb-1">
+                    Preço de Venda / Recarga (R$) *
                   </label>
                   <input
                     type="number"
@@ -1364,9 +1549,57 @@ export const CadastrosHub: React.FC<Props> = ({
                   />
                 </div>
 
+                <div className="col-span-2 flex items-center gap-2 pt-1">
+                  <input
+                    type="checkbox"
+                    id="permiteVendaCascoCheck"
+                    checked={Boolean(produtoModal.permiteVendaCasco)}
+                    onChange={(e) => setProdutoModal({ ...produtoModal, permiteVendaCasco: e.target.checked })}
+                    className="rounded text-blue-600 focus:ring-blue-500"
+                  />
+                  <label htmlFor="permiteVendaCascoCheck" className="font-bold text-slate-700 dark:text-slate-300">
+                    Permite venda completa com casco/vasilhame (Líquido + Casco)
+                  </label>
+                </div>
+
+                {((produtoModal.tipoVasilhame && produtoModal.tipoVasilhame !== 'NENHUM') || produtoModal.permiteVendaCasco) && (
+                  <>
+                    <div>
+                      <label className="block font-bold text-slate-700 dark:text-slate-300 mb-1">
+                        Preço Completo com Casco (R$)
+                      </label>
+                      <input
+                        type="number"
+                        step="0.01"
+                        value={produtoModal.precoCompleto ?? ''}
+                        onChange={(e) =>
+                          setProdutoModal({ ...produtoModal, precoCompleto: parseFloat(e.target.value) || 0 })
+                        }
+                        placeholder="Ex: 280.00"
+                        className="w-full p-2.5 rounded-xl border border-blue-200 dark:border-blue-800 bg-blue-50/40 dark:bg-slate-800 text-slate-900 dark:text-white font-bold"
+                      />
+                    </div>
+
+                    <div>
+                      <label className="block font-bold text-slate-700 dark:text-slate-300 mb-1">
+                        Estoque de Cascos Vazios
+                      </label>
+                      <input
+                        type="number"
+                        min="0"
+                        value={produtoModal.estoqueVazio ?? 0}
+                        onChange={(e) =>
+                          setProdutoModal({ ...produtoModal, estoqueVazio: parseInt(e.target.value) || 0 })
+                        }
+                        className="w-full p-2.5 rounded-xl border border-amber-200 dark:border-amber-800 bg-amber-50/40 dark:bg-slate-800 text-slate-900 dark:text-white font-bold"
+                      />
+                    </div>
+                  </>
+                )}
+
                 <div>
                   <label className="block font-bold text-slate-700 dark:text-slate-300 mb-1">
-                    Estoque Atual
+                    Estoque Atual (Cheio)
                   </label>
                   <input
                     type="number"
@@ -1917,6 +2150,36 @@ export const CadastrosHub: React.FC<Props> = ({
                 />
               </div>
 
+              {veiculos.length > 0 && (
+                <div>
+                  <label className="block font-bold text-slate-700 dark:text-slate-300 mb-1">
+                    Selecionar Veículo Cadastrado na Frota (Opcional)
+                  </label>
+                  <select
+                    value={veiculos.find((v) => v.placa === entregadorModal.placa)?.id || ''}
+                    onChange={(e) => {
+                      const vec = veiculos.find((v) => v.id === e.target.value);
+                      if (vec) {
+                        setEntregadorModal({
+                          ...entregadorModal,
+                          veiculo: `${vec.modelo} (${vec.tipo})`,
+                          placa: vec.placa,
+                          veiculoIdAtual: vec.id,
+                        });
+                      }
+                    }}
+                    className="w-full p-2.5 rounded-xl border border-blue-200 dark:border-blue-800 bg-blue-50/40 dark:bg-slate-800 text-slate-900 dark:text-white font-semibold"
+                  >
+                    <option value="">-- Selecione da frota ou preencha abaixo --</option>
+                    {veiculos.map((v) => (
+                      <option key={v.id} value={v.id}>
+                        {v.modelo} ({v.tipo}) • Placa: {v.placa}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+              )}
+
               <div className="grid grid-cols-2 gap-3">
                 <div>
                   <label className="block font-bold text-slate-700 dark:text-slate-300 mb-1">Veículo</label>
@@ -2075,6 +2338,106 @@ export const CadastrosHub: React.FC<Props> = ({
                 >
                   <Check className="w-4 h-4" />
                   <span>{salvando ? 'Salvando...' : 'Salvar Bairro'}</span>
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
+
+      {/* Modal: Receber Fiado do Cliente */}
+      {fiadoModalCliente && (
+        <div className="fixed inset-0 z-50 bg-black/50 backdrop-blur-xs flex items-center justify-center p-4">
+          <div className="bg-white dark:bg-slate-900 rounded-2xl shadow-xl border border-slate-200 dark:border-slate-700 w-full max-w-md overflow-hidden">
+            <div className="px-5 py-3.5 border-b border-slate-200 dark:border-slate-800 flex items-center justify-between bg-emerald-50/70 dark:bg-emerald-950/30">
+              <div className="flex items-center gap-2">
+                <DollarSign className="w-5 h-5 text-emerald-600" />
+                <h3 className="font-bold text-sm text-slate-900 dark:text-white">
+                  Receber Fiado — {fiadoModalCliente.nome}
+                </h3>
+              </div>
+              <button
+                type="button"
+                onClick={() => setFiadoModalCliente(null)}
+                className="p-1 rounded-lg text-slate-400 hover:text-slate-600 dark:hover:text-slate-200"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+            <form onSubmit={handleConfirmarReceberFiado} className="p-5 space-y-4 text-xs">
+              <div className="p-3 rounded-xl bg-rose-50 dark:bg-rose-950/40 border border-rose-200 dark:border-rose-800 flex items-center justify-between">
+                <span className="font-bold text-rose-800 dark:text-rose-300">Saldo Devedor Atual</span>
+                <span className="text-base font-black text-rose-600 dark:text-rose-400">
+                  {formatarMoeda(fiadoModalCliente.saldoDevedor || 0)}
+                </span>
+              </div>
+
+              <div>
+                <div className="flex items-center justify-between mb-1">
+                  <label className="font-bold text-slate-700 dark:text-slate-300">
+                    Valor Recebido (R$) *
+                  </label>
+                  <button
+                    type="button"
+                    onClick={() => setValorReceberFiado(Number(fiadoModalCliente.saldoDevedor || 0).toFixed(2))}
+                    className="text-[11px] font-bold text-emerald-700 dark:text-emerald-400 hover:underline cursor-pointer"
+                  >
+                    Quitar Total
+                  </button>
+                </div>
+                <input
+                  type="number"
+                  step="0.01"
+                  min="0.01"
+                  max={fiadoModalCliente.saldoDevedor || undefined}
+                  required
+                  value={valorReceberFiado}
+                  onChange={(e) => setValorReceberFiado(e.target.value)}
+                  className="w-full p-2.5 rounded-xl border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 text-slate-900 dark:text-white font-black text-base"
+                />
+              </div>
+
+              <div>
+                <label className="block font-bold text-slate-700 dark:text-slate-300 mb-1">
+                  Forma de Pagamento Recebida:
+                </label>
+                <select
+                  value={formaReceberFiado}
+                  onChange={(e) => setFormaReceberFiado(e.target.value as FormaPagamento)}
+                  className="w-full p-2.5 rounded-xl border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 text-slate-900 dark:text-white font-bold text-xs"
+                >
+                  <option value="DINHEIRO">Dinheiro (Gaveta / Balcão)</option>
+                  <option value="PIX">PIX Instantâneo</option>
+                  <option value="CARTAO_DEBITO">Cartão de Débito</option>
+                  <option value="CARTAO_CREDITO">Cartão de Crédito</option>
+                </select>
+              </div>
+
+              <label className="flex items-center gap-2 text-xs font-semibold text-slate-700 dark:text-slate-300 cursor-pointer select-none">
+                <input
+                  type="checkbox"
+                  checked={imprimirReciboFiado}
+                  onChange={(e) => setImprimirReciboFiado(e.target.checked)}
+                  className="rounded border-slate-300 text-emerald-600 focus:ring-emerald-500"
+                />
+                <span>🖨️ Imprimir comprovante térmico de quitação</span>
+              </label>
+
+              <div className="pt-2 border-t border-slate-100 dark:border-slate-800 flex justify-end gap-2">
+                <button
+                  type="button"
+                  onClick={() => setFiadoModalCliente(null)}
+                  className="px-4 py-2 rounded-xl bg-slate-100 dark:bg-slate-800 text-slate-700 dark:text-slate-300 font-bold"
+                >
+                  Cancelar
+                </button>
+                <button
+                  type="submit"
+                  disabled={recebendoFiado}
+                  className="px-5 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white font-black shadow-md flex items-center gap-1.5 cursor-pointer disabled:opacity-60"
+                >
+                  <Check className="w-4 h-4" />
+                  <span>{recebendoFiado ? 'Registrando...' : 'Confirmar Recebimento'}</span>
                 </button>
               </div>
             </form>

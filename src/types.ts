@@ -10,7 +10,7 @@ export type StatusPedido = 'PENDENTE' | 'EM_ROTA' | 'ENTREGUE' | 'CONCLUIDO' | '
 
 export type FormaPagamento = 'DINHEIRO' | 'PIX' | 'CARTAO_DEBITO' | 'CARTAO_CREDITO' | 'A_PRAZO_FIADO';
 
-export type TipoEntrega = 'IMEDIATA' | 'AGENDADA';
+export type TipoEntrega = 'IMEDIATA' | 'AGENDADA' | 'RETIRADA_BALCAO';
 
 export type StatusOrdemProducao = 'PLANEJADA' | 'EM_PREPARO' | 'FRITURA' | 'CONCLUIDA' | 'CANCELADA';
 
@@ -274,6 +274,7 @@ export interface Pedido {
   // Devolução para Correção
   devolvidoParaCorrecao?: boolean;
   motivoDevolucao?: string;
+  observacaoDevolucao?: string;
   devolvidoEm?: string;
   devolvidoPorId?: string;
   devolvidoPorNome?: string;
@@ -446,29 +447,33 @@ export interface FechamentoCaixaEntregador {
 export interface SyncQueueItem {
   id: string;
   idempotencyKey: string;
-  tipoAcao: 'BAIXA_ENTREGA' | 'ATUALIZAR_PAGAMENTO' | 'REGISTRO_VASILHAME';
+  tipoAcao: 'BAIXA_ENTREGA' | 'DEVOLVER_PEDIDO' | 'ATUALIZAR_PAGAMENTO' | 'REGISTRO_VASILHAME';
   pedidoId: string;
   entregadorId: string;
   timestampOffline: string;
   payload: {
-    formaPagamentoRealizada: FormaPagamento;
+    formaPagamentoRealizada?: FormaPagamento;
     pagamentosRealizados?: PagamentoItem[];
-    valorRecebido: number;
-    trocoDevolvido: number;
-    vasilhamesRecolhidos: {
+    valorRecebido?: number;
+    trocoDevolvido?: number;
+    vasilhamesRecolhidos?: {
       P13: number;
       P20L: number;
       [key: string]: number;
     };
-    vasilhamesPendentes: {
+    vasilhamesPendentes?: {
       P13: number;
       P20L: number;
       [key: string]: number;
     };
     cascosDetalhados?: CascoItemRecolhimento[];
+    itensEntregues?: ItemPedido[];
     observacaoEntrega?: string;
+    atualizarGpsCliente?: boolean;
     latConfirmacao?: number;
     lngConfirmacao?: number;
+    motivoDevolucao?: string;
+    observacaoDevolucao?: string;
   };
   tentativas: number;
   erro?: string;

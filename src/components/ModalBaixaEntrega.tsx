@@ -3,6 +3,7 @@ import {
   CascoItemRecolhimento,
   EstadoCasco,
   FormaPagamento,
+  ItemPedido,
   PagamentoItem,
   Pedido,
   TipoVasilhame,
@@ -17,6 +18,7 @@ import {
   Coins,
   Split,
   Plus,
+  Minus,
   Trash2,
   X,
   FileText,
@@ -25,6 +27,7 @@ import {
   Sparkles,
   Info,
   MessageCircle,
+  MapPin,
 } from 'lucide-react';
 import { abrirWhatsApp, gerarMensagemWhatsApp } from '../utils/whatsapp';
 
@@ -40,11 +43,16 @@ interface Props {
     vasilhamesRecolhidos: { P13: number; P20L: number; [key: string]: number };
     vasilhamesPendentes: { P13: number; P20L: number; [key: string]: number };
     cascosDetalhados: CascoItemRecolhimento[];
+    itensEntregues?: ItemPedido[];
     observacaoEntrega: string;
     totalAjustado?: number;
+    atualizarGpsCliente?: boolean;
+    latConfirmacao?: number;
+    lngConfirmacao?: number;
   }) => Promise<void>;
   nomeOperadorOuEntregador?: string;
   isOffline?: boolean;
+  coordsGpsAtual?: { lat: number; lng: number } | null;
 }
 
 const MARCAS_GLP_POPULARES = [
@@ -140,6 +148,7 @@ export const ModalBaixaEntrega: React.FC<Props> = ({
   onConfirmarBaixa,
   nomeOperadorOuEntregador,
   isOffline = false,
+  coordsGpsAtual = null,
 }) => {
   if (!isOpen || !pedido) return null;
 
@@ -154,12 +163,19 @@ export const ModalBaixaEntrega: React.FC<Props> = ({
   const [salvando, setSalvando] = useState(false);
   const [enviarWhatsApp, setEnviarWhatsApp] = useState(false);
 
+  // Estados de Itens Entregues (Ajuste na Porta) e GPS
+  const [itensEntregues, setItensEntregues] = useState<ItemPedido[]>([]);
+  const [atualizarGpsCliente, setAtualizarGpsCliente] = useState(false);
+
   // Estados de Dinâmica de Cascos
   const [cascosLista, setCascosLista] = useState<CascoItemRecolhimento[]>([]);
 
   // Inicialização ao abrir modal
   useEffect(() => {
     if (!pedido) return;
+
+    setItensEntregues(pedido.itens.map((it) => ({ ...it })));
+    setAtualizarGpsCliente(false);
 
     // Configuração de Pagamento
     if (pedido.pagamentosPrevistos && pedido.pagamentosPrevistos.length > 0) {
@@ -188,12 +204,83 @@ export const ModalBaixaEntrega: React.FC<Props> = ({
     setObsEntrega('');
   }, [pedido]);
 
-  // Total de Acréscimo se houver cobrança avulsa de casco
+  // Totais considerando entrega parcial na porta + cobrança avulsa de casco
   const valorTotalCascosCobrados = cascosLista.reduce(
     (acc, c) => acc + (Number(c.valorCascoCobrado) || 0),
     0
   );
-  const totalFinalPedido = pedido.total + valorTotalCascosCobrados;
+  const subtotalItensEntregues = itensEntregues.reduce(
+    (acc, it) => acc + (Number(it.precoUnitario) || 0) * (Number(it.quantidade) || 0),
+    0
+  );
+  const totalBasePedidoAjustado =
+    itensEntregues.length > 0
+      ? Math.max(0, subtotalItensEntregues + (pedido.taxaEntrega || 0) - (pedido.desconto || 0))
+      : pedido.total;
+  const totalFinalPedido = totalBasePedidoAjustado + valorTotalCascosCobrados;
+  const houveAjusteItens = itensEntregues.some((it, idx) => {
+    const orig = pedido.itens[idx];
+    return orig && it.quantidade !== orig.quantidade;
+  });
+
+  const alterarQuantidadeItemEntregue = (index: number, novaQtd: number) => {
+    const itemAtual = itensEntregues[index];
+    if (!itemAtual) return;
+    const itemOriginal = pedido.itens[index];
+    const qtdLimpa = Math.max(0, novaQtd);
+    if (itemOriginal && qtdLimpa > itemOriginal.quantidade) {
+      alert(`Quantidade máxima carregada no pedido original: ${itemOriginal.quantidade} un.`);
+      return;
+    }
+
+    const novosItens = itensEntregues.map((it, idx) =>
+      idx === index
+        ? {
+            ...it,
+            quantidade: qtdLimpa,
+            subtotal: (Number(it.precoUnitario) || 0) * qtdLimpa,
+          }
+        : it
+    );
+
+    const somaQtds = novosItens.reduce((acc, it) => acc + (Number(it.quantidade) || 0), 0);
+    if (somaQtds <= 0) {
+      alert('Para recusar todos os produtos do pedido, utilize o botão "Devolver" na tela da entrega.');
+      return;
+    }
+
+    setItensEntregues(novosItens);
+
+    setCascosLista((prev) =>
+      prev.map((c) => {
+        if (c.itemId === itemAtual.id || c.produtoId === itemAtual.produtoId) {
+          const novaRec = Math.min(c.quantidadeRecolhida, qtdLimpa);
+          const novoPend = Math.max(0, qtdLimpa - novaRec);
+          return {
+            ...c,
+            quantidadeEsperada: qtdLimpa,
+            quantidadeRecolhida: novaRec,
+            quantidadePendente: novoPend,
+            ...(novoPend === 0 ? { motivoPendente: '', valorCascoCobrado: 0 } : {}),
+          };
+        }
+        return c;
+      })
+    );
+
+    const novoSub = novosItens.reduce(
+      (acc, it) => acc + (Number(it.precoUnitario) || 0) * (Number(it.quantidade) || 0),
+      0
+    );
+    const novoTotal =
+      Math.max(0, novoSub + (pedido.taxaEntrega || 0) - (pedido.desconto || 0)) +
+      valorTotalCascosCobrados;
+
+    if (!modoMultiploBaixa) {
+      setValorRecebido(novoTotal);
+      setPagamentosBaixa([{ id: 'pg_bx_1', forma: formaPagtoRealizada, valor: novoTotal }]);
+    }
+  };
 
   // Funções de manipulação de cascos
   const alterarQtdRecolhida = (index: number, novaQtd: number) => {
@@ -377,8 +464,12 @@ export const ModalBaixaEntrega: React.FC<Props> = ({
         vasilhamesRecolhidos: { P13: p13Rec, P20L: p20Rec },
         vasilhamesPendentes: { P13: p13Pend, P20L: p20Pend },
         cascosDetalhados: cascosLista,
+        itensEntregues: houveAjusteItens ? itensEntregues.filter((it) => it.quantidade > 0) : undefined,
         observacaoEntrega: obsEntrega,
         totalAjustado: totalFinalPedido,
+        atualizarGpsCliente,
+        latConfirmacao: coordsGpsAtual?.lat,
+        lngConfirmacao: coordsGpsAtual?.lng,
       });
 
       if (enviarWhatsApp && pedido.cliente?.telefone) {
@@ -461,6 +552,70 @@ export const ModalBaixaEntrega: React.FC<Props> = ({
                 </span>
               </div>
             )}
+          </div>
+
+          {/* ========================================================================= */}
+          {/* SEÇÃO 1: PRODUTOS ENTREGUES NA PORTA (ENTREGA PARCIAL OFFLINE) */}
+          {/* ========================================================================= */}
+          <div className="p-3 rounded-xl bg-slate-50 dark:bg-slate-800/70 border border-slate-200 dark:border-slate-700 space-y-2">
+            <div className="flex items-center justify-between border-b border-slate-200 dark:border-slate-700 pb-1.5">
+              <span className="font-black text-slate-900 dark:text-white text-xs sm:text-sm flex items-center gap-1.5">
+                <Package className="w-4 h-4 text-emerald-600" />
+                <span>Produtos Entregues na Porta</span>
+              </span>
+              {houveAjusteItens && (
+                <span className="px-2 py-0.5 rounded-full bg-amber-100 text-amber-900 font-extrabold text-[10px]">
+                  Entrega Parcial Ajustada
+                </span>
+              )}
+            </div>
+
+            <div className="space-y-1.5">
+              {itensEntregues.map((it, idx) => {
+                const qtdOrig = pedido.itens[idx]?.quantidade ?? it.quantidade;
+                const qtdDevolvida = Math.max(0, qtdOrig - it.quantidade);
+                return (
+                  <div
+                    key={it.id || idx}
+                    className="flex items-center justify-between gap-2 p-2 rounded-lg bg-white dark:bg-slate-900/60 border border-slate-200 dark:border-slate-700"
+                  >
+                    <div className="min-w-0 flex-1">
+                      <div className="font-bold text-slate-900 dark:text-white text-xs truncate">
+                        {it.nomeProduto}{' '}
+                        <span className="text-[10px] font-semibold text-slate-500">
+                          ({formatarMoeda(it.precoUnitario)}/un)
+                        </span>
+                      </div>
+                      {qtdDevolvida > 0 && (
+                        <div className="text-[10px] font-bold text-amber-700 dark:text-amber-300">
+                          ↩️ {qtdDevolvida} un voltará cheia para o estoque da base
+                        </div>
+                      )}
+                    </div>
+                    <div className="flex items-center gap-1.5 shrink-0">
+                      <button
+                        type="button"
+                        onClick={() => alterarQuantidadeItemEntregue(idx, it.quantidade - 1)}
+                        className="w-7 h-7 rounded-lg bg-slate-200 dark:bg-slate-700 hover:bg-slate-300 text-slate-800 dark:text-white flex items-center justify-center font-black cursor-pointer"
+                      >
+                        <Minus className="w-3.5 h-3.5" />
+                      </button>
+                      <span className="w-7 text-center font-mono font-black text-xs text-slate-900 dark:text-white">
+                        {it.quantidade}
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() => alterarQuantidadeItemEntregue(idx, it.quantidade + 1)}
+                        disabled={it.quantidade >= qtdOrig}
+                        className="w-7 h-7 rounded-lg bg-slate-200 dark:bg-slate-700 hover:bg-slate-300 disabled:opacity-40 text-slate-800 dark:text-white flex items-center justify-center font-black cursor-pointer"
+                      >
+                        <Plus className="w-3.5 h-3.5" />
+                      </button>
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
           </div>
 
           {/* ========================================================================= */}
@@ -977,18 +1132,36 @@ export const ModalBaixaEntrega: React.FC<Props> = ({
             )}
           </div>
 
-          {/* Observação da Entrega */}
-          <div className="space-y-1">
-            <label className="font-bold text-slate-800 dark:text-slate-200">
-              Observação da Baixa (Opcional):
-            </label>
-            <input
-              type="text"
-              placeholder="Ex: Entregue na portaria, deixado com dona Maria..."
-              value={obsEntrega}
-              onChange={(e) => setObsEntrega(e.target.value)}
-              className="w-full px-2.5 py-1.5 rounded-lg border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 text-slate-900 dark:text-white text-xs"
-            />
+          {/* Observação da Entrega + Cravar GPS Rural */}
+          <div className="space-y-2">
+            <div>
+              <label className="font-bold text-slate-800 dark:text-slate-200 block mb-1">
+                Observação da Baixa (Opcional):
+              </label>
+              <input
+                type="text"
+                placeholder="Ex: Entregue na portaria, deixado com dona Maria..."
+                value={obsEntrega}
+                onChange={(e) => setObsEntrega(e.target.value)}
+                className="w-full px-2.5 py-1.5 rounded-lg border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 text-slate-900 dark:text-white text-xs"
+              />
+            </div>
+
+            {coordsGpsAtual && (
+              <label className="flex items-center gap-2 p-2.5 rounded-xl bg-blue-50/90 dark:bg-blue-950/40 border border-blue-200 dark:border-blue-800 text-[11px] font-bold text-blue-900 dark:text-blue-200 cursor-pointer select-none">
+                <input
+                  type="checkbox"
+                  checked={atualizarGpsCliente}
+                  onChange={(e) => setAtualizarGpsCliente(e.target.checked)}
+                  className="rounded border-blue-300 text-blue-600 focus:ring-blue-500"
+                />
+                <MapPin className="w-3.5 h-3.5 text-blue-600 shrink-0" />
+                <span>
+                  Cravar/atualizar GPS do cliente com minha posição atual de satélite (
+                  {coordsGpsAtual.lat.toFixed(5)}, {coordsGpsAtual.lng.toFixed(5)})
+                </span>
+              </label>
+            )}
           </div>
         </div>
 
