@@ -33,6 +33,7 @@ import {
   TipoEntrega,
   TipoVendaItem,
 } from '../types';
+import { useFeedback } from './FeedbackSystem';
 
 interface Props {
   pedido: Pedido | null;
@@ -61,6 +62,7 @@ export const ModalEditarPedido: React.FC<Props> = ({
   onReabrirPedido,
   onImprimirComanda,
 }) => {
+  const { toast, confirmDialog, priorityAlert } = useFeedback();
   if (!isOpen || !pedido) return null;
 
   // Form State
@@ -133,6 +135,11 @@ export const ModalEditarPedido: React.FC<Props> = ({
   const [salvando, setSalvando] = useState(false);
   const [modalCancelarAberto, setModalCancelarAberto] = useState(false);
   const [motivoCancelamento, setMotivoCancelamento] = useState('');
+
+  // Despacho manual: só entregadores com turno aberto. O condutor já vinculado ao pedido permanece na lista.
+  const entregadoresSelecionaveis = entregadores.filter(
+    (ent) => Boolean(ent.turnoAtivoId) || ent.id === pedido.entregadorId
+  );
 
   // Atualiza estados quando muda o pedido aberto
   useEffect(() => {
@@ -276,7 +283,7 @@ export const ModalEditarPedido: React.FC<Props> = ({
 
   const handleRemoverItem = (index: number) => {
     if (itens.length === 1) {
-      alert('O pedido deve conter pelo menos 1 produto. Se deseja encerrar a venda, use a opção de Cancelamento.');
+      toast.aviso('O pedido deve conter pelo menos 1 produto. Se deseja encerrar a venda, use a opção de Cancelamento.');
       return;
     }
     setItens((prev) => prev.filter((_, i) => i !== index));
@@ -311,7 +318,7 @@ export const ModalEditarPedido: React.FC<Props> = ({
   // Salvar alterações
   const handleSalvarTudo = async () => {
     if (itens.length === 0) {
-      alert('Adicione pelo menos um item ao pedido.');
+      toast.aviso('Adicione pelo menos um item ao pedido.');
       return;
     }
 
@@ -321,12 +328,18 @@ export const ModalEditarPedido: React.FC<Props> = ({
     if (modoMultiploPagamento) {
       const validos = pagamentosMultiplos.filter((p) => Number(p.valor) > 0);
       if (validos.length === 0) {
-        alert('Adicione pelo menos uma forma de pagamento com valor positivo.');
+        toast.aviso('Adicione pelo menos uma forma de pagamento com valor positivo.');
         return;
       }
       const somaPagamentos = validos.reduce((acc, p) => acc + (Number(p.valor) || 0), 0);
       if (Math.abs(somaPagamentos - totalCalculado) > 0.05) {
-        if (!confirm(`A soma das formas de pagamento (R$ ${somaPagamentos.toFixed(2)}) difere do total do pedido (R$ ${totalCalculado.toFixed(2)}). Deseja salvar mesmo assim?`)) {
+        const confirmado = await confirmDialog({
+          titulo: 'Diferença no Total dos Pagamentos',
+          mensagem: `A soma das formas de pagamento (R$ ${somaPagamentos.toFixed(2)}) difere do total do pedido (R$ ${totalCalculado.toFixed(2)}). Deseja salvar mesmo assim?`,
+          textoConfirmar: 'Salvar Mesmo Assim',
+          variante: 'aviso',
+        });
+        if (!confirmado) {
           return;
         }
       }
@@ -388,9 +401,14 @@ export const ModalEditarPedido: React.FC<Props> = ({
       };
 
       await onSalvar(dadosAtualizados);
+      toast.sucesso(`Pedido ${pedido.codigo} atualizado com sucesso.`);
       onClose();
     } catch (err: any) {
-      alert(`Erro ao salvar: ${err.message}`);
+      await priorityAlert({
+        titulo: 'Erro ao Salvar Pedido',
+        mensagem: err.message,
+        nivel: 'critico',
+      });
     } finally {
       setSalvando(false);
     }
@@ -398,29 +416,45 @@ export const ModalEditarPedido: React.FC<Props> = ({
 
   const handleConfirmarCancelamento = async () => {
     if (!motivoCancelamento.trim()) {
-      alert('Informe o motivo do cancelamento para registro de auditoria.');
+      toast.aviso('Informe o motivo do cancelamento para registro de auditoria.');
       return;
     }
     try {
       setSalvando(true);
       await onCancelarPedido(pedido.id, motivoCancelamento.trim());
+      toast.sucesso(`Pedido ${pedido.codigo} cancelado.`);
       setModalCancelarAberto(false);
       onClose();
     } catch (err: any) {
-      alert(`Erro ao cancelar: ${err.message}`);
+      await priorityAlert({
+        titulo: 'Erro ao Cancelar Pedido',
+        mensagem: err.message,
+        nivel: 'critico',
+      });
     } finally {
       setSalvando(false);
     }
   };
 
   const handleReabrir = async () => {
-    if (confirm(`Deseja reabrir o pedido ${pedido.codigo} e retorná-lo para status PENDENTE?`)) {
+    const confirmado = await confirmDialog({
+      titulo: `Reabrir Pedido ${pedido.codigo}?`,
+      mensagem: `Deseja reabrir o pedido ${pedido.codigo} e retorná-lo para status PENDENTE?`,
+      textoConfirmar: 'Sim, Reabrir Pedido',
+      variante: 'aviso',
+    });
+    if (confirmado) {
       try {
         setSalvando(true);
         await onReabrirPedido(pedido.id);
+        toast.sucesso(`Pedido ${pedido.codigo} reaberto para PENDENTE.`);
         onClose();
       } catch (err: any) {
-        alert(`Erro ao reabrir: ${err.message}`);
+        await priorityAlert({
+          titulo: 'Erro ao Reabrir Pedido',
+          mensagem: err.message,
+          nivel: 'critico',
+        });
       } finally {
         setSalvando(false);
       }
@@ -519,9 +553,10 @@ export const ModalEditarPedido: React.FC<Props> = ({
                 className="w-full bg-[#eaecf0] border border-slate-300 rounded-md px-2.5 py-1.5 font-semibold text-slate-900 focus:ring-2 focus:ring-blue-500 focus:outline-hidden"
               >
                 <option value="">-- Nenhum Entregador (Desatribuído) --</option>
-                {entregadores.map((ent) => (
+                {entregadoresSelecionaveis.map((ent) => (
                   <option key={ent.id} value={ent.id}>
                     {ent.nome} ({ent.veiculo})
+                    {!ent.turnoAtivoId ? ' — sem turno aberto' : ''}
                   </option>
                 ))}
               </select>

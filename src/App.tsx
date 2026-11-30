@@ -1,96 +1,108 @@
-import React, { useEffect, useState } from 'react';
-import { CheckCircle2, AlertTriangle, X, RefreshCw } from 'lucide-react';
+import React, { Suspense, lazy, useEffect, useState } from 'react';
 import {
   BairroTaxa,
   Cliente,
   Colaborador,
   Empresa,
   Entregador,
+  MainTab,
+  ModuloSistema,
+  OrdemProducao,
   Pedido,
   Produto,
+  QuotasEmpresa,
+  TrialModuloResumo,
   TurnoEntregador,
   Usuario,
   Veiculo,
-  OrdemProducao,
 } from './types';
 import { INITIAL_EMPRESAS, INITIAL_USUARIOS } from './data/initialData';
-import { MainTab } from './components/Navbar';
 import { TopBar } from './components/TopBar';
 import { Sidebar } from './components/Sidebar';
-import { isDeviceOffline, setSimulatedOffline } from './lib/offlineDb';
-import { PdvModulo } from './components/PdvModulo';
-import { OrdensProducaoModulo } from './components/OrdensProducaoModulo';
-import { DespachoKanban } from './components/DespachoKanban';
-import { AppEntregador } from './components/AppEntregador';
-import { AcertoCaixa } from './components/AcertoCaixa';
-import { EstoqueGeralModulo } from './components/EstoqueGeralModulo';
-import { EstoqueVasilhames } from './components/EstoqueVasilhames';
-import { DashboardGerente } from './components/DashboardGerente';
-import { AbaHistoricoJornadas } from './components/AbaHistoricoJornadas';
+import { ModuleLockedCard } from './components/ModuleLockedCard';
+import { isDeviceOffline, setSimulatedOffline, limparCacheOffline } from './lib/offlineDb';
 import { AberturaTurnoModal } from './components/AberturaTurnoModal';
-import { CadastrosHub } from './components/CadastrosHub';
-import { GestaoUsuarios } from './components/GestaoUsuarios';
 import { ThermalReceiptModal } from './components/ThermalReceiptModal';
 import { LoginScreen } from './components/LoginScreen';
-import { SuperAdminHub } from './components/SuperAdminHub';
 import { registerServiceWorker } from './lib/registerSw';
 import { imprimirComanda } from './lib/thermalPrinter';
+import { useFeedback } from './components/FeedbackSystem';
+import { DIAS_TRIAL_PADRAO, empresaPossuiModulo, obterModuloCatalogo } from './config/modulesCatalog';
+import {
+  MODULE_TABS_BY_ID,
+  getFirstAllowedTab,
+  isTabAllowed,
+  parseTabFromUrl,
+} from './config/moduleRegistry';
+import { TenantProvider } from './contexts/TenantContext';
 
-// Helpers de Validação de Permissão de Abas
-const isAbaPermitida = (tab: MainTab, usuario: Usuario | null, isSuperAdmin: boolean): boolean => {
-  if (!usuario) return false;
-  if (isSuperAdmin || usuario.perfil === 'SUPER_ADMIN' || usuario.perfil === 'ADMIN') return true;
-  switch (tab) {
-    case 'pdv':
-      return Boolean(usuario.permissoes?.emitirPedidos);
-    case 'producao':
-      return (
-        usuario.perfil === 'GERENTE' ||
-        Boolean(usuario.permissoes?.emitirPedidos || usuario.permissoes?.ajustarEstoque)
-      );
-    case 'despacho':
-      return Boolean(usuario.permissoes?.despacharPedidos);
-    case 'acerto':
-      return Boolean(usuario.permissoes?.realizarAcertoCaixa);
-    case 'estoque':
-      return Boolean(usuario.permissoes?.ajustarEstoque);
-    case 'vasilhames':
-      return Boolean(usuario.permissoes?.ajustarEstoque);
-    case 'gerencia':
-      return Boolean(usuario.permissoes?.verDashboardGerencial);
-    case 'jornadas':
-      return (
-        usuario.perfil === 'GERENTE' ||
-        Boolean(usuario.permissoes?.verDashboardGerencial) ||
-        Boolean(usuario.permissoes?.acessarCadastros)
-      );
-    case 'cadastros':
-      return Boolean(usuario.permissoes?.acessarCadastros);
-    case 'usuarios':
-      return Boolean(usuario.permissoes?.gerenciarUsuarios);
-    case 'entregador':
-      return usuario.perfil === 'ENTREGADOR' || Boolean(usuario.entregadorIdVinculado);
-    default:
-      return false;
-  }
-};
+const PdvModulo = lazy(() => import('./components/PdvModulo').then((m) => ({ default: m.PdvModulo })));
+const OrdensProducaoModulo = lazy(() =>
+  import('./components/OrdensProducaoModulo').then((m) => ({ default: m.OrdensProducaoModulo }))
+);
+const DespachoKanban = lazy(() =>
+  import('./components/DespachoKanban').then((m) => ({ default: m.DespachoKanban }))
+);
+const AppEntregador = lazy(() =>
+  import('./components/AppEntregador').then((m) => ({ default: m.AppEntregador }))
+);
+const AcertoCaixa = lazy(() =>
+  import('./components/AcertoCaixa').then((m) => ({ default: m.AcertoCaixa }))
+);
+const EstoqueGeralModulo = lazy(() =>
+  import('./components/EstoqueGeralModulo').then((m) => ({ default: m.EstoqueGeralModulo }))
+);
+const EstoqueVasilhames = lazy(() =>
+  import('./components/EstoqueVasilhames').then((m) => ({ default: m.EstoqueVasilhames }))
+);
+const DashboardGerente = lazy(() =>
+  import('./components/DashboardGerente').then((m) => ({ default: m.DashboardGerente }))
+);
+const AbaHistoricoJornadas = lazy(() =>
+  import('./components/AbaHistoricoJornadas').then((m) => ({ default: m.AbaHistoricoJornadas }))
+);
+const CadastrosHub = lazy(() =>
+  import('./components/CadastrosHub').then((m) => ({ default: m.CadastrosHub }))
+);
+const MeuPlanoModulo = lazy(() =>
+  import('./components/MeuPlanoModulo').then((m) => ({ default: m.MeuPlanoModulo }))
+);
+const SuperAdminHub = lazy(() =>
+  import('./components/SuperAdminHub').then((m) => ({ default: m.SuperAdminHub }))
+);
 
-const getPrimeiraAbaPermitida = (usuario: Usuario | null, isSuperAdmin: boolean): MainTab => {
-  if (!usuario) return 'pdv';
-  if (isSuperAdmin || usuario.perfil === 'SUPER_ADMIN' || usuario.perfil === 'ADMIN') return 'pdv';
-  if (usuario.perfil === 'ENTREGADOR' || usuario.entregadorIdVinculado) return 'entregador';
-  if (usuario.permissoes?.emitirPedidos) return 'pdv';
-  if (usuario.permissoes?.despacharPedidos) return 'despacho';
-  if (usuario.permissoes?.verDashboardGerencial) return 'gerencia';
-  if (usuario.permissoes?.realizarAcertoCaixa) return 'acerto';
-  if (usuario.permissoes?.ajustarEstoque) return 'vasilhames';
-  if (usuario.permissoes?.acessarCadastros) return 'cadastros';
-  if (usuario.permissoes?.gerenciarUsuarios) return 'usuarios';
-  return 'pdv';
-};
+const ModuleLoadingFallback = () => (
+  <div className="flex flex-col items-center justify-center py-20 space-y-3">
+    <div className="w-8 h-8 border-3 border-blue-600 border-t-transparent rounded-full animate-spin" />
+    <p className="text-xs font-semibold text-slate-600">Carregando módulo...</p>
+  </div>
+);
 
 export default function App() {
-  const [activeTab, setActiveTab] = useState<MainTab>('pdv');
+  const { toast, priorityAlert } = useFeedback();
+  const [activeTab, setActiveTab] = useState<MainTab>(() => parseTabFromUrl() || 'pdv');
+
+  const navigateTab = (tab: MainTab) => {
+    setActiveTab(tab);
+    if (typeof window !== 'undefined') {
+      const targetPath = `/${tab}`;
+      if (window.location.pathname !== targetPath) {
+        window.history.pushState({ tab }, '', targetPath);
+      }
+    }
+  };
+
+  useEffect(() => {
+    if (typeof window === 'undefined') return;
+    const handlePopState = () => {
+      const parsed = parseTabFromUrl();
+      if (parsed) {
+        setActiveTab(parsed);
+      }
+    };
+    window.addEventListener('popstate', handlePopState);
+    return () => window.removeEventListener('popstate', handlePopState);
+  }, []);
   const [empresas, setEmpresas] = useState<Empresa[]>(INITIAL_EMPRESAS);
   const [empresaAtual, setEmpresaAtual] = useState<Empresa | null>(() => {
     const salvo = localStorage.getItem('delivery_auth_empresa');
@@ -148,16 +160,14 @@ export default function App() {
   const [pedidoComandaModal, setPedidoComandaModal] = useState<Pedido | null>(null);
   const [modalAberturaTurnoApp, setModalAberturaTurnoApp] = useState(false);
   const [carregando, setCarregando] = useState(true);
-  const [syncFeedback, setSyncFeedback] = useState<{ tipo: 'sucesso' | 'erro' | 'info'; mensagem: string } | null>(null);
   const [sincronizandoAgora, setSincronizandoAgora] = useState(false);
+  const [quotasEmpresa, setQuotasEmpresa] = useState<QuotasEmpresa | null>(null);
+  const [trialsAtivosEmpresa, setTrialsAtivosEmpresa] = useState<TrialModuloResumo[]>([]);
+  const [bannerAlertaDispensado, setBannerAlertaDispensado] = useState(false);
+  const [iniciandoTrialModulo, setIniciandoTrialModulo] = useState(false);
 
   // Estados do Menu Lateral (Sidebar) & Conectividade
-  const [sidebarCollapsed, setSidebarCollapsed] = useState(() => {
-    if (typeof window !== 'undefined' && window.innerWidth >= 1024) {
-      return true;
-    }
-    return false;
-  });
+  const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
   const [mobileSidebarOpen, setMobileSidebarOpen] = useState(false);
   const [offlineMode, setOfflineMode] = useState(isDeviceOffline());
 
@@ -180,13 +190,6 @@ export default function App() {
       window.removeEventListener('offline', handleNetworkChange);
     };
   }, []);
-
-  useEffect(() => {
-    if (syncFeedback?.tipo === 'sucesso') {
-      const timer = setTimeout(() => setSyncFeedback(null), 5000);
-      return () => clearTimeout(timer);
-    }
-  }, [syncFeedback]);
 
   // Helper para requisições autenticadas com contexto de Tenant e Token JWT
   const authFetch = (input: RequestInfo | URL, init: RequestInit = {}) => {
@@ -226,14 +229,15 @@ export default function App() {
           if (syncRes.ok) {
             const syncData = await syncRes.json();
             if (syncData.success) {
-              setSyncFeedback({
-                tipo: 'sucesso',
-                mensagem: syncData.mensagem || 'Sincronizado com sucesso com o Supabase (Schema: delivery)!',
-              });
+              toast.sucesso(
+                syncData.mensagem || 'Sincronizado com sucesso com o Supabase (Schema: delivery)!',
+                'Sincronização Concluída'
+              );
             } else if (syncData.error) {
-              setSyncFeedback({
-                tipo: 'erro',
+              await priorityAlert({
+                titulo: 'Falha na Sincronização com Supabase',
                 mensagem: `Erro no Supabase: ${syncData.error}`,
+                nivel: 'alerta',
               });
             }
           }
@@ -271,23 +275,64 @@ export default function App() {
         }
       };
 
-      const [resBairros, resProdutos, resClientes, resEntregadores, resPedidos, resUsuarios, resEmpresas, resVeiculos, resColaboradores, resTurnos, resProducao] =
-        await Promise.all([
-          fetch('/api/bairros', { headers }),
-          fetch('/api/produtos', { headers }),
-          fetch('/api/clientes', { headers }),
-          fetch('/api/entregadores', { headers }),
-          fetch('/api/pedidos', { headers }),
-          fetch('/api/usuarios', { headers }),
-          fetch('/api/empresas', { headers }),
-          fetch('/api/veiculos', { headers }),
-          fetch('/api/colaboradores', { headers }),
-          fetch('/api/turnos/historico', { headers }),
-          fetch('/api/producao/ordens', { headers }),
-        ]);
+      // 1. Atualiza contexto da sessão e entitlements atuais da empresa
+      let empresaResolvida: Empresa | null = empresaAtual;
+      const resCtx = await fetch('/api/me/context', { headers });
+      if (resCtx.status === 401) {
+        console.warn('[Auth] Sessão expirada ou não autenticada. Apresentando tela de login.');
+        localStorage.removeItem('delivery_auth_token');
+        localStorage.removeItem('delivery_auth_user');
+        setUsuarioLogado(null);
+        setCarregando(false);
+        return;
+      }
+      const dataCtx = await parseSafeJson(resCtx);
+      if (dataCtx?.empresa) {
+        empresaResolvida = dataCtx.empresa;
+        setEmpresaAtual(dataCtx.empresa);
+        setEmpresaNome(dataCtx.empresa.nomeFantasia || 'Disk Entrega & Conveniência');
+        localStorage.setItem('delivery_auth_empresa', JSON.stringify(dataCtx.empresa));
+        localStorage.setItem('delivery_empresa_nome', dataCtx.empresa.nomeFantasia || 'Disk Entrega & Conveniência');
+      }
+      if (dataCtx?.quotas) {
+        setQuotasEmpresa(dataCtx.quotas);
+      }
+      if (Array.isArray(dataCtx?.trialsAtivos)) {
+        setTrialsAtivosEmpresa(dataCtx.trialsAtivos);
+      }
+
+      const temDelivery = empresaPossuiModulo(empresaResolvida, 'delivery_rotas');
+      const temFrota = empresaPossuiModulo(empresaResolvida, 'frota_jornadas');
+      const temProducao = empresaPossuiModulo(empresaResolvida, 'producao');
+
+      const [
+        resBairros,
+        resProdutos,
+        resClientes,
+        resEntregadores,
+        resPedidos,
+        resUsuarios,
+        resEmpresas,
+        resVeiculos,
+        resColaboradores,
+        resTurnos,
+        resProducao,
+      ] = await Promise.all([
+        temDelivery ? fetch('/api/bairros', { headers }) : Promise.resolve(null),
+        fetch('/api/produtos', { headers }),
+        fetch('/api/clientes', { headers }),
+        temDelivery ? fetch('/api/entregadores', { headers }) : Promise.resolve(null),
+        fetch('/api/pedidos', { headers }),
+        fetch('/api/usuarios', { headers }),
+        fetch('/api/empresas', { headers }),
+        temFrota ? fetch('/api/veiculos', { headers }) : Promise.resolve(null),
+        temFrota ? fetch('/api/colaboradores', { headers }) : Promise.resolve(null),
+        temFrota ? fetch('/api/turnos/historico', { headers }) : Promise.resolve(null),
+        temProducao ? fetch('/api/producao/ordens', { headers }) : Promise.resolve(null),
+      ]);
 
       // Se a sessão expirou ou o token for inválido, limpa a sessão de forma suave
-      if (resUsuarios.status === 401 || resBairros.status === 401) {
+      if (resUsuarios.status === 401 || resProdutos.status === 401) {
         console.warn('[Auth] Sessão expirada ou não autenticada. Apresentando tela de login.');
         localStorage.removeItem('delivery_auth_token');
         localStorage.removeItem('delivery_auth_user');
@@ -296,7 +341,7 @@ export default function App() {
         return;
       }
 
-      const dataBairros = await parseSafeJson(resBairros);
+      const dataBairros = resBairros ? await parseSafeJson(resBairros) : [];
       if (dataBairros) setBairros(dataBairros);
 
       const dataProdutos = await parseSafeJson(resProdutos);
@@ -305,25 +350,36 @@ export default function App() {
       const dataClientes = await parseSafeJson(resClientes);
       if (dataClientes) setClientes(dataClientes);
 
-      const dataEntregadores = await parseSafeJson(resEntregadores);
+      const dataEntregadores = resEntregadores ? await parseSafeJson(resEntregadores) : [];
       if (dataEntregadores) setEntregadores(dataEntregadores);
 
       const dataPedidos = await parseSafeJson(resPedidos);
       if (dataPedidos) setPedidos(dataPedidos);
 
       const dataEmpresas = await parseSafeJson(resEmpresas);
-      if (dataEmpresas) setEmpresas(dataEmpresas);
+      if (dataEmpresas) {
+        setEmpresas(dataEmpresas);
+        if (empresaResolvida?.id && Array.isArray(dataEmpresas)) {
+          const empresaAtualizada = dataEmpresas.find((e: Empresa) => e.id === empresaResolvida!.id);
+          if (empresaAtualizada) {
+            setEmpresaAtual(empresaAtualizada);
+            setEmpresaNome(empresaAtualizada.nomeFantasia || 'Disk Entrega & Conveniência');
+            localStorage.setItem('delivery_auth_empresa', JSON.stringify(empresaAtualizada));
+            localStorage.setItem('delivery_empresa_nome', empresaAtualizada.nomeFantasia || 'Disk Entrega & Conveniência');
+          }
+        }
+      }
 
-      const dataVeiculos = await parseSafeJson(resVeiculos);
+      const dataVeiculos = resVeiculos ? await parseSafeJson(resVeiculos) : [];
       if (dataVeiculos) setVeiculos(dataVeiculos);
 
-      const dataColaboradores = await parseSafeJson(resColaboradores);
+      const dataColaboradores = resColaboradores ? await parseSafeJson(resColaboradores) : [];
       if (dataColaboradores) setColaboradores(dataColaboradores);
 
-      const dataTurnos = await parseSafeJson(resTurnos);
+      const dataTurnos = resTurnos ? await parseSafeJson(resTurnos) : [];
       if (dataTurnos) setTurnos(dataTurnos);
 
-      const dataProducao = await parseSafeJson(resProducao);
+      const dataProducao = resProducao ? await parseSafeJson(resProducao) : [];
       if (dataProducao && Array.isArray(dataProducao)) setOrdensProducao(dataProducao);
 
       const dataUsuarios = await parseSafeJson(resUsuarios);
@@ -376,7 +432,7 @@ export default function App() {
         setModoSuperAdminHub(false);
         localStorage.setItem('delivery_auth_empresa', JSON.stringify(empresa));
         localStorage.setItem('delivery_empresa_nome', empresa.nomeFantasia);
-        setActiveTab('pdv');
+        navigateTab(getFirstAllowedTab(usuario, empresa, true));
       } else {
         setEmpresaAtual(null);
         setModoSuperAdminHub(true);
@@ -391,31 +447,34 @@ export default function App() {
         localStorage.setItem('delivery_auth_empresa', JSON.stringify(emp));
         localStorage.setItem('delivery_empresa_nome', emp.nomeFantasia);
       }
-      setActiveTab(getPrimeiraAbaPermitida(usuario, false));
+      navigateTab(getFirstAllowedTab(usuario, emp || null, false));
     }
 
     // Carrega imediatamente os dados do servidor com a nova sessão autenticada
     await carregarDadosServidor();
   };
 
-  // Garante que o usuário logado só fique em abas autorizadas para seu perfil
+  // Garante que o usuário logado só fique em abas autorizadas para seu perfil (RBAC)
+  // Se o módulo não estiver contratado pela empresa, renderiza ModuleLockedCard no workspace
   useEffect(() => {
     if (usuarioLogado && !modoSuperAdminHub) {
       const isSuper = usuarioLogado.perfil === 'SUPER_ADMIN';
-      if (!isAbaPermitida(activeTab, usuarioLogado, isSuper)) {
-        setActiveTab(getPrimeiraAbaPermitida(usuarioLogado, isSuper));
+      const def = MODULE_TABS_BY_ID[activeTab];
+      const moduloHabilitado = def ? empresaPossuiModulo(empresaAtual, def.requiredModule) : false;
+      if (moduloHabilitado && !isTabAllowed(activeTab, usuarioLogado, empresaAtual, isSuper)) {
+        navigateTab(getFirstAllowedTab(usuarioLogado, empresaAtual, isSuper));
       }
     }
-  }, [usuarioLogado, activeTab, modoSuperAdminHub]);
+  }, [usuarioLogado, empresaAtual, activeTab, modoSuperAdminHub]);
 
-  // Super Admin seleciona uma empresa para acessar com tudo liberado
+  // Super Admin seleciona uma empresa para acessar com o contexto dos módulos da empresa
   const handleSelecionarEmpresaSuperAdmin = (empresa: Empresa) => {
     setEmpresaAtual(empresa);
     setEmpresaNome(empresa.nomeFantasia);
     setModoSuperAdminHub(false);
     localStorage.setItem('delivery_auth_empresa', JSON.stringify(empresa));
     localStorage.setItem('delivery_empresa_nome', empresa.nomeFantasia);
-    setActiveTab('pdv');
+    navigateTab(getFirstAllowedTab(usuarioLogado, empresa, true));
   };
 
   // Super Admin volta para o painel de empresas
@@ -430,9 +489,16 @@ export default function App() {
     setUsuarioLogado(null);
     setEmpresaAtual(null);
     setModoSuperAdminHub(false);
+    setQuotasEmpresa(null);
+    setTrialsAtivosEmpresa([]);
+    setBannerAlertaDispensado(false);
     localStorage.removeItem('delivery_auth_user');
     localStorage.removeItem('delivery_auth_empresa');
     localStorage.removeItem('delivery_auth_token');
+    limparCacheOffline().catch(() => {});
+    if (typeof window !== 'undefined' && 'caches' in window) {
+      caches.keys().then((keys) => keys.forEach((k) => caches.delete(k))).catch(() => {});
+    }
   };
 
   // Super Admin CRUD Empresa
@@ -649,21 +715,39 @@ export default function App() {
   };
 
   const handleToggleAtivoUsuario = async (id: string) => {
-    const res = await authFetch(`/api/usuarios/${id}/toggle-ativo`, { method: 'PUT' });
-    if (!res.ok) {
-      const err = await res.json();
-      throw new Error(err.error || 'Erro ao alterar status do usuário');
+    try {
+      const res = await authFetch(`/api/usuarios/${id}/toggle-ativo`, { method: 'PUT' });
+      if (!res.ok) {
+        const err = await res.json();
+        throw new Error(err.error || 'Erro ao alterar status do usuário');
+      }
+      toast.sucesso('Status de acesso do usuário atualizado.');
+      await carregarDadosServidor();
+    } catch (err: any) {
+      await priorityAlert({
+        titulo: 'Operação Bloqueada',
+        mensagem: err?.message || 'Erro ao alterar status do usuário.',
+        nivel: 'alerta',
+      });
     }
-    await carregarDadosServidor();
   };
 
   const handleExcluirUsuario = async (id: string) => {
-    const res = await authFetch(`/api/usuarios/${id}`, { method: 'DELETE' });
-    if (!res.ok) {
-      const err = await res.json();
-      throw new Error(err.error || 'Erro ao desativar usuário');
+    try {
+      const res = await authFetch(`/api/usuarios/${id}`, { method: 'DELETE' });
+      if (!res.ok) {
+        const err = await res.json();
+        throw new Error(err.error || 'Erro ao excluir usuário');
+      }
+      toast.sucesso('Usuário removido com sucesso.');
+      await carregarDadosServidor();
+    } catch (err: any) {
+      await priorityAlert({
+        titulo: 'Não Foi Possível Excluir',
+        mensagem: err?.message || 'Erro ao excluir usuário.',
+        nivel: 'alerta',
+      });
     }
-    await carregarDadosServidor();
   };
 
   const handleSalvarVeiculo = async (veiculo: Partial<Veiculo>) => {
@@ -709,8 +793,11 @@ export default function App() {
     await carregarDadosServidor();
   };
 
-  const handleExcluirColaborador = async (id: string) => {
-    const res = await authFetch(`/api/colaboradores/${id}`, { method: 'DELETE' });
+  const handleExcluirColaborador = async (id: string, excluirUsuario?: boolean) => {
+    const url = excluirUsuario
+      ? `/api/colaboradores/${id}?excluirUsuario=true`
+      : `/api/colaboradores/${id}`;
+    const res = await authFetch(url, { method: 'DELETE' });
     if (!res.ok) {
       const err = await res.json();
       throw new Error(err.error || 'Erro ao excluir colaborador');
@@ -731,6 +818,31 @@ export default function App() {
     await carregarDadosServidor();
   };
 
+  const handleIniciarTrialRapido = async (modulo: ModuloSistema) => {
+    try {
+      setIniciandoTrialModulo(true);
+      const res = await authFetch('/api/meu-plano/iniciar-trial', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ moduloCodigo: modulo }),
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        throw new Error(data.error || 'Não foi possível ativar o período de teste.');
+      }
+      const modInfo = obterModuloCatalogo(modulo);
+      toast.sucesso(
+        `${modInfo?.nomeCurto || modulo} liberado gratuitamente por ${DIAS_TRIAL_PADRAO} dias!`,
+        'Teste Grátis Ativado'
+      );
+      await carregarDadosServidor();
+    } catch (err: any) {
+      toast.erro(err.message || 'Erro ao iniciar teste gratuito.');
+    } finally {
+      setIniciandoTrialModulo(false);
+    }
+  };
+
   // Se o usuário não está autenticado, renderiza a tela de login
   if (!usuarioLogado) {
     return <LoginScreen onLoginSucesso={handleLoginSucesso} />;
@@ -739,16 +851,18 @@ export default function App() {
   // Se o usuário é Super Admin e está no modo Painel Geral de Empresas
   if (usuarioLogado.perfil === 'SUPER_ADMIN' && modoSuperAdminHub) {
     return (
-      <SuperAdminHub
-        usuarioSuperAdmin={usuarioLogado}
-        empresas={empresas}
-        carregando={carregando}
-        onSelecionarEmpresa={handleSelecionarEmpresaSuperAdmin}
-        onSalvarEmpresa={handleSalvarEmpresa}
-        onExcluirEmpresa={handleExcluirEmpresa}
-        onLogout={handleLogout}
-        onRecarregar={carregarDadosServidor}
-      />
+      <Suspense fallback={<ModuleLoadingFallback />}>
+        <SuperAdminHub
+          usuarioSuperAdmin={usuarioLogado}
+          empresas={empresas}
+          carregando={carregando}
+          onSelecionarEmpresa={handleSelecionarEmpresaSuperAdmin}
+          onSalvarEmpresa={handleSalvarEmpresa}
+          onExcluirEmpresa={handleExcluirEmpresa}
+          onLogout={handleLogout}
+          onRecarregar={carregarDadosServidor}
+        />
+      </Suspense>
     );
   }
 
@@ -759,296 +873,351 @@ export default function App() {
   const devolvidosCount = pedidos.filter((p) => p.devolvidoParaCorrecao).length;
 
   const isSuperAdminAtivo = usuarioLogado.perfil === 'SUPER_ADMIN';
+  const activeTabDef = MODULE_TABS_BY_ID[activeTab];
+  const moduloAtivoPermitido = activeTabDef
+    ? empresaPossuiModulo(empresaAtual, activeTabDef.requiredModule)
+    : true;
+  const podeGerenciarPlano =
+    isSuperAdminAtivo || usuarioLogado.perfil === 'ADMIN' || usuarioLogado.perfil === 'GERENTE';
+  const podeIniciarTrial = isSuperAdminAtivo || usuarioLogado.perfil === 'ADMIN';
+  const lockedModCodigo = activeTabDef?.requiredModule;
+  const jaUsouTrialLocked = Boolean(
+    lockedModCodigo && empresaAtual?.configuracoes?.modulosTrials?.[lockedModCodigo]
+  );
+  const podeIniciarTrialLocked = Boolean(
+    podeIniciarTrial &&
+      lockedModCodigo &&
+      lockedModCodigo !== 'core_pdv' &&
+      !jaUsouTrialLocked
+  );
+
+  const alertaQuotaOuTrial = (() => {
+    if (!podeGerenciarPlano || bannerAlertaDispensado) return null;
+    const trialExpirando = trialsAtivosEmpresa.find((t) => t.diasRestantes <= 2);
+    if (trialExpirando) {
+      const info = obterModuloCatalogo(trialExpirando.moduloCodigo);
+      return `Seu teste grátis de "${info?.nomeCurto || trialExpirando.moduloCodigo}" expira em ${trialExpirando.diasRestantes} dia(s).`;
+    }
+    if (quotasEmpresa && quotasEmpresa.percentualPedidos >= 80) {
+      return `Uso mensal de pedidos em ${quotasEmpresa.percentualPedidos}% (${quotasEmpresa.pedidosMesAtual}/${quotasEmpresa.limitePedidosMes}).`;
+    }
+    if (quotasEmpresa && quotasEmpresa.percentualUsuarios >= 85) {
+      return `Limite de usuários em ${quotasEmpresa.percentualUsuarios}% (${quotasEmpresa.usuariosAtivos}/${quotasEmpresa.limiteUsuarios}).`;
+    }
+    return null;
+  })();
 
   return (
-    <div className="min-h-screen bg-slate-100 dark:bg-slate-950 text-slate-900 dark:text-slate-100 flex flex-col lg:flex-row font-sans selection:bg-blue-600 selection:text-white">
-      {/* Sidebar Navigation */}
-      <Sidebar
-        activeTab={activeTab}
-        setActiveTab={setActiveTab}
-        pedidosPendentesCount={pendentesCount}
-        pedidosEmRotaCount={emRotaCount}
-        pedidosEntreguesCount={entreguesCount}
-        pedidosDevolvidosCount={devolvidosCount}
-        usuarioLogado={usuarioLogado}
-        empresaNome={empresaNome}
-        isSuperAdmin={isSuperAdminAtivo}
-        onVoltarSuperAdmin={isSuperAdminAtivo ? handleVoltarSuperAdmin : undefined}
-        onLogout={handleLogout}
-        onRefreshAll={() => carregarDadosServidor(true)}
-        offlineMode={offlineMode}
-        toggleOfflineSimulation={toggleOfflineSimulation}
-        collapsed={sidebarCollapsed}
-        setCollapsed={setSidebarCollapsed}
-        mobileOpen={mobileSidebarOpen}
-        setMobileOpen={setMobileSidebarOpen}
-      />
-
-      {/* Main Content Workspace Container */}
-      <div className="flex-1 min-w-0 flex flex-col min-h-screen">
-        {/* Fixed Contextual TopBar aligned with Sidebar */}
-        <TopBar
+    <TenantProvider
+      empresa={empresaAtual}
+      isSuperAdmin={isSuperAdminAtivo}
+      quotas={quotasEmpresa}
+      trialsAtivos={trialsAtivosEmpresa}
+      refreshTenantContext={() => carregarDadosServidor(false)}
+    >
+      <div className="min-h-screen bg-slate-100 dark:bg-slate-950 text-slate-900 dark:text-slate-100 flex flex-col lg:flex-row font-sans selection:bg-blue-600 selection:text-white">
+        {/* Sidebar Navigation */}
+        <Sidebar
           activeTab={activeTab}
-          empresaNome={empresaNome}
-          setMobileSidebarOpen={setMobileSidebarOpen}
+          setActiveTab={navigateTab}
           pedidosPendentesCount={pendentesCount}
           pedidosEmRotaCount={emRotaCount}
           pedidosEntreguesCount={entreguesCount}
+          pedidosDevolvidosCount={devolvidosCount}
+          usuarioLogado={usuarioLogado}
+          empresaNome={empresaNome}
+          isSuperAdmin={isSuperAdminAtivo}
+          onVoltarSuperAdmin={isSuperAdminAtivo ? handleVoltarSuperAdmin : undefined}
+          onLogout={handleLogout}
+          onRefreshAll={() => carregarDadosServidor(true)}
+          offlineMode={offlineMode}
+          toggleOfflineSimulation={toggleOfflineSimulation}
+          collapsed={sidebarCollapsed}
+          setCollapsed={setSidebarCollapsed}
+          mobileOpen={mobileSidebarOpen}
+          setMobileOpen={setMobileSidebarOpen}
         />
 
-        {/* Sync Feedback Toast / Banner */}
-        {syncFeedback && (
-          <div className="w-full px-3 sm:px-4 lg:px-6 pt-3">
-            <div
-              className={`p-3.5 rounded-xl border flex items-center justify-between text-xs sm:text-sm font-medium shadow-sm transition-all ${
-                syncFeedback.tipo === 'sucesso'
-                  ? 'bg-emerald-950/80 border-emerald-600/60 text-emerald-200'
-                  : 'bg-amber-950/80 border-amber-600/60 text-amber-200'
-              }`}
-            >
-              <div className="flex items-center gap-2.5">
-                {syncFeedback.tipo === 'sucesso' ? (
-                  <CheckCircle2 className="w-4 h-4 text-emerald-400 shrink-0" />
-                ) : (
-                  <AlertTriangle className="w-4 h-4 text-amber-400 shrink-0" />
-                )}
-                <span>{syncFeedback.mensagem}</span>
+        {/* Main Content Workspace Container */}
+        <div className="flex-1 min-w-0 flex flex-col min-h-screen">
+          {/* Fixed Contextual TopBar aligned with Sidebar */}
+          <TopBar
+            activeTab={activeTab}
+            empresaNome={empresaNome}
+            operadorNome={usuarioLogado.nome}
+            turnosNaRua={turnos.filter((turno) => turno.status === 'EM_ANDAMENTO').length}
+            onVoltarPainel={isSuperAdminAtivo ? handleVoltarSuperAdmin : undefined}
+            setMobileSidebarOpen={setMobileSidebarOpen}
+            pedidosPendentesCount={pendentesCount}
+            pedidosEmRotaCount={emRotaCount}
+            pedidosEntreguesCount={entreguesCount}
+          />
+
+          {/* Main Content Area */}
+          <main className="flex-1 w-full p-2.5 sm:p-4 lg:p-5 overflow-x-hidden">
+            {alertaQuotaOuTrial && activeTab !== 'plano' && (
+              <div className="mb-3 px-3.5 py-2.5 rounded-xl bg-amber-50 border border-amber-300 text-amber-950 text-xs flex flex-wrap items-center justify-between gap-2 shadow-2xs">
+                <span className="font-bold">⚡ {alertaQuotaOuTrial}</span>
+                <div className="flex items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={() => navigateTab('plano')}
+                    className="px-2.5 py-1 rounded-lg bg-amber-500 hover:bg-amber-400 text-slate-950 font-black text-[11px] cursor-pointer"
+                  >
+                    Gerenciar Plano
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setBannerAlertaDispensado(true)}
+                    className="px-1.5 py-0.5 rounded text-amber-700 hover:text-amber-950 font-bold text-[11px] cursor-pointer"
+                  >
+                    Ocultar
+                  </button>
+                </div>
               </div>
-              <button
-                onClick={() => setSyncFeedback(null)}
-                className="p-1 text-slate-400 hover:text-white rounded-lg transition-colors"
-              >
-                <X className="w-4 h-4" />
-              </button>
-            </div>
-          </div>
-        )}
+            )}
+            {carregando ? (
+              <div className="flex flex-col items-center justify-center py-20 space-y-3">
+                <div className="w-8 h-8 border-3 border-blue-600 border-t-transparent rounded-full animate-spin"></div>
+                <p className="text-xs font-semibold text-slate-600 dark:text-slate-400">
+                  Carregando sistema de distribuição e conveniência...
+                </p>
+              </div>
+            ) : !moduloAtivoPermitido && activeTabDef ? (
+              <ModuleLockedCard
+                moduloCodigo={activeTabDef.requiredModule}
+                onVoltarInicio={() =>
+                  navigateTab(getFirstAllowedTab(usuarioLogado, empresaAtual, isSuperAdminAtivo))
+                }
+                onAbrirMeuPlano={podeGerenciarPlano ? () => navigateTab('plano') : undefined}
+                onIniciarTrial={handleIniciarTrialRapido}
+                podeIniciarTrial={podeIniciarTrialLocked}
+                jaUsouTrial={jaUsouTrialLocked}
+                iniciandoTrial={iniciandoTrialModulo}
+              />
+            ) : (
+              <Suspense fallback={<ModuleLoadingFallback />}>
+                {activeTab === 'pdv' && (
+                  <PdvModulo
+                    clientes={clientes}
+                    produtos={produtos}
+                    bairros={bairros}
+                    usuarioLogado={usuarioLogado}
+                    activeTab={activeTab}
+                    setActiveTab={navigateTab}
+                    isSuperAdmin={isSuperAdminAtivo}
+                    pedidosPendentesCount={pendentesCount}
+                    pedidosEmRotaCount={emRotaCount}
+                    pedidosEntreguesCount={entreguesCount}
+                    onPedidoCriado={handlePedidoCriado}
+                    onNovoCliente={handleNovoCliente}
+                    onSalvarCliente={handleSalvarCliente}
+                    onProdutosAtualizados={carregarDadosServidor}
+                    pedidos={pedidos}
+                    entregadores={entregadores}
+                    turnos={turnos}
+                    onDespacharPedidos={handleDespacharPedidos}
+                    onVisualizarComanda={(p) => setPedidoComandaModal(p)}
+                    onPedidoAtualizado={carregarDadosServidor}
+                    onAbrirTurnoModal={() => setModalAberturaTurnoApp(true)}
+                  />
+                )}
 
-        {/* Main Content Area */}
-        <main className="flex-1 w-full p-2.5 sm:p-4 lg:p-5 overflow-x-hidden">
-          {carregando ? (
-            <div className="flex flex-col items-center justify-center py-20 space-y-3">
-              <div className="w-8 h-8 border-3 border-blue-600 border-t-transparent rounded-full animate-spin"></div>
-              <p className="text-xs font-semibold text-slate-600 dark:text-slate-400">
-                Carregando sistema de distribuição e conveniência...
-              </p>
-            </div>
-          ) : (
-            <>
-              {activeTab === 'pdv' && (
-                <PdvModulo
-                  clientes={clientes}
-                  produtos={produtos}
-                  bairros={bairros}
-                  usuarioLogado={usuarioLogado}
-                  activeTab={activeTab}
-                  setActiveTab={setActiveTab}
-                  isSuperAdmin={isSuperAdminAtivo}
-                  pedidosPendentesCount={pendentesCount}
-                  pedidosEmRotaCount={emRotaCount}
-                  pedidosEntreguesCount={entreguesCount}
-                  onPedidoCriado={handlePedidoCriado}
-                  onNovoCliente={handleNovoCliente}
-                  onSalvarCliente={handleSalvarCliente}
-                  onProdutosAtualizados={carregarDadosServidor}
-                  pedidos={pedidos}
-                  entregadores={entregadores}
-                  onDespacharPedidos={handleDespacharPedidos}
-                  onVisualizarComanda={(p) => setPedidoComandaModal(p)}
-                  onPedidoAtualizado={carregarDadosServidor}
-                  onAbrirTurnoModal={() => setModalAberturaTurnoApp(true)}
-                />
-              )}
+                {activeTab === 'producao' && (
+                  <OrdensProducaoModulo
+                    produtos={produtos}
+                    clientes={clientes}
+                    usuarioLogado={usuarioLogado}
+                    activeTab={activeTab}
+                    setActiveTab={navigateTab}
+                    pedidosPendentesCount={pendentesCount}
+                    pedidosEmRotaCount={emRotaCount}
+                    pedidosEntreguesCount={entreguesCount}
+                    onProducaoAtualizada={carregarDadosServidor}
+                    onEstoqueAtualizado={carregarDadosServidor}
+                  />
+                )}
 
-              {activeTab === 'producao' && (
-                <OrdensProducaoModulo
-                  produtos={produtos}
-                  clientes={clientes}
-                  usuarioLogado={usuarioLogado}
-                  activeTab={activeTab}
-                  setActiveTab={setActiveTab}
-                  pedidosPendentesCount={pendentesCount}
-                  pedidosEmRotaCount={emRotaCount}
-                  pedidosEntreguesCount={entreguesCount}
-                  onProducaoAtualizada={carregarDadosServidor}
-                  onEstoqueAtualizado={carregarDadosServidor}
-                />
-              )}
+                {activeTab === 'despacho' && (
+                  <DespachoKanban
+                    pedidos={pedidos}
+                    entregadores={entregadores}
+                    turnos={turnos}
+                    usuarioLogado={usuarioLogado}
+                    activeTab={activeTab}
+                    setActiveTab={navigateTab}
+                    isSuperAdmin={isSuperAdminAtivo}
+                    pedidosPendentesCount={pendentesCount}
+                    pedidosEmRotaCount={emRotaCount}
+                    pedidosEntreguesCount={entreguesCount}
+                    onDespacharPedidos={handleDespacharPedidos}
+                    onVisualizarComanda={(p) => setPedidoComandaModal(p)}
+                    onPedidoAtualizado={carregarDadosServidor}
+                    onAbrirTurnoModal={() => setModalAberturaTurnoApp(true)}
+                  />
+                )}
 
-              {activeTab === 'despacho' && (
-                <DespachoKanban
-                  pedidos={pedidos}
-                  entregadores={entregadores}
-                  usuarioLogado={usuarioLogado}
-                  activeTab={activeTab}
-                  setActiveTab={setActiveTab}
-                  isSuperAdmin={isSuperAdminAtivo}
-                  pedidosPendentesCount={pendentesCount}
-                  pedidosEmRotaCount={emRotaCount}
-                  pedidosEntreguesCount={entreguesCount}
-                  onDespacharPedidos={handleDespacharPedidos}
-                  onVisualizarComanda={(p) => setPedidoComandaModal(p)}
-                  onPedidoAtualizado={carregarDadosServidor}
-                  onAbrirTurnoModal={() => setModalAberturaTurnoApp(true)}
-                />
-              )}
+                {activeTab === 'acerto' && (
+                  <AcertoCaixa
+                    pedidos={pedidos}
+                    entregadores={entregadores}
+                    veiculos={veiculos}
+                    turnos={turnos}
+                    colaboradores={colaboradores}
+                    usuarios={usuarios}
+                    usuarioLogado={usuarioLogado}
+                    activeTab={activeTab}
+                    setActiveTab={navigateTab}
+                    isSuperAdmin={isSuperAdminAtivo}
+                    pedidosPendentesCount={pendentesCount}
+                    pedidosEmRotaCount={emRotaCount}
+                    pedidosEntreguesCount={entreguesCount}
+                    onAcertoConcluido={() => carregarDadosServidor()}
+                    onTurnoIniciado={() => carregarDadosServidor()}
+                    onTurnoFechado={() => carregarDadosServidor()}
+                  />
+                )}
 
-              {activeTab === 'acerto' && (
-                <AcertoCaixa
-                  pedidos={pedidos}
-                  entregadores={entregadores}
-                  veiculos={veiculos}
-                  turnos={turnos}
-                  usuarioLogado={usuarioLogado}
-                  activeTab={activeTab}
-                  setActiveTab={setActiveTab}
-                  isSuperAdmin={isSuperAdminAtivo}
-                  pedidosPendentesCount={pendentesCount}
-                  pedidosEmRotaCount={emRotaCount}
-                  pedidosEntreguesCount={entreguesCount}
-                  onAcertoConcluido={() => carregarDadosServidor()}
-                  onTurnoIniciado={() => carregarDadosServidor()}
-                  onTurnoFechado={() => carregarDadosServidor()}
-                />
-              )}
+                {activeTab === 'estoque' && (
+                  <EstoqueGeralModulo
+                    produtos={produtos}
+                    usuarioLogado={usuarioLogado}
+                    activeTab={activeTab}
+                    setActiveTab={navigateTab}
+                    pedidosPendentesCount={pendentesCount}
+                    pedidosEmRotaCount={emRotaCount}
+                    pedidosEntreguesCount={entreguesCount}
+                    onEstoqueAtualizado={carregarDadosServidor}
+                  />
+                )}
 
-              {activeTab === 'estoque' && (
-                <EstoqueGeralModulo
-                  produtos={produtos}
-                  usuarioLogado={usuarioLogado}
-                  activeTab={activeTab}
-                  setActiveTab={setActiveTab}
-                  pedidosPendentesCount={pendentesCount}
-                  pedidosEmRotaCount={emRotaCount}
-                  pedidosEntreguesCount={entreguesCount}
-                  onEstoqueAtualizado={carregarDadosServidor}
-                />
-              )}
+                {activeTab === 'vasilhames' && (
+                  <EstoqueVasilhames
+                    produtos={produtos}
+                    usuarioLogado={usuarioLogado}
+                    activeTab={activeTab}
+                    setActiveTab={navigateTab}
+                    isSuperAdmin={isSuperAdminAtivo}
+                    pedidosPendentesCount={pendentesCount}
+                    pedidosEmRotaCount={emRotaCount}
+                    pedidosEntreguesCount={entreguesCount}
+                    onEstoqueAtualizado={carregarDadosServidor}
+                  />
+                )}
 
-              {activeTab === 'vasilhames' && (
-                <EstoqueVasilhames
-                  produtos={produtos}
-                  usuarioLogado={usuarioLogado}
-                  activeTab={activeTab}
-                  setActiveTab={setActiveTab}
-                  isSuperAdmin={isSuperAdminAtivo}
-                  pedidosPendentesCount={pendentesCount}
-                  pedidosEmRotaCount={emRotaCount}
-                  pedidosEntreguesCount={entreguesCount}
-                  onEstoqueAtualizado={carregarDadosServidor}
-                />
-              )}
+                {activeTab === 'gerencia' && (
+                  <DashboardGerente
+                    pedidos={pedidos}
+                    produtos={produtos}
+                    bairros={bairros}
+                    entregadores={entregadores}
+                    clientes={clientes}
+                    usuarioLogado={usuarioLogado}
+                    activeTab={activeTab}
+                    setActiveTab={navigateTab}
+                    isSuperAdmin={isSuperAdminAtivo}
+                    pedidosPendentesCount={pendentesCount}
+                    pedidosEmRotaCount={emRotaCount}
+                    pedidosEntreguesCount={entreguesCount}
+                    onPedidoAtualizado={carregarDadosServidor}
+                    onVisualizarComanda={(p) => setPedidoComandaModal(p)}
+                    onNovoPedidoClick={() => navigateTab('pdv')}
+                  />
+                )}
 
-              {activeTab === 'gerencia' && (
-                <DashboardGerente
-                  pedidos={pedidos}
-                  produtos={produtos}
-                  bairros={bairros}
-                  entregadores={entregadores}
-                  clientes={clientes}
-                  usuarioLogado={usuarioLogado}
-                  activeTab={activeTab}
-                  setActiveTab={setActiveTab}
-                  isSuperAdmin={isSuperAdminAtivo}
-                  pedidosPendentesCount={pendentesCount}
-                  pedidosEmRotaCount={emRotaCount}
-                  pedidosEntreguesCount={entreguesCount}
-                  onPedidoAtualizado={carregarDadosServidor}
-                  onVisualizarComanda={(p) => setPedidoComandaModal(p)}
-                  onNovoPedidoClick={() => setActiveTab('pdv')}
-                />
-              )}
+                {activeTab === 'jornadas' && (
+                  <AbaHistoricoJornadas
+                    turnos={turnos}
+                    onAbrirTurno={() => setModalAberturaTurnoApp(true)}
+                    onIrParaAcerto={() => navigateTab('acerto')}
+                  />
+                )}
 
-              {activeTab === 'jornadas' && (
-                <AbaHistoricoJornadas
-                  turnos={turnos}
-                  onAbrirTurno={() => setModalAberturaTurnoApp(true)}
-                  onIrParaAcerto={() => setActiveTab('acerto')}
-                />
-              )}
+                {(activeTab === 'cadastros' || activeTab === 'usuarios') && (
+                  <CadastrosHub
+                    produtos={produtos}
+                    clientes={clientes}
+                    entregadores={entregadores}
+                    bairros={bairros}
+                    pedidos={pedidos}
+                    veiculos={veiculos}
+                    colaboradores={colaboradores}
+                    usuarios={usuarios}
+                    usuarioLogado={usuarioLogado}
+                    activeTab={activeTab}
+                    setActiveTab={navigateTab}
+                    isSuperAdmin={isSuperAdminAtivo}
+                    pedidosPendentesCount={pendentesCount}
+                    pedidosEmRotaCount={emRotaCount}
+                    pedidosEntreguesCount={entreguesCount}
+                    onSalvarProduto={handleSalvarProduto}
+                    onExcluirProduto={handleExcluirProduto}
+                    onSalvarCliente={handleSalvarCliente}
+                    onExcluirCliente={handleExcluirCliente}
+                    onSalvarEntregador={handleSalvarEntregador}
+                    onExcluirEntregador={handleExcluirEntregador}
+                    onSalvarBairro={handleSalvarBairro}
+                    onExcluirBairro={handleExcluirBairro}
+                    onSalvarVeiculo={handleSalvarVeiculo}
+                    onExcluirVeiculo={handleExcluirVeiculo}
+                    onSalvarColaborador={handleSalvarColaborador}
+                    onExcluirColaborador={handleExcluirColaborador}
+                    onSalvarUsuario={handleSalvarUsuario}
+                    onToggleAtivoUsuario={handleToggleAtivoUsuario}
+                    onExcluirUsuario={handleExcluirUsuario}
+                    onImportarProdutosErp={handleImportarProdutosErp}
+                    onClienteAtualizado={carregarDadosServidor}
+                  />
+                )}
 
-              {activeTab === 'cadastros' && (
-                <CadastrosHub
-                  produtos={produtos}
-                  clientes={clientes}
-                  entregadores={entregadores}
-                  bairros={bairros}
-                  veiculos={veiculos}
-                  colaboradores={colaboradores}
-                  usuarios={usuarios}
-                  usuarioLogado={usuarioLogado}
-                  activeTab={activeTab}
-                  setActiveTab={setActiveTab}
-                  isSuperAdmin={isSuperAdminAtivo}
-                  pedidosPendentesCount={pendentesCount}
-                  pedidosEmRotaCount={emRotaCount}
-                  pedidosEntreguesCount={entreguesCount}
-                  onSalvarProduto={handleSalvarProduto}
-                  onExcluirProduto={handleExcluirProduto}
-                  onSalvarCliente={handleSalvarCliente}
-                  onExcluirCliente={handleExcluirCliente}
-                  onSalvarEntregador={handleSalvarEntregador}
-                  onExcluirEntregador={handleExcluirEntregador}
-                  onSalvarBairro={handleSalvarBairro}
-                  onExcluirBairro={handleExcluirBairro}
-                  onSalvarVeiculo={handleSalvarVeiculo}
-                  onExcluirVeiculo={handleExcluirVeiculo}
-                  onSalvarColaborador={handleSalvarColaborador}
-                  onExcluirColaborador={handleExcluirColaborador}
-                  onImportarProdutosErp={handleImportarProdutosErp}
-                  onClienteAtualizado={carregarDadosServidor}
-                />
-              )}
+                {activeTab === 'plano' && (
+                  <MeuPlanoModulo
+                    usuarioLogado={usuarioLogado}
+                    activeTab={activeTab}
+                    setActiveTab={navigateTab}
+                    isSuperAdmin={isSuperAdminAtivo}
+                    pedidosPendentesCount={pendentesCount}
+                    pedidosEmRotaCount={emRotaCount}
+                    pedidosEntreguesCount={entreguesCount}
+                  />
+                )}
 
-              {activeTab === 'usuarios' && (
-                <GestaoUsuarios
-                  usuarios={usuarios}
-                  entregadores={entregadores}
-                  usuarioLogado={usuarioLogado}
-                  activeTab={activeTab}
-                  setActiveTab={setActiveTab}
-                  isSuperAdmin={isSuperAdminAtivo}
-                  pedidosPendentesCount={pendentesCount}
-                  pedidosEmRotaCount={emRotaCount}
-                  pedidosEntreguesCount={entreguesCount}
-                  onSalvarUsuario={handleSalvarUsuario}
-                  onToggleAtivo={handleToggleAtivoUsuario}
-                  onExcluirUsuario={handleExcluirUsuario}
-                />
-              )}
+                {activeTab === 'entregador' && (
+                  <AppEntregador
+                    entregadores={entregadores}
+                    usuarioLogado={usuarioLogado}
+                    activeTab={activeTab}
+                    setActiveTab={navigateTab}
+                    isSuperAdmin={isSuperAdminAtivo}
+                    pedidosPendentesCount={pendentesCount}
+                    pedidosEmRotaCount={emRotaCount}
+                    pedidosEntreguesCount={entreguesCount}
+                    onPedidoAtualizadoNoServidor={carregarDadosServidor}
+                  />
+                )}
+              </Suspense>
+            )}
+          </main>
+        </div>
 
-              {activeTab === 'entregador' && (
-                <AppEntregador
-                  entregadores={entregadores}
-                  usuarioLogado={usuarioLogado}
-                  activeTab={activeTab}
-                  setActiveTab={setActiveTab}
-                  isSuperAdmin={isSuperAdminAtivo}
-                  pedidosPendentesCount={pendentesCount}
-                  pedidosEmRotaCount={emRotaCount}
-                  pedidosEntreguesCount={entreguesCount}
-                  onPedidoAtualizadoNoServidor={carregarDadosServidor}
-                />
-              )}
-            </>
-          )}
-        </main>
+        {/* Thermal Receipt Preview Modal */}
+        <ThermalReceiptModal pedido={pedidoComandaModal} onClose={() => setPedidoComandaModal(null)} />
+
+        {/* Global Shift / Cash Register Opening Modal */}
+        <AberturaTurnoModal
+          isOpen={modalAberturaTurnoApp}
+          onClose={() => setModalAberturaTurnoApp(false)}
+          entregadores={entregadores}
+          veiculos={veiculos}
+          turnos={turnos}
+          colaboradores={colaboradores}
+          usuarios={usuarios}
+          onTurnoIniciado={() => {
+            carregarDadosServidor();
+            setModalAberturaTurnoApp(false);
+          }}
+        />
       </div>
-
-      {/* Thermal Receipt Preview Modal */}
-      <ThermalReceiptModal pedido={pedidoComandaModal} onClose={() => setPedidoComandaModal(null)} />
-
-      {/* Global Shift / Cash Register Opening Modal */}
-      <AberturaTurnoModal
-        isOpen={modalAberturaTurnoApp}
-        onClose={() => setModalAberturaTurnoApp(false)}
-        entregadores={entregadores}
-        veiculos={veiculos}
-        onTurnoIniciado={() => {
-          carregarDadosServidor();
-          setModalAberturaTurnoApp(false);
-        }}
-      />
-    </div>
+    </TenantProvider>
   );
 }

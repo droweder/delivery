@@ -3,7 +3,6 @@ import {
   CheckCircle2,
   Eye,
   EyeOff,
-  Flame,
   KeyRound,
   Lock,
   Mail,
@@ -12,12 +11,14 @@ import {
   User,
 } from 'lucide-react';
 import { Empresa, Usuario } from '../types';
+import { useFeedback } from './FeedbackSystem';
 
 interface LoginScreenProps {
   onLoginSucesso: (usuario: Usuario, empresa?: Empresa | null, token?: string) => void;
 }
 
 export const LoginScreen: React.FC<LoginScreenProps> = ({ onLoginSucesso }) => {
+  const { toast } = useFeedback();
   const [login, setLogin] = useState('');
   const [senha, setSenha] = useState('');
   const [mostrarSenha, setMostrarSenha] = useState(false);
@@ -79,7 +80,7 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({ onLoginSucesso }) => {
 
       setMsgSucessoRecuperacao(data.mensagem);
     } catch (err: any) {
-      alert(err.message || 'Erro ao enviar e-mail de recuperação.');
+      toast.erro(err.message || 'Erro ao enviar e-mail de recuperação.');
     } finally {
       setEnviandoRecuperacao(false);
     }
@@ -93,14 +94,14 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({ onLoginSucesso }) => {
 
       <div className="w-full max-w-md relative z-10">
         {/* Brand Header */}
-        <div className="text-center mb-8">
-          <div className="inline-flex items-center justify-center w-16 h-16 rounded-2xl bg-gradient-to-tr from-blue-600 via-blue-500 to-indigo-600 shadow-xl shadow-blue-500/20 mb-3 border border-blue-400/30">
-            <Flame className="w-8 h-8 text-amber-300 drop-shadow" />
+        <div className="text-center mb-7">
+          <div className="inline-flex items-center justify-center mb-3">
+            <img
+              src="https://phofwpyxbeulodrzfdjq.supabase.co/storage/v1/object/public/imagens_app/movedelivery_logo.png"
+              alt="MoveDelivery"
+              className="h-20 sm:h-24 w-auto max-w-[280px] object-contain drop-shadow-[0_6px_24px_rgba(59,130,246,0.3)]"
+            />
           </div>
-          <h1 className="text-3xl font-black tracking-tight text-white flex items-center justify-center gap-2">
-            Delivery
-            
-          </h1>
           <p className="text-xs text-slate-400 mt-1 max-w-xs mx-auto">
             Plataforma Integrada de Gestão de Entregas, PDV Rápido e Logística em Tempo Real
           </p>

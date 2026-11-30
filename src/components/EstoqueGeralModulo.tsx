@@ -24,9 +24,10 @@ import {
 import { Produto, Usuario, TipoItemProduto, MovimentacaoEstoque, TipoMovimentacaoEstoque } from '../types';
 import { ModuloHeader } from './ModuloHeader';
 import { MainTab } from './Navbar';
-import { TopBarActions } from './TopBarPortal';
+import { TopBarActions, TopBarTabs } from './TopBarPortal';
 import { SegmentedTabs, TabItem } from './SegmentedTabs';
 import { formatarMoeda, formatarDataHora } from '../lib/thermalPrinter';
+import { useFeedback } from './FeedbackSystem';
 
 interface Props {
   produtos: Produto[];
@@ -49,6 +50,7 @@ export const EstoqueGeralModulo: React.FC<Props> = ({
   pedidosEntreguesCount = 0,
   onEstoqueAtualizado,
 }) => {
+  const { toast } = useFeedback();
   const [busca, setBusca] = useState('');
   const [filtroTipo, setFiltroTipo] = useState<string>('TODOS');
   const [carregando, setCarregando] = useState(false);
@@ -99,7 +101,7 @@ export const EstoqueGeralModulo: React.FC<Props> = ({
     e.preventDefault();
     if (!produtoMovimento) return;
     if (quantidadeMovimento <= 0) {
-      alert('Informe uma quantidade válida superior a zero.');
+      toast.aviso('Informe uma quantidade válida superior a zero.');
       return;
     }
 
@@ -189,14 +191,26 @@ export const EstoqueGeralModulo: React.FC<Props> = ({
           </div>
 
           <button
+            onClick={() => setAbaHistorico(!abaHistorico)}
+            className={`flex items-center gap-1.5 px-3 py-1 rounded-lg text-xs font-bold transition-all border cursor-pointer shrink-0 ${
+              abaHistorico
+                ? 'bg-blue-600 text-white border-blue-500 shadow-xs'
+                : 'bg-slate-800 text-slate-200 border-slate-700 hover:bg-slate-700'
+            }`}
+          >
+            <History className="w-3.5 h-3.5" />
+            <span className="hidden sm:inline">{abaHistorico ? 'Grade' : 'Histórico'}</span>
+          </button>
+
+          <button
             onClick={() => {
               if (produtos.length > 0) {
                 abrirModalMovimento(produtos[0], 'ENTRADA');
               } else {
-                alert('Cadastre um produto antes de registrar movimentações.');
+                toast.aviso('Cadastre um produto antes de registrar movimentações.');
               }
             }}
-            className="flex items-center gap-1.5 px-3 py-1 rounded-lg text-xs font-bold text-slate-950 bg-amber-400 hover:bg-amber-300 transition-all shadow-sm active:scale-95"
+            className="flex items-center gap-1.5 px-3 py-1 rounded-lg text-xs font-bold text-slate-950 bg-amber-400 hover:bg-amber-300 transition-all shadow-sm active:scale-95 shrink-0"
           >
             <Plus className="w-3.5 h-3.5 stroke-[3]" />
             <span>Lançar Movimento</span>
@@ -308,24 +322,10 @@ export const EstoqueGeralModulo: React.FC<Props> = ({
         </div>
       </div>
 
-      {/* Tabs de Filtro e Histórico */}
-      <div className="flex flex-col sm:flex-row items-stretch sm:items-center justify-between gap-3 bg-white p-2.5 rounded-2xl border border-slate-200 shadow-2xs">
-        <SegmentedTabs tabs={tabsFiltro} activeTab={filtroTipo} onChange={setFiltroTipo} />
-
-        <div className="flex items-center gap-2 self-end sm:self-auto">
-          <button
-            onClick={() => setAbaHistorico(!abaHistorico)}
-            className={`flex items-center gap-1.5 px-3 py-1.5 rounded-xl text-xs font-bold transition-all border ${
-              abaHistorico
-                ? 'bg-slate-900 text-white border-slate-900 shadow-xs'
-                : 'bg-slate-50 text-slate-700 border-slate-200 hover:bg-slate-100'
-            }`}
-          >
-            <History className="w-3.5 h-3.5" />
-            <span>{abaHistorico ? 'Ver Grade de Produtos' : 'Histórico de Movimentos'}</span>
-          </button>
-        </div>
-      </div>
+      {/* Tabs de Filtro na Barra Superior */}
+      <TopBarTabs>
+        <SegmentedTabs tabs={tabsFiltro} activeTab={filtroTipo} onChange={setFiltroTipo} variant="topbar" size="sm" />
+      </TopBarTabs>
 
       {/* Conteúdo Principal: Grade de Produtos ou Histórico de Movimentações */}
       {abaHistorico ? (

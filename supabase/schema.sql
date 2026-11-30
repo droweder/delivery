@@ -15,14 +15,14 @@ SET search_path TO delivery, public;
 -- ============================================================================
 -- 1.1 PERMISSÕES DE ACESSO DO POSTGREST (OBRIGATÓRIO NO SUPABASE PARA SCHEMAS PERSONALIZADOS)
 -- ============================================================================
-GRANT USAGE ON SCHEMA delivery TO anon, authenticated, service_role;
-GRANT ALL ON ALL TABLES IN SCHEMA delivery TO anon, authenticated, service_role;
-GRANT ALL ON ALL SEQUENCES IN SCHEMA delivery TO anon, authenticated, service_role;
-GRANT ALL ON ALL ROUTINES IN SCHEMA delivery TO anon, authenticated, service_role;
+GRANT USAGE ON SCHEMA delivery TO authenticated, service_role;
+GRANT ALL ON ALL TABLES IN SCHEMA delivery TO authenticated, service_role;
+GRANT ALL ON ALL SEQUENCES IN SCHEMA delivery TO authenticated, service_role;
+GRANT ALL ON ALL ROUTINES IN SCHEMA delivery TO authenticated, service_role;
 
-ALTER DEFAULT PRIVILEGES IN SCHEMA delivery GRANT ALL ON TABLES TO anon, authenticated, service_role;
-ALTER DEFAULT PRIVILEGES IN SCHEMA delivery GRANT ALL ON SEQUENCES TO anon, authenticated, service_role;
-ALTER DEFAULT PRIVILEGES IN SCHEMA delivery GRANT ALL ON ROUTINES TO anon, authenticated, service_role;
+ALTER DEFAULT PRIVILEGES IN SCHEMA delivery GRANT ALL ON TABLES TO authenticated, service_role;
+ALTER DEFAULT PRIVILEGES IN SCHEMA delivery GRANT ALL ON SEQUENCES TO authenticated, service_role;
+ALTER DEFAULT PRIVILEGES IN SCHEMA delivery GRANT ALL ON ROUTINES TO authenticated, service_role;
 
 -- ============================================================================
 -- 2. TABELAS PRINCIPAIS
@@ -49,6 +49,7 @@ CREATE TABLE IF NOT EXISTS delivery.empresas (
     limite_pedidos_mes INT NOT NULL DEFAULT 1000,
     valor_mensalidade NUMERIC(10,2) NOT NULL DEFAULT 99.00,
     observacoes TEXT,
+    modulos_ativos JSONB,
     configuracoes JSONB DEFAULT '{}'::jsonb,
     criado_em TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP,
     ultimo_acesso TIMESTAMPTZ
@@ -59,6 +60,7 @@ ALTER TABLE delivery.empresas ADD COLUMN IF NOT EXISTS numero VARCHAR(20);
 ALTER TABLE delivery.empresas ADD COLUMN IF NOT EXISTS bairro VARCHAR(100);
 ALTER TABLE delivery.empresas ADD COLUMN IF NOT EXISTS complemento VARCHAR(100);
 ALTER TABLE delivery.empresas ADD COLUMN IF NOT EXISTS observacoes TEXT;
+ALTER TABLE delivery.empresas ADD COLUMN IF NOT EXISTS modulos_ativos JSONB;
 ALTER TABLE delivery.empresas ADD COLUMN IF NOT EXISTS configuracoes JSONB DEFAULT '{}'::jsonb;
 
 -- 2.2 USUÁRIOS E CONTROLE DE ACESSO RBAC
@@ -102,6 +104,7 @@ CREATE TABLE IF NOT EXISTS delivery.produtos (
     codigo VARCHAR(50) NOT NULL,
     nome VARCHAR(150) NOT NULL,
     marca VARCHAR(100),
+    tipo_item VARCHAR(30) DEFAULT 'REVENDA',
     unidade_medida VARCHAR(20) NOT NULL DEFAULT 'UN',
     categoria VARCHAR(50) NOT NULL DEFAULT 'GAS',
     tipo_vasilhame VARCHAR(30) NOT NULL DEFAULT 'P13',
@@ -113,7 +116,11 @@ CREATE TABLE IF NOT EXISTS delivery.produtos (
     estoque_cheio INT DEFAULT 0,
     estoque_vazio INT DEFAULT 0,
     estoque_minimo INT NOT NULL DEFAULT 5,
-    imagem_url TEXT
+    imagem_url TEXT,
+    permite_venda_casco BOOLEAN NOT NULL DEFAULT FALSE,
+    mais_utilizado BOOLEAN NOT NULL DEFAULT FALSE,
+    vendas_count INT NOT NULL DEFAULT 0,
+    atualizado_em TIMESTAMPTZ
 );
 
 -- 2.5 CLIENTES
@@ -135,6 +142,13 @@ CREATE TABLE IF NOT EXISTS delivery.clientes (
     referencia TEXT,
     lat NUMERIC(10,7),
     lng NUMERIC(10,7),
+    saldo_devedor NUMERIC(10,2) NOT NULL DEFAULT 0.00,
+    limite_credito NUMERIC(10,2),
+    pedido_recorrente JSONB,
+    total_pedidos INT NOT NULL DEFAULT 0,
+    saldo_cashback NUMERIC(10,2) NOT NULL DEFAULT 0.00,
+    pontos_fidelidade INT NOT NULL DEFAULT 0,
+    vasilhames_pendentes JSONB DEFAULT '{"P13": 0, "P20L": 0}'::jsonb,
     vasilhames_com_cliente JSONB DEFAULT '{"P13": 0, "P20L": 0, "P45": 0}'::jsonb,
     status VARCHAR(20) NOT NULL DEFAULT 'ATIVO'
 );
@@ -149,26 +163,40 @@ CREATE TABLE IF NOT EXISTS delivery.entregadores (
     placa VARCHAR(20) NOT NULL,
     capacidade_p13 INT NOT NULL DEFAULT 10,
     capacidade_p20l INT NOT NULL DEFAULT 10,
-    disponivel BOOLEAN NOT NULL DEFAULT TRUE,
     ativo BOOLEAN NOT NULL DEFAULT TRUE,
     lat NUMERIC(10,7),
     lng NUMERIC(10,7),
     ultima_localizacao TIMESTAMPTZ,
     bateria INT,
     status VARCHAR(20) NOT NULL DEFAULT 'DISPONIVEL',
-    chave_pix VARCHAR(100),
-    tipo_chave_pix VARCHAR(20),
-    comissao_fixa_entrega NUMERIC(10,2) DEFAULT 0.00
+    pedidos_ativos_count INT NOT NULL DEFAULT 0,
+    total_entregas_hoje INT NOT NULL DEFAULT 0,
+    cpf VARCHAR(20),
+    rg VARCHAR(20),
+    cnh VARCHAR(30),
+    categoria_cnh VARCHAR(10),
+    validade_cnh VARCHAR(20),
+    colaborador_id VARCHAR(36),
+    usuario_id_vinculado VARCHAR(36),
+    veiculo_id_atual VARCHAR(36),
+    troco_inicial_atual NUMERIC(10,2) DEFAULT 0.00,
+    km_inicial_atual NUMERIC(10,2) DEFAULT 0,
+    turno_ativo_id VARCHAR(36),
+    lat_atual NUMERIC(10,7),
+    lng_atual NUMERIC(10,7),
+    ultima_atualizacao_gps TIMESTAMPTZ
 );
 
 -- 2.7 PEDIDOS
 CREATE TABLE IF NOT EXISTS delivery.pedidos (
     id VARCHAR(36) PRIMARY KEY,
     empresa_id VARCHAR(36) REFERENCES delivery.empresas(id) ON DELETE CASCADE,
+    codigo VARCHAR(50),
     numero_pedido VARCHAR(50) NOT NULL,
     cliente_id VARCHAR(36) REFERENCES delivery.clientes(id) ON DELETE SET NULL,
     cliente JSONB,
     entregador_id VARCHAR(36) REFERENCES delivery.entregadores(id) ON DELETE SET NULL,
+    entregador_nome VARCHAR(150),
     entregador JSONB,
     status VARCHAR(30) NOT NULL DEFAULT 'RECEBIDO',
     origem VARCHAR(30) NOT NULL DEFAULT 'WHATSAPP',
@@ -186,14 +214,24 @@ CREATE TABLE IF NOT EXISTS delivery.pedidos (
     data_hora_entrega_agendada TIMESTAMPTZ,
     troco_para NUMERIC(10,2),
     valor_recebido NUMERIC(10,2),
-    precisa_troco BOOLEAN NOT NULL DEFAULT FALSE,
     observacoes TEXT,
     tempo_estimado_min INT NOT NULL DEFAULT 30,
+    emitido_por_id VARCHAR(36),
+    emitido_por_nome VARCHAR(150),
+    emitido_por_perfil VARCHAR(30),
+    despachado_por VARCHAR(150),
+    entregue_por VARCHAR(150),
+    devolvido_para_correcao BOOLEAN NOT NULL DEFAULT FALSE,
+    motivo_devolucao TEXT,
+    devolvido_em TIMESTAMPTZ,
+    devolvido_por_id VARCHAR(36),
+    devolvido_por_nome VARCHAR(150),
     criado_em TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP,
     despachado_em TIMESTAMPTZ,
     entregue_em TIMESTAMPTZ,
-    cancelado_em TIMESTAMPTZ,
-    motivo_cancelamento TEXT
+    concluido_em TIMESTAMPTZ,
+    sincronizado BOOLEAN NOT NULL DEFAULT TRUE,
+    versao INT NOT NULL DEFAULT 1
 );
 
 ALTER TABLE delivery.pedidos ADD COLUMN IF NOT EXISTS pagamentos_previstos JSONB DEFAULT '[]'::jsonb;
@@ -214,19 +252,33 @@ CREATE TABLE IF NOT EXISTS delivery.itens_pedido (
     preco_unitario NUMERIC(10,2) NOT NULL,
     subtotal NUMERIC(10,2) NOT NULL,
     vasilhames_recolhidos_esperados INT NOT NULL DEFAULT 0,
-    vasilhames_recolhidos_reais INT
+    vasilhames_recolhidos_reais INT,
+    vasilhames_pendentes INT DEFAULT 0
 );
 
 -- 2.9 MOVIMENTAÇÕES DE ESTOQUE
 CREATE TABLE IF NOT EXISTS delivery.movimentacoes_estoque (
     id VARCHAR(36) PRIMARY KEY DEFAULT gen_random_uuid()::text,
+    empresa_id VARCHAR(36) REFERENCES delivery.empresas(id) ON DELETE CASCADE,
     produto_id VARCHAR(36) REFERENCES delivery.produtos(id) ON DELETE CASCADE,
+    produto_nome VARCHAR(150),
+    tipo_vasilhame VARCHAR(30),
     tipo_movimentacao VARCHAR(50) NOT NULL,
     quantidade INT NOT NULL,
+    quantidade_cheio INT NOT NULL DEFAULT 0,
+    quantidade_vazio INT NOT NULL DEFAULT 0,
     estoque_anterior INT NOT NULL DEFAULT 0,
     estoque_atual INT NOT NULL DEFAULT 0,
+    estoque_cheio_anterior INT NOT NULL DEFAULT 0,
+    estoque_cheio_atual INT NOT NULL DEFAULT 0,
+    estoque_vazio_anterior INT NOT NULL DEFAULT 0,
+    estoque_vazio_atual INT NOT NULL DEFAULT 0,
     pedido_id VARCHAR(36),
+    pedido_codigo VARCHAR(50),
+    entregador_id VARCHAR(36),
+    entregador_nome VARCHAR(150),
     usuario_responsavel VARCHAR(150),
+    motivo TEXT,
     timestamp TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP
 );
 
@@ -235,16 +287,20 @@ CREATE TABLE IF NOT EXISTS delivery.fechamentos_caixa (
     id VARCHAR(36) PRIMARY KEY,
     empresa_id VARCHAR(36) REFERENCES delivery.empresas(id) ON DELETE CASCADE,
     entregador_id VARCHAR(36) REFERENCES delivery.entregadores(id) ON DELETE CASCADE,
+    entregador_nome VARCHAR(150),
+    pedidos_ids JSONB DEFAULT '[]'::jsonb,
     data_inicio TIMESTAMPTZ NOT NULL,
     data_fim TIMESTAMPTZ NOT NULL,
     total_entregas INT NOT NULL DEFAULT 0,
-    total_dinheiro NUMERIC(10,2) NOT NULL DEFAULT 0.00,
-    total_cartao_credito NUMERIC(10,2) NOT NULL DEFAULT 0.00,
-    total_cartao_debito NUMERIC(10,2) NOT NULL DEFAULT 0.00,
+    total_dinheiro_esperado NUMERIC(10,2) NOT NULL DEFAULT 0.00,
+    total_dinheiro_informado NUMERIC(10,2) NOT NULL DEFAULT 0.00,
+    total_cartao NUMERIC(10,2) NOT NULL DEFAULT 0.00,
     total_pix NUMERIC(10,2) NOT NULL DEFAULT 0.00,
-    total_fiado NUMERIC(10,2) NOT NULL DEFAULT 0.00,
-    total_geral NUMERIC(10,2) NOT NULL DEFAULT 0.00,
-    vasilhames_recolhidos JSONB DEFAULT '{"P13": 0, "P20L": 0, "P45": 0}'::jsonb,
+    diferenca_dinheiro NUMERIC(10,2) NOT NULL DEFAULT 0.00,
+    cascos_p13_recolhidos INT NOT NULL DEFAULT 0,
+    cascos_p20l_recolhidos INT NOT NULL DEFAULT 0,
+    cascos_p13_pendentes INT NOT NULL DEFAULT 0,
+    cascos_p20l_pendentes INT NOT NULL DEFAULT 0,
     vasilhames_pendentes JSONB DEFAULT '{"P13": 0, "P20L": 0, "P45": 0}'::jsonb,
     status VARCHAR(20) NOT NULL DEFAULT 'FECHADO',
     observacoes TEXT,
@@ -302,8 +358,7 @@ CREATE TABLE IF NOT EXISTS delivery.notificacoes_push (
     itens_resumo TEXT,
     lida BOOLEAN NOT NULL DEFAULT FALSE,
     payload_json JSONB,
-    timestamp TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP,
-    lida_em TIMESTAMPTZ
+    timestamp TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP
 );
 
 -- 2.14 VEÍCULOS (FROTA)
@@ -379,18 +434,123 @@ CREATE TABLE IF NOT EXISTS delivery.turnos_entregador (
     fechamento_caixa_id VARCHAR(36)
 );
 
--- 2.17 FILA OFFLINE & AUDITORIA
-CREATE TABLE IF NOT EXISTS delivery.sync_queue_audit (
-    id VARCHAR(36) PRIMARY KEY DEFAULT gen_random_uuid()::text,
-    idempotency_key VARCHAR(100) NOT NULL UNIQUE,
-    entregador_id VARCHAR(36) REFERENCES delivery.entregadores(id) ON DELETE SET NULL,
-    pedido_id VARCHAR(36) REFERENCES delivery.pedidos(id) ON DELETE SET NULL,
-    tipo_acao VARCHAR(50) NOT NULL,
-    payload_json JSONB NOT NULL,
-    timestamp_offline TIMESTAMPTZ NOT NULL,
-    timestamp_servidor TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP,
-    status_sync VARCHAR(20) NOT NULL DEFAULT 'PROCESSADO'
+-- 2.18 ESTRUTURA / FICHA TÉCNICA DE PRODUTOS (BOM)
+CREATE TABLE IF NOT EXISTS delivery.produtos_estruturas (
+    id VARCHAR(50) PRIMARY KEY,
+    empresa_id VARCHAR(36) REFERENCES delivery.empresas(id) ON DELETE CASCADE,
+    produto_pai_id VARCHAR(36) NOT NULL,
+    insumo_id VARCHAR(36) NOT NULL,
+    quantidade_necessaria NUMERIC(12,4) NOT NULL DEFAULT 1,
+    unidade_medida VARCHAR(20) NOT NULL DEFAULT 'UN',
+    custo_estimado NUMERIC(10,2) DEFAULT 0.00,
+    criado_em TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP
 );
+ALTER TABLE delivery.produtos_estruturas ADD COLUMN IF NOT EXISTS empresa_id VARCHAR(36) REFERENCES delivery.empresas(id) ON DELETE CASCADE;
+ALTER TABLE delivery.produtos_estruturas ADD COLUMN IF NOT EXISTS produto_pai_id VARCHAR(36);
+CREATE INDEX IF NOT EXISTS idx_prod_estruturas_empresa ON delivery.produtos_estruturas(empresa_id);
+CREATE INDEX IF NOT EXISTS idx_prod_estruturas_pai ON delivery.produtos_estruturas(produto_pai_id);
+
+-- 2.19 ORDENS DE PRODUÇÃO (OP)
+CREATE TABLE IF NOT EXISTS delivery.ordens_producao (
+    id VARCHAR(50) PRIMARY KEY,
+    empresa_id VARCHAR(36) REFERENCES delivery.empresas(id) ON DELETE CASCADE,
+    numero_op VARCHAR(50) NOT NULL,
+    pedido_id VARCHAR(36),
+    cliente_id VARCHAR(36),
+    cliente_nome VARCHAR(150),
+    produto_id VARCHAR(36) NOT NULL,
+    produto_nome VARCHAR(150) NOT NULL,
+    quantidade_planejada NUMERIC(12,3) NOT NULL DEFAULT 1,
+    quantidade_produzida NUMERIC(12,3) NOT NULL DEFAULT 0,
+    unidade_medida VARCHAR(20) NOT NULL DEFAULT 'UN',
+    data_previsao_entrega TIMESTAMPTZ,
+    status VARCHAR(30) NOT NULL DEFAULT 'PLANEJADA',
+    tipo_origem VARCHAR(30) NOT NULL DEFAULT 'SOB_ENCOMENDA',
+    responsavel_id VARCHAR(36),
+    responsavel_nome VARCHAR(150),
+    observacoes TEXT,
+    criado_em TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    iniciado_em TIMESTAMPTZ,
+    concluido_em TIMESTAMPTZ
+);
+ALTER TABLE delivery.ordens_producao ADD COLUMN IF NOT EXISTS empresa_id VARCHAR(36) REFERENCES delivery.empresas(id) ON DELETE CASCADE;
+ALTER TABLE delivery.ordens_producao ADD COLUMN IF NOT EXISTS status VARCHAR(30) DEFAULT 'PLANEJADA';
+CREATE INDEX IF NOT EXISTS idx_ordens_producao_empresa ON delivery.ordens_producao(empresa_id);
+CREATE INDEX IF NOT EXISTS idx_ordens_producao_status ON delivery.ordens_producao(status);
+
+-- 2.20 INSUMOS DAS ORDENS DE PRODUÇÃO
+CREATE TABLE IF NOT EXISTS delivery.ordens_producao_insumos (
+    id VARCHAR(50) PRIMARY KEY,
+    empresa_id VARCHAR(36) REFERENCES delivery.empresas(id) ON DELETE CASCADE,
+    ordem_producao_id VARCHAR(50) REFERENCES delivery.ordens_producao(id) ON DELETE CASCADE,
+    insumo_id VARCHAR(36) NOT NULL,
+    insumo_nome VARCHAR(150) NOT NULL,
+    quantidade_necessaria NUMERIC(12,4) NOT NULL DEFAULT 0,
+    quantidade_utilizada NUMERIC(12,4) NOT NULL DEFAULT 0,
+    unidade_medida VARCHAR(20) NOT NULL DEFAULT 'UN',
+    baixado BOOLEAN NOT NULL DEFAULT FALSE
+);
+ALTER TABLE delivery.ordens_producao_insumos ADD COLUMN IF NOT EXISTS empresa_id VARCHAR(36) REFERENCES delivery.empresas(id) ON DELETE CASCADE;
+ALTER TABLE delivery.ordens_producao_insumos ADD COLUMN IF NOT EXISTS ordem_producao_id VARCHAR(50) REFERENCES delivery.ordens_producao(id) ON DELETE CASCADE;
+CREATE INDEX IF NOT EXISTS idx_op_insumos_op ON delivery.ordens_producao_insumos(ordem_producao_id);
+CREATE INDEX IF NOT EXISTS idx_op_insumos_empresa ON delivery.ordens_producao_insumos(empresa_id);
+
+-- 2.22 MÓDULOS CONTRATADOS POR EMPRESA
+-- O catálogo fica no código. modulo_codigo não aponta para uma tabela.
+CREATE TABLE IF NOT EXISTS delivery.empresa_modulos (
+    id VARCHAR(80) PRIMARY KEY,
+    empresa_id VARCHAR(36) NOT NULL REFERENCES delivery.empresas(id) ON DELETE CASCADE,
+    modulo_codigo VARCHAR(50) NOT NULL,
+    ativo BOOLEAN NOT NULL DEFAULT TRUE,
+    origem VARCHAR(20) NOT NULL DEFAULT 'PLANO',
+    preco_negociado NUMERIC(10,2),
+    valido_ate TIMESTAMPTZ,
+    criado_em TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    atualizado_em TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    UNIQUE (empresa_id, modulo_codigo)
+);
+ALTER TABLE delivery.empresa_modulos ADD COLUMN IF NOT EXISTS empresa_id VARCHAR(36) REFERENCES delivery.empresas(id) ON DELETE CASCADE;
+CREATE INDEX IF NOT EXISTS idx_empresa_modulos_empresa ON delivery.empresa_modulos(empresa_id);
+
+-- 2.23 COMERCIALIZAÇÃO: SOLICITAÇÕES DE UPGRADE & EVENTOS DE BILLING
+CREATE TABLE IF NOT EXISTS delivery.solicitacoes_upgrade (
+    id VARCHAR(60) PRIMARY KEY,
+    empresa_id VARCHAR(36) NOT NULL REFERENCES delivery.empresas(id) ON DELETE CASCADE,
+    empresa_nome VARCHAR(150) NOT NULL,
+    usuario_solicitante_id VARCHAR(36),
+    usuario_solicitante_nome VARCHAR(150),
+    plano_atual VARCHAR(20) NOT NULL DEFAULT 'PRO',
+    plano_desejado VARCHAR(20),
+    modulos_atuais JSONB NOT NULL DEFAULT '[]'::jsonb,
+    modulos_desejados JSONB NOT NULL DEFAULT '[]'::jsonb,
+    valor_atual NUMERIC(10,2) NOT NULL DEFAULT 0.00,
+    valor_estimado NUMERIC(10,2) NOT NULL DEFAULT 0.00,
+    observacao TEXT,
+    contato_whatsapp VARCHAR(40),
+    status VARCHAR(20) NOT NULL DEFAULT 'PENDENTE',
+    motivo_decisao TEXT,
+    criado_em TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    decidido_em TIMESTAMPTZ
+);
+ALTER TABLE delivery.solicitacoes_upgrade ADD COLUMN IF NOT EXISTS empresa_id VARCHAR(36) REFERENCES delivery.empresas(id) ON DELETE CASCADE;
+ALTER TABLE delivery.solicitacoes_upgrade ADD COLUMN IF NOT EXISTS status VARCHAR(20) DEFAULT 'PENDENTE';
+CREATE INDEX IF NOT EXISTS idx_solicitacoes_upgrade_empresa ON delivery.solicitacoes_upgrade(empresa_id);
+CREATE INDEX IF NOT EXISTS idx_solicitacoes_upgrade_status ON delivery.solicitacoes_upgrade(status);
+
+CREATE TABLE IF NOT EXISTS delivery.billing_eventos (
+    id VARCHAR(60) PRIMARY KEY,
+    event_id VARCHAR(120) UNIQUE,
+    empresa_id VARCHAR(36) REFERENCES delivery.empresas(id) ON DELETE SET NULL,
+    empresa_nome VARCHAR(150),
+    provedor VARCHAR(40) NOT NULL DEFAULT 'SISTEMA',
+    tipo_evento VARCHAR(80) NOT NULL,
+    status VARCHAR(20) NOT NULL DEFAULT 'PROCESSADO',
+    resumo TEXT NOT NULL,
+    payload JSONB,
+    criado_em TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP
+);
+ALTER TABLE delivery.billing_eventos ADD COLUMN IF NOT EXISTS empresa_id VARCHAR(36) REFERENCES delivery.empresas(id) ON DELETE SET NULL;
+CREATE INDEX IF NOT EXISTS idx_billing_eventos_empresa ON delivery.billing_eventos(empresa_id);
 
 -- 3. REAPLICAÇÃO DE GRANTS APÓS CRIAÇÃO DAS TABELAS
 GRANT ALL ON ALL TABLES IN SCHEMA delivery TO anon, authenticated, service_role;

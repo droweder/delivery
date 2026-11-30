@@ -54,8 +54,10 @@ import {
 import { ModalEditarPedido } from './ModalEditarPedido';
 import { ModuloHeader } from './ModuloHeader';
 import { MainTab } from './Navbar';
-import { TopBarActions } from './TopBarPortal';
+import { TopBarActions, TopBarTabs } from './TopBarPortal';
 import { SegmentedTabs, TabItem } from './SegmentedTabs';
+import { useFeedback } from './FeedbackSystem';
+import { useModules } from '../contexts/TenantContext';
 
 interface Props {
   pedidos: Pedido[];
@@ -91,7 +93,21 @@ const CORES_CATEGORIAS: Record<string, string> = {
   AGUA: '#0284c7', // Sky
   BEBIDAS: '#16a34a', // Green
   CONVENIENCIA: '#9333ea', // Purple
+  ALIMENTOS: '#d97706', // Amber
+  SALGADOS: '#f59e0b', // Yellow-Amber
+  INSUMOS: '#0d9488', // Teal
   OUTROS: '#64748b', // Slate
+};
+
+const LABELS_CATEGORIAS: Record<string, string> = {
+  GAS: 'Gás GLP (P13/P45)',
+  AGUA: 'Água Mineral 20L',
+  BEBIDAS: 'Bebidas',
+  CONVENIENCIA: 'Conveniência',
+  ALIMENTOS: 'Alimentos',
+  SALGADOS: 'Salgados',
+  INSUMOS: 'Insumos',
+  OUTROS: 'Outros',
 };
 
 export const DashboardGerente: React.FC<Props> = ({
@@ -111,6 +127,11 @@ export const DashboardGerente: React.FC<Props> = ({
   onVisualizarComanda,
   onNovoPedidoClick,
 }) => {
+  const { hasModule } = useModules();
+  const temDelivery = hasModule('delivery_rotas');
+  const temVasilhames = hasModule('vasilhames');
+
+  const { toast, confirmDialog, priorityAlert } = useFeedback();
   // Aba interna do gerente
   const [gerenteSubTab, setGerenteSubTab] = useState<TabGerente>('dashboard');
   const [periodo, setPeriodo] = useState<PeriodoFiltro>('hoje');
@@ -224,14 +245,16 @@ export const DashboardGerente: React.FC<Props> = ({
 
     const ticketMedio = pedidosValidos.length > 0 ? totalVendas / pedidosValidos.length : 0;
 
-    // Vasilhames no período
+    // Vasilhames e volume de itens no período
     let cascosP13Recolhidos = 0;
     let cascosP13Pendentes = 0;
     let cascosP20LRecolhidos = 0;
     let cascosP20LPendentes = 0;
+    let totalItensVendidos = 0;
 
     pedidosValidos.forEach((p) => {
       p.itens.forEach((it) => {
+        totalItensVendidos += Number(it.quantidade) || 0;
         if (it.tipoVasilhame === 'P13') {
           cascosP13Recolhidos += it.vasilhamesRecolhidosReais || 0;
           cascosP13Pendentes += it.vasilhamesPendentes || 0;
@@ -288,6 +311,7 @@ export const DashboardGerente: React.FC<Props> = ({
       cascosP13Pendentes,
       cascosP20LRecolhidos,
       cascosP20LPendentes,
+      totalItensVendidos,
       porFormaPagamento,
     };
   }, [pedidosFiltradosPeriodo, pedidosValidos]);
@@ -317,27 +341,27 @@ export const DashboardGerente: React.FC<Props> = ({
     return Object.values(horasMap).sort((a, b) => a.hora.localeCompare(b.hora));
   }, [pedidosValidos]);
 
-  // 2. Gráfico de Faturamento por Categoria de Produto
+  // 2. Gráfico de Faturamento por Categoria de Produto (dinâmico conforme itens vendidos)
   const dadosPorCategoria = useMemo(() => {
-    const catMap: Record<string, { nome: string; faturamento: number; itensQtd: number; cor: string }> = {
-      GAS: { nome: 'Gás GLP (P13/P45)', faturamento: 0, itensQtd: 0, cor: '#ea580c' },
-      AGUA: { nome: 'Água Mineral 20L', faturamento: 0, itensQtd: 0, cor: '#0284c7' },
-      BEBIDAS: { nome: 'Bebidas & Cervejas', faturamento: 0, itensQtd: 0, cor: '#16a34a' },
-      CONVENIENCIA: { nome: 'Conveniência (Gelo/Carvão)', faturamento: 0, itensQtd: 0, cor: '#9333ea' },
-    };
+    const catMap: Record<string, { nome: string; faturamento: number; itensQtd: number; cor: string }> = {};
 
     pedidosValidos.forEach((p) => {
       p.itens.forEach((it) => {
-        const cat = it.categoria || 'CONVENIENCIA';
+        const cat = it.categoria || 'OUTROS';
         if (!catMap[cat]) {
-          catMap[cat] = { nome: cat, faturamento: 0, itensQtd: 0, cor: '#64748b' };
+          catMap[cat] = {
+            nome: LABELS_CATEGORIAS[cat] || cat,
+            faturamento: 0,
+            itensQtd: 0,
+            cor: CORES_CATEGORIAS[cat] || '#64748b',
+          };
         }
         catMap[cat].faturamento += it.subtotal;
         catMap[cat].itensQtd += it.quantidade;
       });
     });
 
-    return Object.values(catMap);
+    return Object.values(catMap).sort((a, b) => b.faturamento - a.faturamento);
   }, [pedidosValidos]);
 
   // 3. Gráfico de Meios de Pagamento (Donut)
@@ -509,19 +533,26 @@ export const DashboardGerente: React.FC<Props> = ({
   };
 
   const handleExcluirPedido = async (pedido: Pedido) => {
-    if (
-      confirm(
-        `ATENÇÃO: Deseja realmente excluir o pedido ${pedido.codigo} do cliente ${pedido.cliente?.nome}? Esta ação é irreversível.`
-      )
-    ) {
+    const confirmado = await confirmDialog({
+      titulo: `Excluir Pedido ${pedido.codigo}?`,
+      mensagem: `Deseja realmente excluir o pedido ${pedido.codigo} do cliente ${pedido.cliente?.nome}? Esta ação é irreversível.`,
+      textoConfirmar: 'Sim, Excluir Pedido',
+      variante: 'perigo',
+    });
+    if (confirmado) {
       try {
         const res = await fetch(`/api/pedidos/${pedido.id}`, {
           method: 'DELETE',
         });
         if (!res.ok) throw new Error('Erro ao excluir pedido');
+        toast.sucesso(`Pedido ${pedido.codigo} excluído com sucesso.`);
         onPedidoAtualizado();
       } catch (err: any) {
-        alert(err.message);
+        await priorityAlert({
+          titulo: 'Erro ao Excluir Pedido',
+          mensagem: err.message,
+          nivel: 'critico',
+        });
       }
     }
   };
@@ -576,12 +607,23 @@ export const DashboardGerente: React.FC<Props> = ({
     document.body.removeChild(link);
   };
 
-  const tabsGerente: TabItem<TabGerente>[] = [
-    { id: 'dashboard', label: 'Dashboard & Indicadores', icon: TrendingUp },
-    { id: 'pedidos', label: 'Gestão de Pedidos', badge: pedidosFiltradosPeriodo.length, icon: ShoppingBag },
-    { id: 'entregadores', label: 'Produtividade Entregadores', icon: Truck },
-    { id: 'financeiro', label: 'DRE & Fechamento', icon: DollarSign },
-  ];
+  const tabsGerente = useMemo<TabItem<TabGerente>[]>(() => {
+    const tabs: TabItem<TabGerente>[] = [
+      { id: 'dashboard', label: 'Dashboard & Indicadores', icon: TrendingUp },
+      { id: 'pedidos', label: 'Gestão de Pedidos', badge: pedidosFiltradosPeriodo.length, icon: ShoppingBag },
+    ];
+    if (temDelivery) {
+      tabs.push({ id: 'entregadores', label: 'Produtividade Entregadores', icon: Truck });
+    }
+    tabs.push({ id: 'financeiro', label: 'DRE & Fechamento', icon: DollarSign });
+    return tabs;
+  }, [pedidosFiltradosPeriodo.length, temDelivery]);
+
+  useEffect(() => {
+    if (gerenteSubTab === 'entregadores' && !temDelivery) {
+      setGerenteSubTab('dashboard');
+    }
+  }, [gerenteSubTab, temDelivery]);
 
   return (
     <div className="space-y-4 animate-fade-in">
@@ -614,17 +656,6 @@ export const DashboardGerente: React.FC<Props> = ({
           })}
         </div>
 
-        {/* Botão Exportar CSV */}
-        <button
-          type="button"
-          onClick={exportarCSV}
-          title="Exportar todos os pedidos filtrados em arquivo Excel/CSV"
-          className="px-3 py-1.5 rounded-xl bg-slate-800 hover:bg-slate-700 border border-slate-700 text-slate-200 text-xs font-bold flex items-center gap-1.5 transition-colors shadow-xs shrink-0"
-        >
-          <FileSpreadsheet className="w-3.5 h-3.5 text-emerald-400" />
-          <span className="hidden sm:inline">CSV</span>
-        </button>
-
         {/* Botão Novo Pedido */}
         {onNovoPedidoClick && (
           <button
@@ -638,14 +669,16 @@ export const DashboardGerente: React.FC<Props> = ({
         )}
       </TopBarActions>
 
-      {/* Sub-Navegação Oficial em Pílulas (SegmentedTabs) */}
-      <div className="flex items-center justify-between gap-3 overflow-x-auto pb-1">
+      {/* Sub-Navegação Oficial em Pílulas na Barra Superior */}
+      <TopBarTabs>
         <SegmentedTabs
           tabs={tabsGerente}
           activeTab={gerenteSubTab}
           onChange={(tab) => setGerenteSubTab(tab)}
+          variant="topbar"
+          size="sm"
         />
-      </div>
+      </TopBarTabs>
 
       {/* KPI CARDS (Executivo) */}
       <div className="grid grid-cols-2 lg:grid-cols-4 gap-3 sm:gap-4">
@@ -694,28 +727,58 @@ export const DashboardGerente: React.FC<Props> = ({
           </div>
         </div>
 
-        {/* KPI 3: Vasilhames Recolhidos no Período */}
-        <div className="bg-[#eaecf0] rounded-xl p-4 border border-slate-200 shadow-xs flex flex-col justify-between">
-          <div className="flex items-center justify-between">
-            <span className="text-[11px] font-bold text-slate-500 uppercase tracking-wider">Cascos Recolhidos</span>
-            <div className="h-7 w-7 rounded-lg bg-amber-100 text-amber-800 flex items-center justify-center font-bold">
-              <Layers className="w-4 h-4" />
+        {/* KPI 3: Vasilhames Recolhidos (se módulo vasilhames) ou Itens Vendidos */}
+        {temVasilhames ? (
+          <div className="bg-[#eaecf0] rounded-xl p-4 border border-slate-200 shadow-xs flex flex-col justify-between">
+            <div className="flex items-center justify-between">
+              <span className="text-[11px] font-bold text-slate-500 uppercase tracking-wider">Cascos Recolhidos</span>
+              <div className="h-7 w-7 rounded-lg bg-amber-100 text-amber-800 flex items-center justify-center font-bold">
+                <Layers className="w-4 h-4" />
+              </div>
+            </div>
+            <div className="mt-2">
+              <div className="flex items-baseline gap-2">
+                <span className="text-xl sm:text-2xl font-black text-slate-900">
+                  {kpis.cascosP13Recolhidos + kpis.cascosP20LRecolhidos}
+                </span>
+                <span className="text-xs text-amber-700 font-bold">vasilhames</span>
+              </div>
+              <div className="flex items-center gap-2 mt-1 text-[11px] text-slate-600 font-medium">
+                <span>P13 Gás: <strong>{kpis.cascosP13Recolhidos}</strong></span>
+                <span>•</span>
+                <span>Água 20L: <strong>{kpis.cascosP20LRecolhidos}</strong></span>
+              </div>
             </div>
           </div>
-          <div className="mt-2">
-            <div className="flex items-baseline gap-2">
-              <span className="text-xl sm:text-2xl font-black text-slate-900">
-                {kpis.cascosP13Recolhidos + kpis.cascosP20LRecolhidos}
-              </span>
-              <span className="text-xs text-amber-700 font-bold">vasilhames</span>
+        ) : (
+          <div className="bg-[#eaecf0] rounded-xl p-4 border border-slate-200 shadow-xs flex flex-col justify-between">
+            <div className="flex items-center justify-between">
+              <span className="text-[11px] font-bold text-slate-500 uppercase tracking-wider">Itens Vendidos</span>
+              <div className="h-7 w-7 rounded-lg bg-amber-100 text-amber-800 flex items-center justify-center font-bold">
+                <Layers className="w-4 h-4" />
+              </div>
             </div>
-            <div className="flex items-center gap-2 mt-1 text-[11px] text-slate-600 font-medium">
-              <span>P13 Gás: <strong>{kpis.cascosP13Recolhidos}</strong></span>
-              <span>•</span>
-              <span>Água 20L: <strong>{kpis.cascosP20LRecolhidos}</strong></span>
+            <div className="mt-2">
+              <div className="flex items-baseline gap-2">
+                <span className="text-xl sm:text-2xl font-black text-slate-900">
+                  {kpis.totalItensVendidos}
+                </span>
+                <span className="text-xs text-amber-700 font-bold">unidades</span>
+              </div>
+              <div className="flex items-center gap-2 mt-1 text-[11px] text-slate-600 font-medium">
+                <span>
+                  Média:{' '}
+                  <strong>
+                    {kpis.totalPedidosValidos > 0
+                      ? (kpis.totalItensVendidos / kpis.totalPedidosValidos).toFixed(1)
+                      : '0.0'}
+                  </strong>{' '}
+                  itens/pedido
+                </span>
+              </div>
             </div>
           </div>
-        </div>
+        )}
 
         {/* KPI 4: Arrecadação em Dinheiro na Mão */}
         <div className="bg-[#eaecf0] rounded-xl p-4 border border-slate-200 shadow-xs flex flex-col justify-between">
@@ -831,7 +894,7 @@ export const DashboardGerente: React.FC<Props> = ({
           {/* Linha 2 de Gráficos: Faturamento por Categoria e Vendas por Bairro */}
           <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
             {/* Gráfico 3: Vendas por Categoria de Produto */}
-            <div className="bg-[#eaecf0] rounded-xl p-4 border border-slate-200 shadow-xs">
+            <div className={`${temDelivery ? '' : 'lg:col-span-2 '}bg-[#eaecf0] rounded-xl p-4 border border-slate-200 shadow-xs`}>
               <div className="flex items-center justify-between mb-3">
                 <div>
                   <h3 className="font-bold text-sm text-slate-900">Faturamento por Categoria de Produto</h3>
@@ -858,33 +921,35 @@ export const DashboardGerente: React.FC<Props> = ({
               </div>
             </div>
 
-            {/* Gráfico 4: Faturamento por Bairro / Região */}
-            <div className="bg-[#eaecf0] rounded-xl p-4 border border-slate-200 shadow-xs">
-              <div className="flex items-center justify-between mb-3">
-                <div>
-                  <h3 className="font-bold text-sm text-slate-900">Demanda por Bairro de Entrega</h3>
-                  <p className="text-[11px] text-slate-500">Bairros com maior concentração de faturamento</p>
+            {/* Gráfico 4: Faturamento por Bairro / Região (apenas com Delivery ativo) */}
+            {temDelivery && (
+              <div className="bg-[#eaecf0] rounded-xl p-4 border border-slate-200 shadow-xs">
+                <div className="flex items-center justify-between mb-3">
+                  <div>
+                    <h3 className="font-bold text-sm text-slate-900">Demanda por Bairro de Entrega</h3>
+                    <p className="text-[11px] text-slate-500">Bairros com maior concentração de faturamento</p>
+                  </div>
+                </div>
+                <div className="h-60 w-full">
+                  <ResponsiveContainer width="100%" height="100%">
+                    <BarChart
+                      layout="vertical"
+                      data={dadosPorBairro.slice(0, 6)}
+                      margin={{ top: 5, right: 20, left: 20, bottom: 5 }}
+                    >
+                      <CartesianGrid strokeDasharray="3 3" horizontal={false} stroke="#e2e8f0" />
+                      <XAxis type="number" stroke="#94a3b8" fontSize={10} tickFormatter={(v) => `R$${v}`} />
+                      <YAxis dataKey="bairro" type="category" stroke="#475569" fontSize={10} width={90} tickLine={false} />
+                      <Tooltip
+                        formatter={(val: any) => [`R$ ${Number(val).toFixed(2)}`, 'Faturamento']}
+                        contentStyle={{ backgroundColor: '#0f172a', borderRadius: '8px', color: '#fff', fontSize: '11px', border: 'none' }}
+                      />
+                      <Bar dataKey="faturamento" fill="#0ea5e9" radius={[0, 4, 4, 0]} />
+                    </BarChart>
+                  </ResponsiveContainer>
                 </div>
               </div>
-              <div className="h-60 w-full">
-                <ResponsiveContainer width="100%" height="100%">
-                  <BarChart
-                    layout="vertical"
-                    data={dadosPorBairro.slice(0, 6)}
-                    margin={{ top: 5, right: 20, left: 20, bottom: 5 }}
-                  >
-                    <CartesianGrid strokeDasharray="3 3" horizontal={false} stroke="#e2e8f0" />
-                    <XAxis type="number" stroke="#94a3b8" fontSize={10} tickFormatter={(v) => `R$${v}`} />
-                    <YAxis dataKey="bairro" type="category" stroke="#475569" fontSize={10} width={90} tickLine={false} />
-                    <Tooltip
-                      formatter={(val: any) => [`R$ ${Number(val).toFixed(2)}`, 'Faturamento']}
-                      contentStyle={{ backgroundColor: '#0f172a', borderRadius: '8px', color: '#fff', fontSize: '11px', border: 'none' }}
-                    />
-                    <Bar dataKey="faturamento" fill="#0ea5e9" radius={[0, 4, 4, 0]} />
-                  </BarChart>
-                </ResponsiveContainer>
-              </div>
-            </div>
+            )}
           </div>
         </div>
       )}
@@ -1162,14 +1227,18 @@ export const DashboardGerente: React.FC<Props> = ({
                     <span className="text-[10px] text-slate-500 font-bold block">Dinheiro Vivo na Mão</span>
                     <strong className="text-emerald-700 text-sm">R$ {ent.totalDinheiro.toFixed(2)}</strong>
                   </div>
-                  <div className="bg-[#eaecf0] p-2 rounded border border-slate-200">
-                    <span className="text-[10px] text-slate-500 font-bold block">Cascos P13 Recolhidos</span>
-                    <strong className="text-amber-800 text-sm">{ent.cascosP13} botijões</strong>
-                  </div>
-                  <div className="bg-[#eaecf0] p-2 rounded border border-slate-200">
-                    <span className="text-[10px] text-slate-500 font-bold block">Cascos 20L Recolhidos</span>
-                    <strong className="text-sky-800 text-sm">{ent.cascosP20L} galões</strong>
-                  </div>
+                  {temVasilhames && (
+                    <>
+                      <div className="bg-[#eaecf0] p-2 rounded border border-slate-200">
+                        <span className="text-[10px] text-slate-500 font-bold block">Cascos P13 Recolhidos</span>
+                        <strong className="text-amber-800 text-sm">{ent.cascosP13} botijões</strong>
+                      </div>
+                      <div className="bg-[#eaecf0] p-2 rounded border border-slate-200">
+                        <span className="text-[10px] text-slate-500 font-bold block">Cascos 20L Recolhidos</span>
+                        <strong className="text-sky-800 text-sm">{ent.cascosP20L} galões</strong>
+                      </div>
+                    </>
+                  )}
                 </div>
 
                 {ent.emRotaCount > 0 && (
@@ -1200,13 +1269,15 @@ export const DashboardGerente: React.FC<Props> = ({
               </h4>
               <div className="space-y-2 text-xs">
                 <div className="flex justify-between">
-                  <span className="text-slate-600">(+) Venda de Mercadorias (Produtos/Gás/Água)</span>
+                  <span className="text-slate-600">(+) Venda de Mercadorias e Produtos</span>
                   <span className="font-bold text-slate-900">R$ {kpis.totalSubtotal.toFixed(2)}</span>
                 </div>
-                <div className="flex justify-between">
-                  <span className="text-slate-600">(+) Receita de Taxas de Entrega (Fretes)</span>
-                  <span className="font-bold text-slate-900">R$ {kpis.totalTaxas.toFixed(2)}</span>
-                </div>
+                {(temDelivery || kpis.totalTaxas > 0) && (
+                  <div className="flex justify-between">
+                    <span className="text-slate-600">(+) Receita de Taxas de Entrega (Fretes)</span>
+                    <span className="font-bold text-slate-900">R$ {kpis.totalTaxas.toFixed(2)}</span>
+                  </div>
+                )}
                 <div className="flex justify-between text-rose-600">
                   <span>(-) Descontos e Abatimentos Concedidos</span>
                   <span className="font-bold">- R$ {kpis.totalDescontos.toFixed(2)}</span>

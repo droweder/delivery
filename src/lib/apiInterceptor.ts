@@ -1,12 +1,23 @@
 // Interceptor transparente para requisições fetch da API (Injeção de JWT e Headers de Contexto)
+const isInternalApiRequest = (rawUrl: string): boolean => {
+  if (rawUrl.startsWith('/api/')) return true;
+  if (typeof window === 'undefined') return false;
+  try {
+    const parsed = new URL(rawUrl, window.location.origin);
+    return parsed.origin === window.location.origin && parsed.pathname.startsWith('/api/');
+  } catch {
+    return false;
+  }
+};
+
 if (typeof window !== 'undefined' && window.fetch) {
   const originalFetch = window.fetch.bind(window);
 
   window.fetch = async function (input: RequestInfo | URL, init?: RequestInit): Promise<Response> {
     const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
 
-    // Apenas intercepta chamadas para rotas internas /api/
-    if (url.startsWith('/api/') || url.includes('/api/')) {
+    // Apenas intercepta chamadas de mesma origem para rotas internas /api/
+    if (isInternalApiRequest(url)) {
       const token = localStorage.getItem('delivery_auth_token');
       const empresaSalva = localStorage.getItem('delivery_auth_empresa');
       const userSalvo = localStorage.getItem('delivery_auth_user');

@@ -26,10 +26,9 @@ import {
   ShieldCheck,
   ClipboardList,
 } from 'lucide-react';
-import { ModalImportarProdutosErp } from './ModalImportarProdutosErp';
 import { ModuloHeader } from './ModuloHeader';
 import { MainTab } from './Navbar';
-import { TopBarActions } from './TopBarPortal';
+import { TopBarActions, TopBarTabs } from './TopBarPortal';
 import { SegmentedTabs, TabItem } from './SegmentedTabs';
 
 interface Props {
@@ -310,15 +309,6 @@ export const EstoqueVasilhames: React.FC<Props> = ({
           <span>Ajuste / Entrada</span>
         </button>
 
-        {/* Botão Importar ERP */}
-        <button
-          onClick={() => setModalImportar(true)}
-          className="flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-blue-600 hover:bg-blue-500 text-xs font-bold text-white transition-all shadow-xs active:scale-95 shrink-0"
-        >
-          <FileSpreadsheet className="w-3.5 h-3.5" />
-          <span className="hidden sm:inline">Importar ERP</span>
-        </button>
-
         {/* Botão Atualizar */}
         <button
           onClick={() => {
@@ -439,14 +429,16 @@ export const EstoqueVasilhames: React.FC<Props> = ({
         </div>
       )}
 
-      {/* Sub-Navegação Oficial em Pílulas (SegmentedTabs) */}
-      <div className="flex items-center justify-between gap-3 overflow-x-auto pb-1">
+      {/* Sub-Navegação Oficial em Pílulas na Barra Superior */}
+      <TopBarTabs>
         <SegmentedTabs
           tabs={tabsVasilhames}
           activeTab={subTab}
           onChange={(tab) => setSubTab(tab)}
+          variant="topbar"
+          size="sm"
         />
-      </div>
+      </TopBarTabs>
 
       {/* VIEW 1: Catálogo Geral de Produtos & Estoque */}
       {subTab === 'catalogo' && (
@@ -1126,15 +1118,6 @@ export const EstoqueVasilhames: React.FC<Props> = ({
           </div>
         </div>
       )}
-
-      {/* Modal de Importação de Produtos do ERP */}
-      <ModalImportarProdutosErp
-        aberto={modalImportar}
-        onFechar={() => setModalImportar(false)}
-        onProdutosImportados={() => {
-          onEstoqueAtualizado();
-        }}
-      />
     </div>
   );
 };

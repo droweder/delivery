@@ -1,4 +1,4 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useRef } from 'react';
 import {
   CascoItemRecolhimento,
   Entregador,
@@ -20,7 +20,6 @@ import {
   obterFilaSyncOffline,
   obterPedidosEntregadorOffline,
   salvarCargaOffline,
-  setSimulatedOffline,
   sincronizarFilaComServidor,
 } from '../lib/offlineDb';
 import {
@@ -47,7 +46,6 @@ import {
   Layers,
   MapPin,
   Clock,
-  ExternalLink,
   ChevronDown,
   ShieldCheck,
   Zap,
@@ -66,12 +64,12 @@ import {
   Trash2,
   Coins,
   Compass,
-  Copy,
 } from 'lucide-react';
 import { ModalDevolverPedido } from './ModalDevolverPedido';
 import { ModuloHeader } from './ModuloHeader';
 import { MainTab } from './Navbar';
 import { SegmentedTabs, TabItem } from './SegmentedTabs';
+import { useFeedback } from './FeedbackSystem';
 
 function calcularTelemetriaRuralOffline(
   origem: { lat: number; lng: number } | null,
@@ -157,6 +155,7 @@ export const AppEntregador: React.FC<Props> = ({
   pedidosEntreguesCount = 0,
   onPedidoAtualizadoNoServidor,
 }) => {
+  const { priorityAlert } = useFeedback();
   const [entregadorAtualId, setEntregadorAtualId] = useState<string>(
     () => usuarioLogado?.entregadorIdVinculado || entregadores[0]?.id || ''
   );
@@ -174,6 +173,13 @@ export const AppEntregador: React.FC<Props> = ({
   const [sincronizando, setSincronizando] = useState(false);
   const [isOffline, setIsOffline] = useState(isDeviceOffline());
   const [modoMolduraCelular, setModoMolduraCelular] = useState(true);
+  const [navegadorPreferido, setNavegadorPreferido] = useState<'maps' | 'waze'>(() => {
+    try {
+      return localStorage.getItem('entregador-navegador') === 'waze' ? 'waze' : 'maps';
+    } catch {
+      return 'maps';
+    }
+  });
   const [notificacao, setNotificacao] = useState<{ tipo: 'sucesso' | 'info' | 'erro'; texto: string } | null>(null);
 
   // Push Notifications State
@@ -187,11 +193,19 @@ export const AppEntregador: React.FC<Props> = ({
 
   // GPS Tracking State
   const [gpsAtivo, setGpsAtivo] = useState(true);
-  const [coordsGps, setCoordsGps] = useState<{ lat: number; lng: number } | null>({
-    lat: -23.55052,
-    lng: -46.633308,
-  });
+  const [coordsGps, setCoordsGps] = useState<{ lat: number; lng: number } | null>(null);
   const [ultimaAtualizacaoGpsStr, setUltimaAtualizacaoGpsStr] = useState<string>('');
+  const coordsGpsRef = useRef<{ lat: number; lng: number; velocidade?: number; precisao?: number } | null>(null);
+  const pedidosLocaisRef = useRef<Pedido[]>(pedidosLocais);
+  const entregadoresRef = useRef<Entregador[]>(entregadores);
+
+  useEffect(() => {
+    pedidosLocaisRef.current = pedidosLocais;
+  }, [pedidosLocais]);
+
+  useEffect(() => {
+    entregadoresRef.current = entregadores;
+  }, [entregadores]);
 
   // Auto GPS Tracking Effect
   useEffect(() => {
@@ -199,11 +213,12 @@ export const AppEntregador: React.FC<Props> = ({
 
     const enviarPosicaoGps = async (lat: number, lng: number, velocidade?: number, precisao?: number) => {
       try {
+        coordsGpsRef.current = { lat, lng, velocidade, precisao };
         setCoordsGps({ lat, lng });
         setUltimaAtualizacaoGpsStr(new Date().toLocaleTimeString());
 
-        const pedidoAtivo = pedidosLocais.find((p) => p.status === 'EM_ROTA');
-        const entAtual = entregadores.find((e) => e.id === entregadorAtualId);
+        const pedidoAtivo = pedidosLocaisRef.current.find((p) => p.status === 'EM_ROTA');
+        const entAtual = entregadoresRef.current.find((e) => e.id === entregadorAtualId);
 
         await fetch(`/api/entregadores/${entregadorAtualId}/localizacao`, {
           method: 'POST',
@@ -211,9 +226,9 @@ export const AppEntregador: React.FC<Props> = ({
           body: JSON.stringify({
             lat,
             lng,
-            velocidadeKmh: velocidade !== undefined ? velocidade : (pedidoAtivo ? Math.floor(22 + Math.random() * 14) : 0),
+            velocidadeKmh: velocidade !== undefined ? velocidade : 0,
             bateriaNivel: entAtual?.bateriaNivel ?? 88,
-            precisaoMetros: precisao ?? 8,
+            precisaoMetros: precisao ?? 10,
             pedidoIdEmAndamento: pedidoAtivo?.id,
             pedidoCodigoEmAndamento: pedidoAtivo?.codigo,
           }),
@@ -227,26 +242,30 @@ export const AppEntregador: React.FC<Props> = ({
     if (typeof navigator !== 'undefined' && 'geolocation' in navigator) {
       watchId = navigator.geolocation.watchPosition(
         (pos) => {
-          const vel = pos.coords.speed ? Math.round(pos.coords.speed * 3.6) : undefined;
+          const vel = pos.coords.speed !== null && Number.isFinite(pos.coords.speed)
+            ? Math.round(pos.coords.speed * 3.6)
+            : 0;
           enviarPosicaoGps(pos.coords.latitude, pos.coords.longitude, vel, pos.coords.accuracy);
         },
         (err) => {
-          console.warn('[GPS Geolocation] Fallback devido a erro/iframe:', err.message);
-          // Fallback de simulação suave
-          enviarPosicaoGps(-23.55052 + (Math.random() - 0.5) * 0.005, -46.633308 + (Math.random() - 0.5) * 0.005, 26, 12);
+          console.warn('[GPS Geolocation] Não foi possível obter localização real do dispositivo:', err.message);
+          setUltimaAtualizacaoGpsStr('Sinal GPS indisponível');
         },
         { enableHighAccuracy: true, timeout: 15000, maximumAge: 10000 }
       );
+    } else {
+      setUltimaAtualizacaoGpsStr('GPS não suportado');
     }
 
     const interval = setInterval(() => {
-      // Periodic ping
-      if (coordsGps) {
+      // Heartbeat usando apenas a última coordenada real obtida pelo dispositivo
+      const ultimaPosicao = coordsGpsRef.current;
+      if (ultimaPosicao) {
         enviarPosicaoGps(
-          coordsGps.lat + (Math.random() - 0.5) * 0.002,
-          coordsGps.lng + (Math.random() - 0.5) * 0.002,
-          Math.floor(20 + Math.random() * 16),
-          6
+          ultimaPosicao.lat,
+          ultimaPosicao.lng,
+          ultimaPosicao.velocidade,
+          ultimaPosicao.precisao
         );
       }
     }, 12000);
@@ -257,7 +276,7 @@ export const AppEntregador: React.FC<Props> = ({
       }
       clearInterval(interval);
     };
-  }, [gpsAtivo, entregadorAtualId, pedidosLocais, entregadores]);
+  }, [gpsAtivo, entregadorAtualId]);
 
   // Delivery Confirmation Modal State
   const [pedidoParaBaixa, setPedidoParaBaixa] = useState<Pedido | null>(null);
@@ -547,7 +566,11 @@ export const AppEntregador: React.FC<Props> = ({
         });
       }
     } catch (e: any) {
-      alert('Erro ao dar baixa: ' + e.message);
+      await priorityAlert({
+        titulo: 'Erro ao Dar Baixa na Entrega',
+        mensagem: e.message || 'Falha inesperada ao finalizar a entrega.',
+        nivel: 'critico',
+      });
     }
   };
 
@@ -644,23 +667,6 @@ export const AppEntregador: React.FC<Props> = ({
             title={somHabilitado ? 'Som de Notificação Ativado' : 'Som Mudo'}
           >
             {somHabilitado ? <Volume2 className="w-4 h-4" /> : <VolumeX className="w-4 h-4" />}
-          </button>
-
-          {/* Offline Simulation Toggle */}
-          <button
-            onClick={() => {
-              const novo = !isOffline;
-              setSimulatedOffline(novo);
-              setIsOffline(novo);
-            }}
-            className={`flex items-center gap-1 px-2.5 py-1.5 rounded-xl border font-bold text-xs transition-all shadow-xs ${
-              isOffline
-                ? 'bg-amber-100 text-amber-900 border-amber-300'
-                : 'bg-slate-100 dark:bg-slate-800 text-slate-700 dark:text-slate-200 border-slate-300 dark:border-slate-700 hover:bg-slate-200'
-            }`}
-          >
-            {isOffline ? <WifiOff className="w-3.5 h-3.5 text-amber-600" /> : <Wifi className="w-3.5 h-3.5 text-emerald-600" />}
-            <span>{isOffline ? 'Simulando Offline' : 'Simular Sem Sinal'}</span>
           </button>
 
           {/* Toggle Phone Frame */}
@@ -1003,48 +1009,34 @@ export const AppEntregador: React.FC<Props> = ({
                             </div>
                           )}
 
-                          <div className="flex items-center justify-between gap-2 pt-1 border-t border-slate-800 text-[10px] flex-wrap">
+                          <div className="flex items-center justify-between gap-2 pt-1 border-t border-slate-800 text-xs flex-wrap">
                             <span className="text-slate-400">Tel: {pedido.cliente.telefone}</span>
                             <div className="flex items-center gap-2">
-                              {telemetria.temCoords && (
-                                <button
-                                  type="button"
-                                  onClick={() => {
-                                    navigator.clipboard?.writeText(
-                                      `${pedido.cliente.lat.toFixed(6)}, ${pedido.cliente.lng.toFixed(6)}`
-                                    );
-                                    setNotificacao({
-                                      tipo: 'info',
-                                      texto: 'Coordenadas GPS copiadas para a área de transferência!',
-                                    });
-                                  }}
-                                  className="flex items-center gap-0.5 text-slate-300 hover:text-white font-bold cursor-pointer"
-                                  title="Copiar coordenadas GPS"
-                                >
-                                  <Copy className="w-3 h-3" />
-                                  <span>GPS</span>
-                                </button>
-                              )}
                               <a
-                                href={mapsUrl}
+                                href={navegadorPreferido === 'waze' ? wazeUrl : mapsUrl}
                                 target="_blank"
                                 rel="noreferrer"
-                                className="flex items-center gap-1 text-blue-400 hover:text-blue-300 font-bold"
-                                title="Abrir rota no Google Maps por coordenadas GPS"
+                                className="flex items-center gap-1 px-2 py-1 rounded-lg bg-blue-600 text-white font-bold"
+                                title={navegadorPreferido === 'waze' ? 'Abrir no Waze' : 'Abrir no Maps'}
                               >
-                                <Navigation className="w-3 h-3" />
-                                <span>Maps</span>
+                                <Navigation className="w-3.5 h-3.5" />
+                                <span>{navegadorPreferido === 'waze' ? 'Waze' : 'Maps'}</span>
                               </a>
-                              <a
-                                href={wazeUrl}
-                                target="_blank"
-                                rel="noreferrer"
-                                className="flex items-center gap-1 text-cyan-400 hover:text-cyan-300 font-bold"
-                                title="Abrir rota no Waze por coordenadas GPS"
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  const proximo = navegadorPreferido === 'waze' ? 'maps' : 'waze';
+                                  setNavegadorPreferido(proximo);
+                                  try {
+                                    localStorage.setItem('entregador-navegador', proximo);
+                                  } catch {
+                                    /* preferência local */
+                                  }
+                                }}
+                                className="text-[11px] text-slate-400 underline cursor-pointer"
                               >
-                                <ExternalLink className="w-3 h-3" />
-                                <span>Waze</span>
-                              </a>
+                                trocar
+                              </button>
                             </div>
                           </div>
                         </div>
@@ -1073,10 +1065,10 @@ export const AppEntregador: React.FC<Props> = ({
                     <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
                       <button
                         onClick={() => abrirModalBaixa(pedido)}
-                        className="sm:col-span-2 py-2 bg-emerald-600 hover:bg-emerald-500 text-white font-black text-xs rounded-xl flex items-center justify-center gap-1.5 shadow-md transition-all active:scale-98"
+                        className="sm:col-span-2 py-3.5 bg-blue-600 hover:bg-blue-500 text-white font-black text-base rounded-xl flex items-center justify-center gap-1.5"
                       >
-                        <CheckCircle2 className="w-4 h-4" />
-                        <span>DAR BAIXA (OFFLINE)</span>
+                        <CheckCircle2 className="w-5 h-5" />
+                        <span>Entregue</span>
                       </button>
 
                       <button

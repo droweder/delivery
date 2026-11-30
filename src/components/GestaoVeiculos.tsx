@@ -24,6 +24,7 @@ import {
 } from 'lucide-react';
 
 import { TopBarActions } from './TopBarPortal';
+import { useFeedback } from './FeedbackSystem';
 
 interface Props {
   veiculos: Veiculo[];
@@ -38,6 +39,7 @@ export const GestaoVeiculos: React.FC<Props> = ({
   onSaveVeiculo,
   onDeleteVeiculo,
 }) => {
+  const { toast, confirmDialog, priorityAlert } = useFeedback();
   const [busca, setBusca] = useState('');
   const [filtroTipo, setFiltroTipo] = useState<string>('TODOS');
   const [filtroStatus, setFiltroStatus] = useState<string>('TODOS');
@@ -175,7 +177,7 @@ export const GestaoVeiculos: React.FC<Props> = ({
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!placa.trim() || !modelo.trim()) {
-      alert('Placa e Modelo são campos obrigatórios!');
+      toast.aviso('Placa e Modelo são campos obrigatórios!');
       return;
     }
 
@@ -193,20 +195,36 @@ export const GestaoVeiculos: React.FC<Props> = ({
         status,
         observacoes: observacoes.trim(),
       });
+      toast.sucesso('Veículo salvo com sucesso!');
       setIsModalOpen(false);
     } catch (err: any) {
-      alert('Erro ao salvar veículo: ' + (err.message || err));
+      await priorityAlert({
+        titulo: 'Erro ao Salvar Veículo',
+        mensagem: err.message || String(err),
+        nivel: 'critico',
+      });
     } finally {
       setLoading(false);
     }
   };
 
   const handleExcluir = async (v: Veiculo) => {
-    if (confirm(`Tem certeza que deseja excluir o veículo ${v.modelo} (${v.placa})?`)) {
+    const confirmado = await confirmDialog({
+      titulo: 'Excluir Veículo?',
+      mensagem: `Tem certeza que deseja excluir o veículo ${v.modelo} (${v.placa})?`,
+      textoConfirmar: 'Excluir',
+      variante: 'perigo',
+    });
+    if (confirmado) {
       try {
         await onDeleteVeiculo(v.id);
+        toast.sucesso(`Veículo ${v.modelo} (${v.placa}) excluído.`);
       } catch (err: any) {
-        alert('Erro ao excluir veículo: ' + err.message);
+        await priorityAlert({
+          titulo: 'Erro ao Excluir Veículo',
+          mensagem: err.message || String(err),
+          nivel: 'critico',
+        });
       }
     }
   };
@@ -277,21 +295,6 @@ export const GestaoVeiculos: React.FC<Props> = ({
 
       {/* Ações Contextuais no TopBar */}
       <TopBarActions>
-        <button
-          type="button"
-          disabled={ocrLoading}
-          onClick={() => fileInputRef.current?.click()}
-          className="px-3 py-1.5 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white font-bold text-xs shadow-xs transition-all flex items-center gap-1.5 active:scale-95 shrink-0 cursor-pointer disabled:opacity-50"
-          title="Importação automática de CRLV via inteligência visual"
-        >
-          {ocrLoading ? (
-            <Loader2 className="w-3.5 h-3.5 animate-spin" />
-          ) : (
-            <Sparkles className="w-3.5 h-3.5" />
-          )}
-          <span className="hidden sm:inline">{ocrLoading ? 'Lendo...' : 'Importar CRLV'}</span>
-        </button>
-
         <button
           onClick={abrirModalNovo}
           className="px-3 py-1.5 bg-blue-600 hover:bg-blue-500 text-white text-xs font-bold rounded-xl shadow-xs transition-all flex items-center gap-1.5 active:scale-95 shrink-0 cursor-pointer"

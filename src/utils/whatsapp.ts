@@ -1,4 +1,5 @@
 import { FormaPagamento, Pedido } from '../types';
+import { textoPrevisao } from '../lib/operacaoRegras';
 
 function obterNomeEmpresaWhatsApp(fallback: string = 'Disk Entrega & Conveniência'): string {
   if (typeof window !== 'undefined') {
@@ -86,17 +87,20 @@ export function gerarMensagemConfirmacaoPedido(
   const codigo = pedido.codigo;
   const isBalcao = pedido.tipoEntrega === 'RETIRADA_BALCAO';
   const itensStr = pedido.itens
-    .map(
-      (item) =>
-        `  • ${item.quantidade}x *${item.nomeProduto}* (${item.tipoVenda === 'COMPLETO' ? 'C/ Casco Novo' : 'Troca de Vasilhame'}) — R$ ${item.subtotal.toFixed(2)}`
-    )
+    .map((item) => {
+      const tipoCascoTxt =
+        item.tipoVasilhame && item.tipoVasilhame !== 'NENHUM'
+          ? ` (${item.tipoVenda === 'COMPLETO' ? 'C/ Casco Novo' : 'Troca de Vasilhame'})`
+          : '';
+      return `  • ${item.quantidade}x *${item.nomeProduto}*${tipoCascoTxt} — R$ ${item.subtotal.toFixed(2)}`;
+    })
     .join('\n');
 
   const tempoEstimado = isBalcao
     ? `🏪 *Modalidade:* Retirada no Balcão (Presencial)`
     : pedido.tipoEntrega === 'AGENDADA' && pedido.dataHoraEntregaAgendada
     ? `🗓️ *Entrega Agendada para:* ${new Date(pedido.dataHoraEntregaAgendada).toLocaleString('pt-BR')}`
-    : `⏱️ *Previsão de Entrega:* 30 a 50 minutos`;
+    : `⏱️ *${textoPrevisao(pedido.previsaoMinutos)}*`;
 
   let msg = `Olá, *${pedido.cliente.nome}*! 👋\n\n`;
   msg += `Aqui é da *${nomeEmpresa}*.\n`;
@@ -190,7 +194,7 @@ export function gerarMensagemConclusaoEntrega(
   }
 
   msg += `⭐ Como foi seu atendimento hoje? Sua avaliação é muito importante para nós!\n\n`;
-  msg += `Guarde nosso contato para seu próximo pedido de Gás e Água Mineral. Tenha um ótimo dia! 💙`;
+  msg += `Guarde nosso contato para o seu próximo pedido. Tenha um ótimo dia! 💙`;
   return msg;
 }
 

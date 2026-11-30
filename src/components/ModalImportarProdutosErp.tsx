@@ -14,6 +14,7 @@ import {
 } from 'lucide-react';
 import { CategoriaProduto, TipoVasilhame } from '../types';
 import { formatarMoeda } from '../lib/thermalPrinter';
+import { useFeedback } from './FeedbackSystem';
 
 interface Props {
   aberto?: boolean;
@@ -54,6 +55,7 @@ export const ModalImportarProdutosErp: React.FC<Props> = ({
   onProdutosImportados,
   onImportar,
 }) => {
+  const { toast, priorityAlert } = useFeedback();
   const visivel = isOpen !== undefined ? isOpen : Boolean(aberto);
   const fechar = onClose || onFechar || (() => {});
 
@@ -251,7 +253,7 @@ export const ModalImportarProdutosErp: React.FC<Props> = ({
   const handleConfirmarImportacao = async () => {
     const itensValidos = itensPrevia.filter((it) => it.valido);
     if (itensValidos.length === 0) {
-      alert('Nenhum item válido encontrado para importação.');
+      toast.aviso('Nenhum item válido encontrado para importação.');
       return;
     }
 
@@ -297,7 +299,11 @@ export const ModalImportarProdutosErp: React.FC<Props> = ({
         fechar();
       }, 1200);
     } catch (err: any) {
-      alert('Erro na importação: ' + err.message);
+      await priorityAlert({
+        titulo: 'Erro na Importação ERP',
+        mensagem: err.message,
+        nivel: 'critico',
+      });
     } finally {
       setSalvando(false);
     }

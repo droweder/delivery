@@ -30,6 +30,7 @@ import {
   MapPin,
 } from 'lucide-react';
 import { abrirWhatsApp, gerarMensagemWhatsApp } from '../utils/whatsapp';
+import { useFeedback } from './FeedbackSystem';
 
 interface Props {
   pedido: Pedido | null;
@@ -150,6 +151,7 @@ export const ModalBaixaEntrega: React.FC<Props> = ({
   isOffline = false,
   coordsGpsAtual = null,
 }) => {
+  const { toast, priorityAlert } = useFeedback();
   if (!isOpen || !pedido) return null;
 
   // Estados de Pagamento
@@ -229,7 +231,7 @@ export const ModalBaixaEntrega: React.FC<Props> = ({
     const itemOriginal = pedido.itens[index];
     const qtdLimpa = Math.max(0, novaQtd);
     if (itemOriginal && qtdLimpa > itemOriginal.quantidade) {
-      alert(`Quantidade máxima carregada no pedido original: ${itemOriginal.quantidade} un.`);
+      toast.aviso(`Quantidade máxima carregada no pedido original: ${itemOriginal.quantidade} un.`);
       return;
     }
 
@@ -245,7 +247,7 @@ export const ModalBaixaEntrega: React.FC<Props> = ({
 
     const somaQtds = novosItens.reduce((acc, it) => acc + (Number(it.quantidade) || 0), 0);
     if (somaQtds <= 0) {
-      alert('Para recusar todos os produtos do pedido, utilize o botão "Devolver" na tela da entrega.');
+      toast.aviso('Para recusar todos os produtos do pedido, utilize o botão "Devolver" na tela da entrega.');
       return;
     }
 
@@ -407,7 +409,7 @@ export const ModalBaixaEntrega: React.FC<Props> = ({
       if (modoMultiploBaixa) {
         const validos = pagamentosBaixa.filter((p) => Number(p.valor) > 0);
         if (validos.length === 0) {
-          alert('Informe ao menos uma forma de pagamento com valor!');
+          toast.aviso('Informe ao menos uma forma de pagamento com valor!');
           setSalvando(false);
           return;
         }
@@ -478,7 +480,11 @@ export const ModalBaixaEntrega: React.FC<Props> = ({
 
       onClose();
     } catch (err: any) {
-      alert('Erro ao confirmar baixa: ' + (err.message || err));
+      await priorityAlert({
+        titulo: 'Erro ao Confirmar Baixa',
+        mensagem: err.message || String(err),
+        nivel: 'critico',
+      });
     } finally {
       setSalvando(false);
     }

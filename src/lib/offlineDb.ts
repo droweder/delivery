@@ -423,3 +423,36 @@ export async function sincronizarFilaComServidor(entregadorId: string): Promise<
 
   return { sincronizados, erros, detalhes };
 }
+
+/**
+ * Limpa todas as stores do IndexedDB local no logout para evitar vazamento entre tenants/usuários.
+ */
+export async function limparCacheOffline(): Promise<void> {
+  if (typeof window === 'undefined' || !window.indexedDB) {
+    return;
+  }
+
+  try {
+    const db = await initIndexedDB();
+    await new Promise<void>((resolve) => {
+      const storeNames = ['pedidos_entregador', 'fila_sincronizacao', 'meta_cache'].filter((s) =>
+        db.objectStoreNames.contains(s)
+      );
+      if (storeNames.length === 0) {
+        resolve();
+        return;
+      }
+
+      const tx = db.transaction(storeNames, 'readwrite');
+      storeNames.forEach((name) => {
+        tx.objectStore(name).clear();
+      });
+
+      tx.oncomplete = () => resolve();
+      tx.onerror = () => resolve();
+      tx.onabort = () => resolve();
+    });
+  } catch (err) {
+    console.warn('[OfflineDB] Aviso ao limpar cache offline:', err);
+  }
+}

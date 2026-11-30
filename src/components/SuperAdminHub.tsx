@@ -7,6 +7,7 @@ import {
   CheckCircle2,
   ChevronLeft,
   ChevronRight,
+  Clock,
   Copy,
   Crown,
   DollarSign,
@@ -39,8 +40,27 @@ import {
   UserCheck,
   Users,
   X,
+  Zap,
 } from 'lucide-react';
-import { Empresa, PlanoEmpresa, StatusEmpresa, Usuario } from '../types';
+import {
+  BillingEvento,
+  Empresa,
+  ModuloSistema,
+  PlanoEmpresa,
+  SolicitacaoUpgrade,
+  StatusEmpresa,
+  Usuario,
+} from '../types';
+import {
+  CATALOGO_MODULOS,
+  PLANOS_PRESETS,
+  VALOR_BASE_CORE,
+  calcularValorSugeridoModulos,
+  normalizarModulosComDependencias,
+  obterModuloCatalogo,
+  removerModuloComDependentes,
+  resolverModulosAtivosEmpresa,
+} from '../config/modulesCatalog';
 import {
   apenasDigitos,
   consultarCep,
@@ -50,6 +70,8 @@ import {
   formatarTelefone,
   isCepValido,
 } from '../services/consultaApi';
+import { useFeedback } from './FeedbackSystem';
+import { MatrizPermissoes } from './MatrizPermissoes';
 
 interface SuperAdminHubProps {
   usuarioSuperAdmin: Usuario;
@@ -72,12 +94,101 @@ export const SuperAdminHub: React.FC<SuperAdminHubProps> = ({
   onLogout,
   onRecarregar,
 }) => {
-  // Garante o carregamento das empresas ao montar o painel
+  const { toast, confirmDialog, priorityAlert } = useFeedback();
+
+  type VisaoSuperAdmin = 'empresas' | 'upgrades' | 'billing' | 'permissoes';
+  const [visaoHub, setVisaoHub] = useState<VisaoSuperAdmin>('empresas');
+  const [solicitacoesUpgrade, setSolicitacoesUpgrade] = useState<SolicitacaoUpgrade[]>([]);
+  const [billingEventos, setBillingEventos] = useState<BillingEvento[]>([]);
+  const [webhookConfigurado, setWebhookConfigurado] = useState(false);
+  const [carregandoComercializacao, setCarregandoComercializacao] = useState(false);
+  const [processandoUpgradeId, setProcessandoUpgradeId] = useState<string | null>(null);
+
+  const carregarComercializacao = async () => {
+    try {
+      setCarregandoComercializacao(true);
+      const [resUp, resBil] = await Promise.all([
+        fetch('/api/superadmin/solicitacoes-upgrade'),
+        fetch('/api/superadmin/billing-eventos'),
+      ]);
+      if (resUp.ok) {
+        const dataUp = await resUp.json();
+        if (Array.isArray(dataUp)) setSolicitacoesUpgrade(dataUp);
+      }
+      if (resBil.ok) {
+        const dataBil = await resBil.json();
+        setWebhookConfigurado(Boolean(dataBil?.webhookConfigurado));
+        if (Array.isArray(dataBil?.eventos)) setBillingEventos(dataBil.eventos);
+      }
+    } catch {
+      // Silencioso em offline/cold start
+    } finally {
+      setCarregandoComercializacao(false);
+    }
+  };
+
+  // Garante o carregamento das empresas e comercialização ao montar o painel
   useEffect(() => {
     if (onRecarregar && empresas.length === 0) {
       onRecarregar();
     }
+    carregarComercializacao();
   }, []);
+
+  const handleAprovarSolicitacao = async (sol: SolicitacaoUpgrade) => {
+    const ok = await confirmDialog({
+      titulo: 'Aprovar Solicitação de Upgrade?',
+      mensagem: `Ativar ${sol.modulosDesejados.length} módulo(s) em "${sol.empresaNome}" com mensalidade de R$ ${sol.valorEstimado.toFixed(2).replace('.', ',')}/mês?`,
+      textoConfirmar: 'Aprovar & Ativar',
+      variante: 'padrao',
+    });
+    if (!ok) return;
+
+    try {
+      setProcessandoUpgradeId(sol.id);
+      const res = await fetch(`/api/superadmin/solicitacoes-upgrade/${sol.id}/aprovar`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ valorMensalidade: sol.valorEstimado }),
+      });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error || 'Erro ao aprovar solicitação.');
+      toast.sucesso(`Módulos liberados para ${sol.empresaNome}!`, 'Upgrade Aprovado');
+      await carregarComercializacao();
+      onRecarregar();
+    } catch (e: any) {
+      toast.erro(e.message || 'Falha ao aprovar upgrade.');
+    } finally {
+      setProcessandoUpgradeId(null);
+    }
+  };
+
+  const handleRecusarSolicitacao = async (sol: SolicitacaoUpgrade) => {
+    const ok = await confirmDialog({
+      titulo: 'Recusar Solicitação?',
+      mensagem: `Deseja marcar como recusada a solicitação de "${sol.empresaNome}"?`,
+      textoConfirmar: 'Recusar',
+      variante: 'perigo',
+    });
+    if (!ok) return;
+
+    try {
+      setProcessandoUpgradeId(sol.id);
+      const res = await fetch(`/api/superadmin/solicitacoes-upgrade/${sol.id}/recusar`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ motivoDecisao: 'Recusado pelo administrador da plataforma.' }),
+      });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error || 'Erro ao recusar solicitação.');
+      toast.aviso(`Solicitação de ${sol.empresaNome} recusada.`, 'Solicitação Recusada');
+      await carregarComercializacao();
+    } catch (e: any) {
+      toast.erro(e.message || 'Falha ao recusar solicitação.');
+    } finally {
+      setProcessandoUpgradeId(null);
+    }
+  };
 
   const [busca, setBusca] = useState('');
   const [filtroPlano, setFiltroPlano] = useState<string>('TODOS');
@@ -108,6 +219,7 @@ export const SuperAdminHub: React.FC<SuperAdminHubProps> = ({
   const [formLimitePedidosMes, setFormLimitePedidosMes] = useState(5000);
   const [formValorMensalidade, setFormValorMensalidade] = useState(199);
   const [formObservacoes, setFormObservacoes] = useState('');
+  const [formModulosAtivos, setFormModulosAtivos] = useState<ModuloSistema[]>(PLANOS_PRESETS.PRO.modulos);
 
   // Form State do Administrador (Acesso da Empresa)
   const [formAdminNome, setFormAdminNome] = useState('');
@@ -120,7 +232,7 @@ export const SuperAdminHub: React.FC<SuperAdminHubProps> = ({
   const [carregandoAdminEdicao, setCarregandoAdminEdicao] = useState(false);
 
   // Guia / Aba Ativa no Modal de Empresa
-  type AbaModalEmpresa = 'empresa' | 'endereco' | 'plano' | 'admin';
+  type AbaModalEmpresa = 'empresa' | 'endereco' | 'plano' | 'modulos' | 'admin';
   const [abaAtivaModal, setAbaAtivaModal] = useState<AbaModalEmpresa>('empresa');
 
   // Modal de Credenciais de Acesso da Empresa Criada / Atualizada
@@ -186,6 +298,7 @@ export const SuperAdminHub: React.FC<SuperAdminHubProps> = ({
     setFormLimitePedidosMes(5000);
     setFormValorMensalidade(199);
     setFormObservacoes('');
+    setFormModulosAtivos([...PLANOS_PRESETS.PRO.modulos]);
     
     // Reset Admin Inicial
     setFormAdminNome('');
@@ -223,6 +336,7 @@ export const SuperAdminHub: React.FC<SuperAdminHubProps> = ({
     setFormLimitePedidosMes(emp.limitePedidosMes || 5000);
     setFormValorMensalidade(emp.valorMensalidade || 199);
     setFormObservacoes(emp.observacoes || '');
+    setFormModulosAtivos(resolverModulosAtivosEmpresa(emp));
     setCnpjInfo(null);
     setErroCnpj(null);
 
@@ -331,7 +445,7 @@ export const SuperAdminHub: React.FC<SuperAdminHubProps> = ({
     const raw = cepParam || formCep;
     const clean = apenasDigitos(raw);
     if (clean.length !== 8) {
-      if (!cepParam) alert('Informe um CEP com 8 dígitos.');
+      if (!cepParam) toast.aviso('Informe um CEP com 8 dígitos.');
       return;
     }
 
@@ -340,7 +454,7 @@ export const SuperAdminHub: React.FC<SuperAdminHubProps> = ({
       const res = await consultarCep(clean);
       setFormCep(res.cepFormatado);
       if (res.localizado === false) {
-        alert(res.mensagem || 'CEP não localizado nos Correios. Preencha os campos manualmente.');
+        toast.aviso(res.mensagem || 'CEP não localizado nos Correios. Preencha os campos manualmente.');
         return;
       }
       if (res.logradouro) setFormEndereco(res.logradouro);
@@ -348,7 +462,7 @@ export const SuperAdminHub: React.FC<SuperAdminHubProps> = ({
       if (res.cidade) setFormCidade(res.cidade);
       if (res.estado) setFormEstado(res.estado);
     } catch (err: any) {
-      alert(err.message || 'Erro ao consultar CEP. Preencha os campos manualmente.');
+      toast.erro(err.message || 'Erro ao consultar CEP. Preencha os campos manualmente.');
     } finally {
       setConsultandoCep(false);
     }
@@ -357,7 +471,7 @@ export const SuperAdminHub: React.FC<SuperAdminHubProps> = ({
   const handleSubmeterForm = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!formNomeFantasia.trim() || !formCnpj.trim()) {
-      alert('Preencha pelo menos o Nome Fantasia e o CNPJ da empresa.');
+      toast.aviso('Preencha pelo menos o Nome Fantasia e o CNPJ da empresa.');
       return;
     }
 
@@ -371,7 +485,12 @@ export const SuperAdminHub: React.FC<SuperAdminHubProps> = ({
     ).toLowerCase();
 
     if (!empresaEditando && (!emailAdminFinal || !emailAdminFinal.includes('@') || !emailAdminFinal.includes('.'))) {
-      alert('O login do sistema exige um e-mail válido para autenticação no Supabase Auth (ex: admin@empresa.com.br ou contato@dominio.com). Por favor, preencha o E-mail de Acesso na aba "Acesso Master".');
+      await priorityAlert({
+        titulo: 'E-mail de Acesso Obrigatório',
+        mensagem:
+          'O login do sistema exige um e-mail válido para autenticação no Supabase Auth (ex: admin@empresa.com.br ou contato@dominio.com). Por favor, preencha o E-mail de Acesso na aba "Acesso Master".',
+        nivel: 'alerta',
+      });
       setAbaAtivaModal('admin');
       return;
     }
@@ -398,6 +517,7 @@ export const SuperAdminHub: React.FC<SuperAdminHubProps> = ({
         limitePedidosMes: Number(formLimitePedidosMes),
         valorMensalidade: Number(formValorMensalidade),
         observacoes: formObservacoes.trim(),
+        modulosAtivos: normalizarModulosComDependencias(formModulosAtivos),
       };
 
       if (!empresaEditando) {
@@ -434,7 +554,11 @@ export const SuperAdminHub: React.FC<SuperAdminHubProps> = ({
         });
       }
     } catch (err: any) {
-      alert(err.message || 'Erro ao salvar dados da empresa');
+      await priorityAlert({
+        titulo: 'Erro ao Salvar Empresa',
+        mensagem: err.message || 'Erro ao salvar dados da empresa',
+        nivel: 'critico',
+      });
     } finally {
       setSalvando(false);
     }
@@ -484,18 +608,34 @@ Em caso de dúvidas, estamos à disposição!`;
     const novoStatus: StatusEmpresa = emp.status === 'ATIVO' ? 'BLOQUEADO' : 'ATIVO';
     try {
       await onSalvarEmpresa({ id: emp.id, status: novoStatus });
+      toast.sucesso(`Status da empresa "${emp.nomeFantasia}" alterado para ${novoStatus}.`);
     } catch (err: any) {
-      alert(err.message || 'Erro ao alterar status da empresa');
+      await priorityAlert({
+        titulo: 'Erro ao Alterar Status',
+        mensagem: err.message || 'Erro ao alterar status da empresa',
+        nivel: 'critico',
+      });
     }
   };
 
   const handleExcluir = async (id: string, nome: string) => {
-    if (confirm(`Tem certeza que deseja excluir permanentemente a empresa "${nome}"?`)) {
+    const confirmado = await confirmDialog({
+      titulo: `Excluir Empresa "${nome}"?`,
+      mensagem: `Tem certeza que deseja excluir permanentemente a empresa "${nome}"? Todos os dados vinculados serão perdidos.`,
+      textoConfirmar: 'Sim, Excluir Permanentemente',
+      variante: 'perigo',
+    });
+    if (confirmado) {
       setExcluindoId(id);
       try {
         await onExcluirEmpresa(id);
+        toast.sucesso(`Empresa "${nome}" excluída.`);
       } catch (err: any) {
-        alert(err.message || 'Erro ao excluir empresa');
+        await priorityAlert({
+          titulo: 'Erro ao Excluir Empresa',
+          mensagem: err.message || 'Erro ao excluir empresa',
+          nivel: 'critico',
+        });
       } finally {
         setExcluindoId(null);
       }
@@ -532,14 +672,15 @@ Em caso de dúvidas, estamos à disposição!`;
       <header className="bg-slate-900 border-b border-slate-800 sticky top-0 z-40 px-4 sm:px-6 py-3.5 shadow-xl">
         <div className="max-w-7xl mx-auto flex flex-col sm:flex-row items-center justify-between gap-3">
           <div className="flex items-center gap-3 w-full sm:w-auto">
-            <div className="p-2.5 bg-gradient-to-tr from-amber-500 to-amber-600 rounded-2xl text-slate-950 shadow-lg shadow-amber-500/20 font-black">
-              <Crown className="w-6 h-6" />
-            </div>
+            <img
+              src="https://phofwpyxbeulodrzfdjq.supabase.co/storage/v1/object/public/imagens_app/movedelivery_logo.png"
+              alt="MoveDelivery"
+              className="h-11 w-auto max-w-[150px] object-contain shrink-0"
+            />
             <div>
-              <div className="flex items-center gap-2">
+              <div className="flex items-center gap-2 flex-wrap">
                 <h1 className="text-lg font-black text-white tracking-tight flex items-center gap-1.5">
-                  Delivery SaaS
-                  <span className="text-amber-400 font-bold">• Painel Super Admin</span>
+                  <span className="text-amber-400 font-bold">Painel Super Admin</span>
                 </h1>
                 <span className="px-2 py-0.5 rounded-full text-[10px] font-black bg-amber-500/20 text-amber-300 border border-amber-500/40">
                   Criador do Sistema
@@ -554,7 +695,10 @@ Em caso de dúvidas, estamos à disposição!`;
           <div className="flex items-center gap-2.5 w-full sm:w-auto justify-end">
             <button
               type="button"
-              onClick={onRecarregar}
+              onClick={() => {
+                onRecarregar();
+                carregarComercializacao();
+              }}
               title="Atualizar Dados"
               className="p-2.5 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-300 transition-colors border border-slate-700"
             >
@@ -654,6 +798,267 @@ Em caso de dúvidas, estamos à disposição!`;
           </div>
         </div>
 
+        {/* Seletor de Visão Comercial SaaS */}
+        <div className="flex flex-wrap items-center gap-2 bg-slate-900/90 border border-slate-800 p-1.5 rounded-2xl w-fit">
+          <button
+            type="button"
+            onClick={() => setVisaoHub('empresas')}
+            className={`px-3.5 py-2 rounded-xl text-xs font-black flex items-center gap-2 transition-all cursor-pointer ${
+              visaoHub === 'empresas'
+                ? 'bg-amber-500 text-slate-950 shadow'
+                : 'text-slate-300 hover:text-white hover:bg-slate-800'
+            }`}
+          >
+            <Building2 className="w-3.5 h-3.5" />
+            <span>Empresas ({empresas.length})</span>
+          </button>
+
+          <button
+            type="button"
+            onClick={() => {
+              setVisaoHub('upgrades');
+              carregarComercializacao();
+            }}
+            className={`px-3.5 py-2 rounded-xl text-xs font-black flex items-center gap-2 transition-all cursor-pointer ${
+              visaoHub === 'upgrades'
+                ? 'bg-amber-500 text-slate-950 shadow'
+                : 'text-slate-300 hover:text-white hover:bg-slate-800'
+            }`}
+          >
+            <Sparkles className="w-3.5 h-3.5" />
+            <span>Solicitações de Upgrade</span>
+            {solicitacoesUpgrade.filter((s) => s.status === 'PENDENTE').length > 0 && (
+              <span className="px-1.5 py-0.2 rounded-full text-[10px] font-black bg-rose-600 text-white">
+                {solicitacoesUpgrade.filter((s) => s.status === 'PENDENTE').length}
+              </span>
+            )}
+          </button>
+
+          <button
+            type="button"
+            onClick={() => {
+              setVisaoHub('billing');
+              carregarComercializacao();
+            }}
+            className={`px-3.5 py-2 rounded-xl text-xs font-black flex items-center gap-2 transition-all cursor-pointer ${
+              visaoHub === 'billing'
+                ? 'bg-amber-500 text-slate-950 shadow'
+                : 'text-slate-300 hover:text-white hover:bg-slate-800'
+            }`}
+          >
+            <Zap className="w-3.5 h-3.5" />
+            <span>Billing & Webhook ({billingEventos.length})</span>
+          </button>
+
+          <button
+            type="button"
+            onClick={() => setVisaoHub('permissoes')}
+            className={`px-3.5 py-2 rounded-xl text-xs font-black flex items-center gap-2 transition-all cursor-pointer ${
+              visaoHub === 'permissoes'
+                ? 'bg-amber-500 text-slate-950 shadow'
+                : 'text-slate-300 hover:text-white hover:bg-slate-800'
+            }`}
+          >
+            <KeyRound className="w-3.5 h-3.5" />
+            <span>Matriz de Permissões</span>
+          </button>
+        </div>
+
+        {visaoHub === 'permissoes' && <MatrizPermissoes />}
+
+        {visaoHub === 'upgrades' && (
+          <div className="bg-slate-900/90 border border-slate-800 rounded-2xl p-5 space-y-4">
+            <div className="flex items-center justify-between">
+              <div>
+                <h3 className="text-sm font-black text-white flex items-center gap-2">
+                  <Sparkles className="w-4 h-4 text-amber-400" />
+                  <span>Fila de Solicitações de Upgrade & Add-ons</span>
+                </h3>
+                <p className="text-xs text-slate-400">
+                  Pedidos enviados diretamente pelos administradores dos tenants em "Meu Plano"
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={carregarComercializacao}
+                className="px-3 py-1.5 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-200 text-xs font-bold border border-slate-700 flex items-center gap-1.5 cursor-pointer"
+              >
+                <RefreshCw className={`w-3.5 h-3.5 ${carregandoComercializacao ? 'animate-spin' : ''}`} />
+                <span>Atualizar</span>
+              </button>
+            </div>
+
+            {solicitacoesUpgrade.length === 0 ? (
+              <div className="p-10 text-center border border-dashed border-slate-700 rounded-2xl text-slate-400 text-xs">
+                Nenhuma solicitação de upgrade recebida até o momento.
+              </div>
+            ) : (
+              <div className="space-y-3">
+                {solicitacoesUpgrade.map((sol) => (
+                  <div
+                    key={sol.id}
+                    className="p-4 rounded-2xl bg-slate-950/80 border border-slate-800 flex flex-col lg:flex-row lg:items-center justify-between gap-4 text-xs"
+                  >
+                    <div className="space-y-1.5">
+                      <div className="flex items-center gap-2 flex-wrap">
+                        <span
+                          className={`px-2 py-0.5 rounded-full text-[10px] font-black ${
+                            sol.status === 'APROVADA'
+                              ? 'bg-emerald-500/20 text-emerald-300 border border-emerald-500/40'
+                              : sol.status === 'RECUSADA'
+                              ? 'bg-rose-500/20 text-rose-300 border border-rose-500/40'
+                              : 'bg-amber-500/20 text-amber-300 border border-amber-500/40'
+                          }`}
+                        >
+                          {sol.status}
+                        </span>
+                        <strong className="text-sm text-white">{sol.empresaNome}</strong>
+                        <span className="text-slate-400">
+                          • Solicitante: {sol.usuarioSolicitanteNome || 'Admin'}
+                        </span>
+                        <span className="text-slate-500">
+                          • {new Date(sol.criadoEm).toLocaleString('pt-BR')}
+                        </span>
+                      </div>
+
+                      <div className="text-slate-300">
+                        Módulos solicitados ({sol.modulosDesejados.length}):{' '}
+                        <span className="text-amber-300 font-bold">
+                          {sol.modulosDesejados
+                            .map((c) => obterModuloCatalogo(c)?.nomeCurto || c)
+                            .join(', ')}
+                        </span>
+                      </div>
+
+                      <div className="flex flex-wrap items-center gap-3 text-[11px] text-slate-400">
+                        <span>
+                          Atual: <strong className="text-slate-200">R$ {sol.valorAtual.toFixed(2)}</strong>
+                        </span>
+                        <span>→</span>
+                        <span>
+                          Novo estimado:{' '}
+                          <strong className="text-emerald-400">R$ {sol.valorEstimado.toFixed(2)}/mês</strong>
+                        </span>
+                        {sol.contatoWhatsApp && <span>• WhatsApp: {sol.contatoWhatsApp}</span>}
+                      </div>
+
+                      {sol.observacao && (
+                        <p className="text-[11px] text-slate-400 italic">"{sol.observacao}"</p>
+                      )}
+                    </div>
+
+                    {sol.status === 'PENDENTE' && (
+                      <div className="flex items-center gap-2 shrink-0">
+                        <button
+                          type="button"
+                          disabled={processandoUpgradeId === sol.id}
+                          onClick={() => handleAprovarSolicitacao(sol)}
+                          className="px-3.5 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-500 disabled:opacity-50 text-white font-black flex items-center gap-1.5 cursor-pointer"
+                        >
+                          <Check className="w-3.5 h-3.5" />
+                          <span>Aprovar & Ativar</span>
+                        </button>
+                        <button
+                          type="button"
+                          disabled={processandoUpgradeId === sol.id}
+                          onClick={() => handleRecusarSolicitacao(sol)}
+                          className="px-3 py-2 rounded-xl bg-rose-950/70 hover:bg-rose-900 border border-rose-700 text-rose-200 font-bold cursor-pointer disabled:opacity-50"
+                        >
+                          Recusar
+                        </button>
+                      </div>
+                    )}
+                  </div>
+                ))}
+              </div>
+            )}
+          </div>
+        )}
+
+        {visaoHub === 'billing' && (
+          <div className="bg-slate-900/90 border border-slate-800 rounded-2xl p-5 space-y-4">
+            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+              <div>
+                <h3 className="text-sm font-black text-white flex items-center gap-2">
+                  <Zap className="w-4 h-4 text-amber-400" />
+                  <span>Auditoria de Cobrança Recorrente & Webhook</span>
+                </h3>
+                <p className="text-xs text-slate-400">
+                  Endpoint: <code className="text-amber-300">POST /api/billing/webhook</code> (header{' '}
+                  <code className="text-slate-200">x-billing-secret</code> ou{' '}
+                  <code className="text-slate-200">asaas-access-token</code>)
+                </p>
+              </div>
+              <div className="flex items-center gap-2">
+                <span
+                  className={`px-2.5 py-1 rounded-full text-[11px] font-black border ${
+                    webhookConfigurado
+                      ? 'bg-emerald-500/20 text-emerald-300 border-emerald-500/40'
+                      : 'bg-amber-500/20 text-amber-300 border-amber-500/40'
+                  }`}
+                >
+                  {webhookConfigurado
+                    ? 'BILLING_WEBHOOK_SECRET configurado'
+                    : 'BILLING_WEBHOOK_SECRET ausente (fail-closed)'}
+                </span>
+                <button
+                  type="button"
+                  onClick={() => {
+                    if (typeof window !== 'undefined' && navigator.clipboard) {
+                      navigator.clipboard.writeText(`${window.location.origin}/api/billing/webhook`);
+                      toast.sucesso('URL do webhook copiada!');
+                    }
+                  }}
+                  className="px-3 py-1.5 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-200 text-xs font-bold border border-slate-700 flex items-center gap-1.5 cursor-pointer"
+                >
+                  <Copy className="w-3.5 h-3.5" />
+                  <span>Copiar URL</span>
+                </button>
+              </div>
+            </div>
+
+            {billingEventos.length === 0 ? (
+              <div className="p-10 text-center border border-dashed border-slate-700 rounded-2xl text-slate-400 text-xs">
+                Nenhum evento de trial, upgrade ou webhook registrado ainda.
+              </div>
+            ) : (
+              <div className="space-y-2 max-h-[520px] overflow-y-auto pr-1">
+                {billingEventos.map((ev) => (
+                  <div
+                    key={ev.id}
+                    className="p-3 rounded-xl bg-slate-950/80 border border-slate-800 flex flex-col sm:flex-row sm:items-center justify-between gap-2 text-xs"
+                  >
+                    <div className="space-y-0.5">
+                      <div className="flex items-center gap-2 flex-wrap">
+                        <span
+                          className={`px-2 py-0.2 rounded-full text-[10px] font-black ${
+                            ev.status === 'PROCESSADO'
+                              ? 'bg-emerald-500/20 text-emerald-300'
+                              : ev.status === 'IGNORADO'
+                              ? 'bg-amber-500/20 text-amber-300'
+                              : 'bg-rose-500/20 text-rose-300'
+                          }`}
+                        >
+                          {ev.status}
+                        </span>
+                        <span className="font-mono text-[11px] font-bold text-blue-300">{ev.tipoEvento}</span>
+                        <span className="text-slate-400">({ev.provedor})</span>
+                        {ev.empresaNome && <strong className="text-white">• {ev.empresaNome}</strong>}
+                      </div>
+                      <p className="text-slate-300">{ev.resumo}</p>
+                    </div>
+                    <span className="text-[11px] text-slate-500 shrink-0">
+                      {new Date(ev.criadoEm).toLocaleString('pt-BR')}
+                    </span>
+                  </div>
+                ))}
+              </div>
+            )}
+          </div>
+        )}
+
+        {visaoHub === 'empresas' && (
+          <>
         {/* Filter and Search Bar */}
         <div className="bg-slate-900/80 border border-slate-800 rounded-2xl p-4 flex flex-col sm:flex-row items-center justify-between gap-3 shadow-md">
           <div className="relative w-full sm:w-80">
@@ -793,6 +1198,10 @@ Em caso de dúvidas, estamos à disposição!`;
                           >
                             {emp.status}
                           </span>
+
+                          <span className="px-2 py-0.5 rounded-full text-[9px] font-bold bg-slate-800 text-sky-300 border border-slate-700">
+                            {resolverModulosAtivosEmpresa(emp).length}/{CATALOGO_MODULOS.length} módulos
+                          </span>
                         </div>
                       </div>
 
@@ -908,6 +1317,8 @@ Em caso de dúvidas, estamos à disposição!`;
             </div>
           )}
         </div>
+          </>
+        )}
       </main>
 
       {/* Modal de Cadastro e Edição de Empresa com Abas (Sem rolagem) */}
@@ -946,7 +1357,7 @@ Em caso de dúvidas, estamos à disposição!`;
             </div>
 
             {/* TAB NAVIGATION BAR */}
-            <div className="grid grid-cols-4 gap-1.5 p-1.5 bg-slate-950/80 border border-slate-800 rounded-2xl my-3 shrink-0 text-xs">
+            <div className="grid grid-cols-2 sm:grid-cols-5 gap-1.5 p-1.5 bg-slate-950/80 border border-slate-800 rounded-2xl my-3 shrink-0 text-xs">
               <button
                 type="button"
                 onClick={() => setAbaAtivaModal('empresa')}
@@ -988,15 +1399,37 @@ Em caso de dúvidas, estamos à disposição!`;
 
               <button
                 type="button"
-                onClick={() => setAbaAtivaModal('admin')}
+                onClick={() => setAbaAtivaModal('modulos')}
                 className={`py-2 px-2 rounded-xl font-bold flex items-center justify-center gap-1.5 transition-all ${
+                  abaAtivaModal === 'modulos'
+                    ? 'bg-amber-500 text-slate-950 shadow-md shadow-amber-500/20 font-black'
+                    : 'text-slate-400 hover:text-white hover:bg-slate-900'
+                }`}
+              >
+                <Package className="w-3.5 h-3.5 shrink-0" />
+                <span className="truncate">4. Módulos</span>
+                <span
+                  className={`px-1.5 py-0.2 rounded-md text-[10px] font-black shrink-0 ${
+                    abaAtivaModal === 'modulos'
+                      ? 'bg-slate-950/20 text-slate-950'
+                      : 'bg-slate-800 text-amber-400'
+                  }`}
+                >
+                  {formModulosAtivos.length}/{CATALOGO_MODULOS.length}
+                </span>
+              </button>
+
+              <button
+                type="button"
+                onClick={() => setAbaAtivaModal('admin')}
+                className={`py-2 px-2 rounded-xl font-bold flex items-center justify-center gap-1.5 transition-all col-span-2 sm:col-span-1 ${
                   abaAtivaModal === 'admin'
                     ? 'bg-amber-500 text-slate-950 shadow-md shadow-amber-500/20 font-black'
                     : 'text-slate-400 hover:text-white hover:bg-slate-900'
                 }`}
               >
                 <KeyRound className="w-3.5 h-3.5" />
-                <span className="truncate">4. Acesso Master</span>
+                <span className="truncate">5. Acesso Master</span>
               </button>
             </div>
 
@@ -1242,7 +1675,24 @@ Em caso de dúvidas, estamos à disposição!`;
                 <div className="space-y-3 animate-in fade-in duration-150">
                   <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                     <div>
-                      <label className="block font-bold text-slate-300 mb-1">Plano SaaS</label>
+                      <div className="flex items-center justify-between mb-1">
+                        <label className="block font-bold text-slate-300">Plano SaaS</label>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            const preset = PLANOS_PRESETS[formPlano];
+                            if (!preset) return;
+                            setFormValorMensalidade(preset.valorMensalidade);
+                            setFormLimiteUsuarios(preset.limiteUsuarios);
+                            setFormLimitePedidosMes(preset.limitePedidosMes);
+                            setFormModulosAtivos([...preset.modulos]);
+                            toast.sucesso(`Padrão do plano ${formPlano} aplicado (limites e módulos).`);
+                          }}
+                          className="text-[10px] font-bold text-amber-400 hover:text-amber-300 underline cursor-pointer"
+                        >
+                          Aplicar Padrão do Plano
+                        </button>
+                      </div>
                       <select
                         value={formPlano}
                         onChange={(e) => setFormPlano(e.target.value as PlanoEmpresa)}
@@ -1280,16 +1730,31 @@ Em caso de dúvidas, estamos à disposição!`;
                       />
                     </div>
 
-                    <div>
-                      <label className="block font-bold text-slate-300 mb-1">
-                        Limite de Usuários
-                      </label>
-                      <input
-                        type="number"
-                        value={formLimiteUsuarios}
-                        onChange={(e) => setFormLimiteUsuarios(Number(e.target.value))}
-                        className="w-full px-3 py-2 bg-slate-950 border border-slate-700 rounded-xl text-white text-xs focus:outline-none focus:ring-2 focus:ring-amber-500 font-mono"
-                      />
+                    <div className="grid grid-cols-2 gap-2">
+                      <div>
+                        <label className="block font-bold text-slate-300 mb-1">
+                          Limite de Usuários
+                        </label>
+                        <input
+                          type="number"
+                          min={1}
+                          value={formLimiteUsuarios}
+                          onChange={(e) => setFormLimiteUsuarios(Number(e.target.value))}
+                          className="w-full px-3 py-2 bg-slate-950 border border-slate-700 rounded-xl text-white text-xs focus:outline-none focus:ring-2 focus:ring-amber-500 font-mono"
+                        />
+                      </div>
+                      <div>
+                        <label className="block font-bold text-slate-300 mb-1">
+                          Limite Pedidos / Mês
+                        </label>
+                        <input
+                          type="number"
+                          min={1}
+                          value={formLimitePedidosMes}
+                          onChange={(e) => setFormLimitePedidosMes(Number(e.target.value))}
+                          className="w-full px-3 py-2 bg-slate-950 border border-slate-700 rounded-xl text-white text-xs focus:outline-none focus:ring-2 focus:ring-amber-500 font-mono"
+                        />
+                      </div>
                     </div>
                   </div>
 
@@ -1308,7 +1773,108 @@ Em caso de dúvidas, estamos à disposição!`;
                 </div>
               )}
 
-              {/* ABA 4: ACESSO & ADMINISTRADOR MASTER */}
+              {/* ABA 4: MÓDULOS CONTRATADOS */}
+              {abaAtivaModal === 'modulos' && (
+                <div className="space-y-3 animate-in fade-in duration-150">
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5 max-h-[340px] overflow-y-auto pr-1">
+                    {CATALOGO_MODULOS.map((mod) => {
+                      const ativo = formModulosAtivos.includes(mod.codigo);
+                      const isCore = mod.obrigatorio;
+                      return (
+                        <button
+                          key={mod.codigo}
+                          type="button"
+                          disabled={isCore}
+                          onClick={() => {
+                            if (isCore) return;
+                            setFormModulosAtivos((prev) =>
+                              ativo
+                                ? removerModuloComDependentes(prev, mod.codigo)
+                                : normalizarModulosComDependencias([...prev, mod.codigo])
+                            );
+                          }}
+                          className={`text-left p-3 rounded-2xl border transition-all flex flex-col justify-between gap-2 ${
+                            ativo
+                              ? 'bg-amber-500/10 border-amber-500/50 text-white'
+                              : 'bg-slate-950/70 border-slate-800 text-slate-400 hover:border-slate-700'
+                          } ${isCore ? 'opacity-90 cursor-default' : 'cursor-pointer'}`}
+                        >
+                          <div className="flex items-start justify-between gap-2">
+                            <div className="min-w-0">
+                              <div className="flex items-center gap-1.5 flex-wrap">
+                                <span className="text-xs font-black text-white">{mod.nome}</span>
+                                <span className="px-1.5 py-0.2 rounded text-[9px] font-bold bg-slate-800 text-slate-300 border border-slate-700">
+                                  {mod.categoria}
+                                </span>
+                              </div>
+                              <p className="text-[11px] text-slate-400 mt-1 leading-snug">
+                                {mod.descricao}
+                              </p>
+                            </div>
+                            <span
+                              className={`w-5 h-5 rounded-lg flex items-center justify-center shrink-0 border ${
+                                ativo
+                                  ? 'bg-amber-500 border-amber-400 text-slate-950'
+                                  : 'bg-slate-900 border-slate-700 text-transparent'
+                              }`}
+                            >
+                              <Check className="w-3.5 h-3.5" />
+                            </span>
+                          </div>
+
+                          <div className="flex items-center justify-between gap-2 pt-1 border-t border-slate-800/80 text-[10px]">
+                            <span className="font-bold text-emerald-400">
+                              {isCore
+                                ? `Incluso (Base R$ ${VALOR_BASE_CORE}/mês)`
+                                : `+ R$ ${mod.precoMensalSugerido.toFixed(2).replace('.', ',')}/mês`}
+                            </span>
+                            {mod.dependencias.length > 0 && (
+                              <span className="text-slate-400">
+                                Requer:{' '}
+                                {mod.dependencias
+                                  .map((dep) => obterModuloCatalogo(dep)?.nomeCurto || dep)
+                                  .join(', ')}
+                              </span>
+                            )}
+                          </div>
+                        </button>
+                      );
+                    })}
+                  </div>
+
+                  {/* Barra Resumo de Módulos e Sugestão de Mensalidade */}
+                  {(() => {
+                    const valorSugerido = calcularValorSugeridoModulos(formModulosAtivos);
+                    return (
+                      <div className="p-3 rounded-2xl bg-slate-950 border border-slate-800 flex flex-col sm:flex-row items-start sm:items-center justify-between gap-2">
+                        <div className="text-xs">
+                          <span className="font-black text-white">
+                            {formModulosAtivos.length} de {CATALOGO_MODULOS.length} módulos selecionados
+                          </span>
+                          <p className="text-[11px] text-slate-400">
+                            Composição sugerida: R$ {VALOR_BASE_CORE} base + add-ons ={' '}
+                            <strong className="text-emerald-400 font-black">
+                              R$ {valorSugerido.toFixed(2).replace('.', ',')}/mês
+                            </strong>
+                          </p>
+                        </div>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setFormValorMensalidade(valorSugerido);
+                            toast.sucesso(`Mensalidade atualizada para R$ ${valorSugerido.toFixed(2)}.`);
+                          }}
+                          className="px-3 py-1.5 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white font-black text-[11px] transition-colors shrink-0 cursor-pointer"
+                        >
+                          Aplicar Valor Sugerido na Mensalidade
+                        </button>
+                      </div>
+                    );
+                  })()}
+                </div>
+              )}
+
+              {/* ABA 5: ACESSO & ADMINISTRADOR MASTER */}
               {abaAtivaModal === 'admin' && (
                 <div className="p-3.5 bg-gradient-to-br from-slate-950 to-amber-950/20 border border-amber-500/40 rounded-2xl space-y-3 animate-in fade-in duration-150">
                   <div className="flex items-center justify-between pb-2 border-b border-slate-800">
@@ -1454,7 +2020,8 @@ Em caso de dúvidas, estamos à disposição!`;
                       onClick={() => {
                         if (abaAtivaModal === 'endereco') setAbaAtivaModal('empresa');
                         else if (abaAtivaModal === 'plano') setAbaAtivaModal('endereco');
-                        else if (abaAtivaModal === 'admin') setAbaAtivaModal('plano');
+                        else if (abaAtivaModal === 'modulos') setAbaAtivaModal('plano');
+                        else if (abaAtivaModal === 'admin') setAbaAtivaModal('modulos');
                       }}
                       className="px-3 py-2 bg-slate-800 hover:bg-slate-700 text-slate-200 font-bold text-xs rounded-xl transition-all flex items-center gap-1"
                     >
@@ -1470,7 +2037,8 @@ Em caso de dúvidas, estamos à disposição!`;
                       onClick={() => {
                         if (abaAtivaModal === 'empresa') setAbaAtivaModal('endereco');
                         else if (abaAtivaModal === 'endereco') setAbaAtivaModal('plano');
-                        else if (abaAtivaModal === 'plano') setAbaAtivaModal('admin');
+                        else if (abaAtivaModal === 'plano') setAbaAtivaModal('modulos');
+                        else if (abaAtivaModal === 'modulos') setAbaAtivaModal('admin');
                       }}
                       className="px-3.5 py-2 bg-slate-800 hover:bg-slate-700 text-amber-400 hover:text-amber-300 border border-slate-700 rounded-xl font-bold text-xs transition-all flex items-center gap-1"
                     >

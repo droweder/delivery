@@ -1,5 +1,6 @@
-import React, { useState, useRef, useEffect } from 'react';
+import React, { useState, useRef, useEffect, useMemo } from 'react';
 import { LocationPickerMap } from './LocationPickerMap';
+import { useModules } from '../contexts/TenantContext';
 import {
   BairroTaxa,
   CategoriaProduto,
@@ -11,6 +12,7 @@ import {
   Produto,
   TipoEntrega,
   TipoVendaItem,
+  TurnoEntregador,
   Usuario,
 } from '../types';
 import {
@@ -58,7 +60,6 @@ import {
   Truck,
   Send,
   Timer,
-  Columns,
   Eye,
   EyeOff,
   Store,
@@ -66,10 +67,9 @@ import {
   Ban,
 } from 'lucide-react';
 import { abrirWhatsApp, gerarMensagemWhatsApp } from '../utils/whatsapp';
-import { ModalImportarProdutosErp } from './ModalImportarProdutosErp';
 import { MainTab } from './Navbar';
-import { TopBarActions } from './TopBarPortal';
 import { SegmentedTabs, TabItem } from './SegmentedTabs';
+import { useFeedback } from './FeedbackSystem';
 import {
   apenasDigitos,
   consultarCep,
@@ -82,7 +82,32 @@ import {
   isCnpj,
   isCpf,
   tipoDocumento,
+  consultarFeriados,
 } from '../services/consultaApi';
+import {
+  avisoCascoNaVenda,
+  cargaDeItens,
+  dataNoFuso,
+  diaSemanaNoFuso,
+  diasBloqueioFiado,
+  diasDividaFiado,
+  empresaPodeVender,
+  excessoDeCapacidade,
+  faixaFiado,
+  fusoDaEmpresa,
+  horaNoFuso,
+  isoNoFuso,
+  recorrenciaDisponivelHoje,
+  textoPedidoRecorrente,
+  minutosAntecedenciaAgenda,
+  pedidoAtrasado,
+  pedidoDentroDaJanela,
+  PERCENTUAL_AVISO_COTA,
+  somarCarga,
+  textoSaldoCasco,
+  unificarSaldoCasco,
+  valorFiadoDePagamentos,
+} from '../lib/operacaoRegras';
 
 interface Props {
   clientes: Cliente[];
@@ -101,6 +126,7 @@ interface Props {
   onProdutosAtualizados?: () => void;
   pedidos?: Pedido[];
   entregadores?: Entregador[];
+  turnos?: TurnoEntregador[];
   onDespacharPedidos?: (pedidosIds: string[], entregadorId: string, imprimir?: boolean) => Promise<void>;
   onVisualizarComanda?: (pedido: Pedido) => void;
   onPedidoAtualizado?: () => void;
@@ -130,11 +156,19 @@ export const PdvModulo: React.FC<Props> = ({
   onProdutosAtualizados,
   pedidos = [],
   entregadores = [],
+  turnos = [],
   onDespacharPedidos,
   onVisualizarComanda,
   onPedidoAtualizado,
   onAbrirTurnoModal,
 }) => {
+  const { hasModule, empresa, quotas } = useModules();
+  const temDelivery = hasModule('delivery_rotas');
+  const temVasilhames = hasModule('vasilhames');
+  const temFrota = hasModule('frota_jornadas');
+  const temImportadorErp = hasModule('importador_erp');
+
+  const { toast, confirmDialog, promptDialog, priorityAlert } = useFeedback();
   // Search & Client State
   const [buscaCliente, setBuscaCliente] = useState('');
   const [clienteSelecionado, setClienteSelecionado] = useState<Cliente | null>(null);
@@ -174,7 +208,11 @@ export const PdvModulo: React.FC<Props> = ({
     try {
       const res = await consultarDdd(ddd);
       if (res && res.state) {
-        setInfoDddPdv(`DDD ${ddd}: ${res.state}`);
+        setInfoDddPdv(
+          empresa?.estado && res.state && res.state.toUpperCase() !== empresa.estado.toUpperCase()
+            ? `DDD ${ddd} é de ${res.state}, diferente da UF da empresa (${empresa.estado}).`
+            : `DDD ${ddd}: ${res.state}`
+        );
         if (!novoEstado || novoEstado === 'SP') setNovoEstado(res.state);
         if (res.cities && res.cities.length === 1 && (!novoCidade || novoCidade === 'São Paulo')) {
           setNovoCidade(res.cities[0]);
@@ -203,11 +241,12 @@ export const PdvModulo: React.FC<Props> = ({
   const [observacoes, setObservacoes] = useState('');
 
   // Agendamento de Entrega (Imediata vs Agendada)
-  const [tipoEntrega, setTipoEntrega] = useState<TipoEntrega>('IMEDIATA');
+  const [tipoEntrega, setTipoEntrega] = useState<TipoEntrega>(() => (temDelivery ? 'IMEDIATA' : 'RETIRADA_BALCAO'));
   const [dataEntregaAgendada, setDataEntregaAgendada] = useState<string>(() => {
     const hoje = new Date();
     return hoje.toISOString().split('T')[0];
   });
+  const [avisoFeriado, setAvisoFeriado] = useState<string | null>(null);
   const [horaEntregaAgendada, setHoraEntregaAgendada] = useState<string>(() => {
     const d = new Date();
     d.setMinutes(d.getMinutes() + 60);
@@ -219,19 +258,68 @@ export const PdvModulo: React.FC<Props> = ({
   const [salvando, setSalvando] = useState(false);
   const [sucessoFeedback, setSucessoFeedback] = useState<string | null>(null);
   const [ultimoPedidoCriado, setUltimoPedidoCriado] = useState<Pedido | null>(null);
+  const [imprimirAoGravar, setImprimirAoGravar] = useState(() => {
+    try {
+      return localStorage.getItem('pdv-imprimir') === '1';
+    } catch {
+      return false;
+    }
+  });
 
-  // Estados do Kanban Integrado na mesma tela do PDV
-  const [exibirKanban, setExibirKanban] = useState(true);
+  const kanbanAtivo = temDelivery;
   const [pedidosSelecionadosKanban, setPedidosSelecionadosKanban] = useState<string[]>([]);
   const [entregadorDestinoKanban, setEntregadorDestinoKanban] = useState<string>(() => entregadores[0]?.id || '');
   const [despachandoKanban, setDespachandoKanban] = useState(false);
 
-  // Sincronizar entregador destino padrão se carregado após o mount
+  // Garantir retirada no balcão se módulo delivery estiver desativado
   useEffect(() => {
-    if (!entregadorDestinoKanban && entregadores.length > 0) {
-      setEntregadorDestinoKanban(entregadores[0].id);
+    if (!temDelivery && tipoEntrega !== 'RETIRADA_BALCAO') {
+      setTipoEntrega('RETIRADA_BALCAO');
+      setTaxaEntrega('0');
     }
-  }, [entregadores, entregadorDestinoKanban]);
+  }, [temDelivery, tipoEntrega]);
+
+  useEffect(() => {
+    if (tipoEntrega !== 'AGENDADA' || !dataEntregaAgendada) {
+      setAvisoFeriado(null);
+      return;
+    }
+    let ativo = true;
+    const ano = dataEntregaAgendada.slice(0, 4);
+    consultarFeriados(ano)
+      .then((lista) => {
+        if (!ativo) return;
+        const feriado = lista.find((item) => item.date === dataEntregaAgendada);
+        setAvisoFeriado(feriado ? `${feriado.name} é feriado nacional. A entrega segue, se a loja for abrir.` : null);
+      })
+      .catch(() => {
+        if (ativo) setAvisoFeriado(null);
+      });
+    return () => {
+      ativo = false;
+    };
+  }, [tipoEntrega, dataEntregaAgendada]);
+
+  // Regra: O atendente de caixa só pode escolher entregador que estiver com turno aberto!
+  const entregadoresComTurnoAberto = useMemo(() => {
+    return entregadores.filter((e) => {
+      if (e.turnoAtivoId) return true;
+      if (turnos && turnos.some((t) => t.entregadorId === e.id && t.status === 'EM_ANDAMENTO')) return true;
+      return false;
+    });
+  }, [entregadores, turnos]);
+
+  // Sincronizar entregador destino padrão com entregadores de turno aberto
+  useEffect(() => {
+    if (
+      (!entregadorDestinoKanban || !entregadoresComTurnoAberto.some((e) => e.id === entregadorDestinoKanban)) &&
+      entregadoresComTurnoAberto.length > 0
+    ) {
+      setEntregadorDestinoKanban(entregadoresComTurnoAberto[0].id);
+    } else if (entregadoresComTurnoAberto.length === 0) {
+      setEntregadorDestinoKanban('');
+    }
+  }, [entregadoresComTurnoAberto, entregadorDestinoKanban]);
 
   // Pedidos por status para o Kanban integrado
   const pedidosPendentes = pedidos.filter((p) => p.status === 'PENDENTE');
@@ -239,7 +327,7 @@ export const PdvModulo: React.FC<Props> = ({
   const pedidosDevolvidos = pedidos.filter(
     (p) => p.status === 'DEVOLVIDO_CORRECAO' || p.devolvidoParaCorrecao
   );
-  const entregadoresAtivos = entregadores.filter((e) => e.status !== 'FOLGA');
+  const entregadoresAtivos = entregadoresComTurnoAberto;
 
   // Último pedido válido do cliente selecionado (para botão Repetir Pedido)
   const ultimoPedidoDoCliente = clienteSelecionado
@@ -293,7 +381,7 @@ export const PdvModulo: React.FC<Props> = ({
       setTipoEntrega('RETIRADA_BALCAO');
       setTaxaEntrega('0');
     } catch (err: any) {
-      alert('Não foi possível selecionar o cliente balcão: ' + (err?.message || 'Erro'));
+      toast.erro('Não foi possível selecionar o cliente balcão: ' + (err?.message || 'Erro'));
     }
   };
 
@@ -311,12 +399,23 @@ export const PdvModulo: React.FC<Props> = ({
       }
     });
     if (novosItens.length === 0) {
-      alert('Os produtos do último pedido não estão mais disponíveis no catálogo.');
+      toast.aviso('Os produtos do último pedido não estão mais disponíveis no catálogo.');
       return;
     }
     setCarrinho(novosItens);
     if (ultimoPedidoDoCliente.formaPagamentoPrevista) {
       setFormaPagamento(ultimoPedidoDoCliente.formaPagamentoPrevista);
+    }
+    if (ultimoPedidoDoCliente.trocoPara) {
+      setTrocoPara(String(ultimoPedidoDoCliente.trocoPara));
+    }
+    if (ultimoPedidoDoCliente.tipoEntrega === 'AGENDADA' && ultimoPedidoDoCliente.dataHoraEntregaAgendada) {
+      const fuso = fusoDaEmpresa(empresa);
+      const amanha = new Date();
+      amanha.setDate(amanha.getDate() + 1);
+      setTipoEntrega('AGENDADA');
+      setDataEntregaAgendada(dataNoFuso(amanha, fuso));
+      setHoraEntregaAgendada(horaNoFuso(ultimoPedidoDoCliente.dataHoraEntregaAgendada, fuso));
     }
     setSucessoFeedback(
       `Itens do pedido ${ultimoPedidoDoCliente.codigo} carregados no carrinho!`
@@ -324,11 +423,82 @@ export const PdvModulo: React.FC<Props> = ({
     setTimeout(() => setSucessoFeedback(null), 4000);
   };
 
+  const aplicarItensNoCarrinho = (
+    itens: Array<{ produtoId: string; tipoVenda?: string; quantidade: number }>,
+    forma?: string,
+    troco?: number
+  ) => {
+    const novosItens: ItemCarrinho[] = [];
+    itens.forEach((it) => {
+      const prod = produtos.find((p) => p.id === it.produtoId);
+      if (prod) {
+        novosItens.push({
+          produto: prod,
+          tipoVenda: (it.tipoVenda as TipoVendaItem) || 'RECARGA',
+          quantidade: it.quantidade,
+        });
+      }
+    });
+    if (novosItens.length === 0) {
+      toast.aviso('Os produtos desse pedido não estão mais no catálogo.');
+      return false;
+    }
+    setCarrinho(novosItens);
+    if (forma) setFormaPagamento(forma as FormaPagamento);
+    if (troco) setTrocoPara(String(troco));
+    return true;
+  };
+
+  const handleFixarRecorrencia = async () => {
+    if (!clienteSelecionado || !ultimoPedidoDoCliente || !onSalvarCliente) return;
+    const fuso = fusoDaEmpresa(empresa);
+    const baseIso =
+      ultimoPedidoDoCliente.tipoEntrega === 'AGENDADA' && ultimoPedidoDoCliente.dataHoraEntregaAgendada
+        ? ultimoPedidoDoCliente.dataHoraEntregaAgendada
+        : ultimoPedidoDoCliente.criadoEm;
+    const recorrencia = {
+      ativo: true,
+      diaSemana: diaSemanaNoFuso(new Date(baseIso), fuso),
+      hora: horaNoFuso(baseIso, fuso),
+      itens: ultimoPedidoDoCliente.itens.map((it) => ({
+        produtoId: it.produtoId,
+        tipoVenda: it.tipoVenda,
+        quantidade: it.quantidade,
+      })),
+      formaPagamento: ultimoPedidoDoCliente.formaPagamentoPrevista,
+      trocoPara: ultimoPedidoDoCliente.trocoPara,
+    };
+    const atualizado = { ...clienteSelecionado, pedidoRecorrente: recorrencia };
+    setClienteSelecionado(atualizado);
+    try {
+      await onSalvarCliente(atualizado);
+      toast.sucesso(`Pedido fixado: ${textoPedidoRecorrente(recorrencia)}.`);
+    } catch (err: any) {
+      toast.erro(err?.message || 'Não foi possível fixar a recorrência.');
+    }
+  };
+
+  const handleCarregarRecorrencia = () => {
+    const rec = clienteSelecionado?.pedidoRecorrente;
+    if (!clienteSelecionado || !rec?.ativo) return;
+    const ok = aplicarItensNoCarrinho(rec.itens, rec.formaPagamento, rec.trocoPara);
+    if (!ok) return;
+    const fuso = fusoDaEmpresa(empresa);
+    setTipoEntrega('AGENDADA');
+    setDataEntregaAgendada(dataNoFuso(new Date(), fuso));
+    setHoraEntregaAgendada(rec.hora);
+    toast.sucesso(`${textoPedidoRecorrente(rec)} carregado no carrinho.`);
+  };
+
   const handleCorrigirReenviarPedido = async (pedido: Pedido) => {
-    const notaCorrecao = window.prompt(
-      `Observação de correção para reenviar o pedido ${pedido.codigo} para fila (PENDENTE):`,
-      pedido.observacoes || ''
-    );
+    const notaCorrecao = await promptDialog({
+      titulo: `Corrigir e Reenviar Pedido ${pedido.codigo}`,
+      mensagem: `Informe a observação de correção para reenviar o pedido ${pedido.codigo} à fila (PENDENTE):`,
+      valorInicial: pedido.observacoes || '',
+      placeholder: 'Ex: Endereço ajustado para nº 140...',
+      textoConfirmar: 'Corrigir e Reenviar',
+      obrigatorio: false,
+    });
     if (notaCorrecao === null) return;
     setProcessandoDevolvidoId(pedido.id);
     try {
@@ -348,14 +518,24 @@ export const PdvModulo: React.FC<Props> = ({
       onPedidoAtualizado?.();
       setTimeout(() => setSucessoFeedback(null), 5000);
     } catch (err: any) {
-      alert(err?.message || 'Erro ao corrigir pedido');
+      await priorityAlert({
+        titulo: 'Erro ao Corrigir Pedido',
+        mensagem: err?.message || 'Erro ao corrigir pedido',
+        nivel: 'critico',
+      });
     } finally {
       setProcessandoDevolvidoId(null);
     }
   };
 
   const handleCancelarPedidoDevolvido = async (pedido: Pedido) => {
-    if (!confirm(`Cancelar definitivamente o pedido ${pedido.codigo} de ${pedido.cliente?.nome}?`)) {
+    const confirmado = await confirmDialog({
+      titulo: `Cancelar Pedido ${pedido.codigo}?`,
+      mensagem: `Deseja cancelar definitivamente o pedido ${pedido.codigo} de ${pedido.cliente?.nome}?`,
+      textoConfirmar: 'Sim, Cancelar Pedido',
+      variante: 'perigo',
+    });
+    if (!confirmado) {
       return;
     }
     setProcessandoDevolvidoId(pedido.id);
@@ -375,7 +555,11 @@ export const PdvModulo: React.FC<Props> = ({
       onPedidoAtualizado?.();
       setTimeout(() => setSucessoFeedback(null), 5000);
     } catch (err: any) {
-      alert(err?.message || 'Erro ao cancelar pedido');
+      await priorityAlert({
+        titulo: 'Erro ao Cancelar Pedido',
+        mensagem: err?.message || 'Erro ao cancelar pedido',
+        nivel: 'critico',
+      });
     } finally {
       setProcessandoDevolvidoId(null);
     }
@@ -386,7 +570,7 @@ export const PdvModulo: React.FC<Props> = ({
     if (!clienteSelecionado) return;
     const valorNum = Number(String(valorFiadoPdv).replace(',', '.'));
     if (!Number.isFinite(valorNum) || valorNum <= 0) {
-      alert('Informe um valor válido maior que zero.');
+      toast.aviso('Informe um valor válido maior que zero.');
       return;
     }
     setRecebendoFiadoPdv(true);
@@ -402,7 +586,11 @@ export const PdvModulo: React.FC<Props> = ({
       });
       const data = await res.json();
       if (!res.ok) {
-        alert(data.error || 'Erro ao baixar fiado do cliente.');
+        await priorityAlert({
+          titulo: 'Erro ao Baixar Fiado',
+          mensagem: data.error || 'Erro ao baixar fiado do cliente.',
+          nivel: 'critico',
+        });
         return;
       }
       const snapshotRecibo = {
@@ -426,7 +614,11 @@ export const PdvModulo: React.FC<Props> = ({
       }
       setTimeout(() => setSucessoFeedback(null), 5000);
     } catch (err: any) {
-      alert(err?.message || 'Erro de conexão ao baixar fiado.');
+      await priorityAlert({
+        titulo: 'Erro de Conexão ao Baixar Fiado',
+        mensagem: err?.message || 'Erro de conexão ao baixar fiado.',
+        nivel: 'critico',
+      });
     } finally {
       setRecebendoFiadoPdv(false);
     }
@@ -463,31 +655,66 @@ export const PdvModulo: React.FC<Props> = ({
 
   const handleDespacharKanban = async (imprimir: boolean) => {
     if (!onDespacharPedidos || pedidosSelecionadosKanban.length === 0 || !entregadorDestinoKanban) return;
+    const antecedencia = minutosAntecedenciaAgenda(empresa);
+    const escolhidos = pedidos.filter((p) => pedidosSelecionadosKanban.includes(p.id));
+    const fora = escolhidos.find((p) => !pedidoDentroDaJanela(p, Date.now(), antecedencia));
+    if (fora) {
+      toast.aviso(`Pedido ${fora.codigo} ainda está fora da janela de despacho (${antecedencia} min antes do horário).`);
+      return;
+    }
+    const entregador = entregadores.find((e) => e.id === entregadorDestinoKanban);
+    if (entregador) {
+      const aberta = pedidos
+        .filter((p) => p.entregadorId === entregador.id && (p.status === 'EM_ROTA' || p.status === 'ENTREGUE'))
+        .reduce((acc, p) => somarCarga(acc, cargaDeItens(p.itens)), { P13: 0, P20L: 0, P45: 0 });
+      const aviso = excessoDeCapacidade(
+        escolhidos.reduce((acc, p) => somarCarga(acc, cargaDeItens(p.itens)), aberta),
+        entregador
+      );
+      if (aviso) {
+        if (empresa?.configuracoes?.bloquearDespachoAcimaCapacidade) {
+          toast.aviso(aviso);
+          return;
+        }
+        const seguir = await confirmDialog({
+          titulo: 'Carga acima da capacidade',
+          mensagem: `${aviso} Despachar mesmo assim?`,
+          textoConfirmar: 'Despachar',
+        });
+        if (!seguir) return;
+      }
+    }
     try {
       setDespachandoKanban(true);
       await onDespacharPedidos(pedidosSelecionadosKanban, entregadorDestinoKanban, imprimir);
       setPedidosSelecionadosKanban([]);
       if (onProdutosAtualizados) onProdutosAtualizados();
     } catch (err: any) {
-      alert('Erro ao despachar: ' + err.message);
+      await priorityAlert({
+        titulo: 'Erro ao Despachar',
+        mensagem: err.message,
+        nivel: 'critico',
+      });
     } finally {
       setDespachandoKanban(false);
     }
   };
 
   // Client Search Filter
-  const clientesFiltrados = clientes.filter((c) => {
-    if (!buscaCliente.trim()) return false;
+  const clientesFiltrados = useMemo(() => {
+    if (!buscaCliente.trim()) return [];
     const query = buscaCliente.toLowerCase().replace(/\D/g, '');
     const queryTexto = buscaCliente.toLowerCase();
-    const telNumeros = c.telefone.replace(/\D/g, '');
-    return (
-      (query && telNumeros.includes(query)) ||
-      c.nome.toLowerCase().includes(queryTexto) ||
-      c.endereco.toLowerCase().includes(queryTexto) ||
-      c.bairroNome.toLowerCase().includes(queryTexto)
-    );
-  });
+    return clientes.filter((c) => {
+      const telNumeros = c.telefone.replace(/\D/g, '');
+      return (
+        (query && telNumeros.includes(query)) ||
+        c.nome.toLowerCase().includes(queryTexto) ||
+        c.endereco.toLowerCase().includes(queryTexto) ||
+        c.bairroNome.toLowerCase().includes(queryTexto)
+      );
+    });
+  }, [clientes, buscaCliente]);
 
   // Toggle favorite / most used status
   const handleToggleFavorito = async (e: React.MouseEvent, prodId: string) => {
@@ -505,39 +732,43 @@ export const PdvModulo: React.FC<Props> = ({
   };
 
   // List of top frequently used products for the quick-access bar
-  const produtosMaisUtilizados = produtos.filter((p) => p.maisUtilizado);
+  const produtosMaisUtilizados = useMemo(() => produtos.filter((p) => p.maisUtilizado), [produtos]);
 
   // Products filtered by category and search
-  const produtosFiltrados = produtos.filter((p) => {
-    // 1. Categoria ou Mais Utilizados filter
-    if (categoriaAtiva === 'MAIS_UTILIZADOS') {
-      if (!p.maisUtilizado) return false;
-    } else if (categoriaAtiva !== 'TODOS') {
-      if (p.categoria !== categoriaAtiva) return false;
-    }
+  const produtosFiltrados = useMemo(() => {
+    const q = buscaProduto.toLowerCase().trim();
+    return produtos.filter((p) => {
+      // 1. Categoria ou Mais Utilizados filter
+      if (categoriaAtiva === 'MAIS_UTILIZADOS') {
+        if (!p.maisUtilizado) return false;
+      } else if (categoriaAtiva !== 'TODOS') {
+        if (p.categoria !== categoriaAtiva) return false;
+      }
 
-    // 2. Campo de busca de produtos
-    if (buscaProduto.trim()) {
-      const q = buscaProduto.toLowerCase().trim();
-      const matchNome = p.nome.toLowerCase().includes(q);
-      const matchCodigo = p.codigo.toLowerCase().includes(q);
-      const matchMarca = (p.marca || '').toLowerCase().includes(q);
-      const matchUnidade = (p.unidadeMedida || '').toLowerCase().includes(q);
-      const matchCategoria = p.categoria.toLowerCase().includes(q);
-      return matchNome || matchCodigo || matchMarca || matchUnidade || matchCategoria;
-    }
+      // 2. Campo de busca de produtos
+      if (q) {
+        const matchNome = p.nome.toLowerCase().includes(q);
+        const matchCodigo = p.codigo.toLowerCase().includes(q);
+        const matchMarca = (p.marca || '').toLowerCase().includes(q);
+        const matchUnidade = (p.unidadeMedida || '').toLowerCase().includes(q);
+        const matchCategoria = p.categoria.toLowerCase().includes(q);
+        return matchNome || matchCodigo || matchMarca || matchUnidade || matchCategoria;
+      }
 
-    return true;
-  });
+      return true;
+    });
+  }, [produtos, categoriaAtiva, buscaProduto]);
 
   // Totais do Carrinho
-  const subtotal = carrinho.reduce((acc, item) => {
-    const preco =
-      item.tipoVenda === 'COMPLETO' && item.produto.permiteVendaCasco
-        ? item.produto.precoCompleto
-        : item.produto.precoRecarga;
-    return acc + preco * item.quantidade;
-  }, 0);
+  const subtotal = useMemo(() => {
+    return carrinho.reduce((acc, item) => {
+      const preco =
+        temVasilhames && item.tipoVenda === 'COMPLETO' && item.produto.permiteVendaCasco
+          ? item.produto.precoCompleto
+          : item.produto.precoRecarga;
+      return acc + preco * item.quantidade;
+    }, 0);
+  }, [carrinho, temVasilhames]);
 
   const valorTaxaEntrega =
     tipoEntrega === 'RETIRADA_BALCAO'
@@ -594,6 +825,8 @@ export const PdvModulo: React.FC<Props> = ({
 
   // Cart operations
   const adicionarAoCarrinho = (produto: Produto, tipoVenda: TipoVendaItem = 'RECARGA') => {
+    const avisoCasco = avisoCascoNaVenda(clienteSelecionado, produto.tipoVasilhame, tipoVenda);
+    if (avisoCasco) toast.aviso(avisoCasco);
     setCarrinho((prev) => {
       const idx = prev.findIndex(
         (it) => it.produto.id === produto.id && it.tipoVenda === tipoVenda
@@ -833,7 +1066,7 @@ export const PdvModulo: React.FC<Props> = ({
   const handleSalvarClienteForm = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!novoNome || !novoTelefone || !novoEndereco || !novoNumero) {
-      alert('Preencha os campos obrigatórios do cliente (Nome, Telefone, Rua e Número)!');
+      toast.aviso('Preencha os campos obrigatórios do cliente (Nome, Telefone, Rua e Número)!');
       return;
     }
     const bairro = bairros.find((b) => b.id === novoBairroId) || bairros[0];
@@ -931,7 +1164,11 @@ export const PdvModulo: React.FC<Props> = ({
       setErroCnpjInfo(null);
     } catch (err: any) {
       console.error('Erro ao salvar cliente:', err);
-      alert(err.message || 'Ocorreu um erro ao salvar o cliente.');
+      await priorityAlert({
+        titulo: 'Erro ao Salvar Cliente',
+        mensagem: err.message || 'Ocorreu um erro ao salvar o cliente.',
+        nivel: 'critico',
+      });
     } finally {
       setSalvandoCliente(false);
     }
@@ -939,11 +1176,15 @@ export const PdvModulo: React.FC<Props> = ({
 
   const handleFinalizarPedido = async (imprimirDireto = false) => {
     if (!clienteSelecionado) {
-      alert('Por favor, selecione ou cadastre o cliente antes de gerar o pedido!');
+      toast.aviso('Por favor, selecione ou cadastre o cliente antes de gerar o pedido!');
       return;
     }
     if (carrinho.length === 0) {
-      alert('Adicione ao menos um produto ao pedido!');
+      toast.aviso('Adicione ao menos um produto ao pedido!');
+      return;
+    }
+    if (!empresaPodeVender(empresa?.status)) {
+      toast.aviso(`Empresa ${empresa?.status}. Novos pedidos ficam suspensos até a situação voltar para ATIVO.`);
       return;
     }
 
@@ -957,12 +1198,12 @@ export const PdvModulo: React.FC<Props> = ({
         (p) => Number(p.valor) > 0
       );
       if (pagamentosValidos.length === 0) {
-        alert('Informe ao menos uma forma de pagamento com valor maior que zero!');
+        toast.aviso('Informe ao menos uma forma de pagamento com valor maior que zero!');
         return;
       }
       const somaPagamentos = pagamentosValidos.reduce((acc, p) => acc + Number(p.valor), 0);
       if (Math.abs(somaPagamentos - total) > 0.05) {
-        alert(
+        toast.aviso(
           `A soma dos pagamentos divididos (${formatarMoeda(somaPagamentos)}) deve ser igual ao total do pedido (${formatarMoeda(total)}).`
         );
         return;
@@ -991,10 +1232,38 @@ export const PdvModulo: React.FC<Props> = ({
     let dataHoraEntregaAgendadaPayload: string | undefined = undefined;
     if (tipoEntrega === 'AGENDADA') {
       if (!dataEntregaAgendada || !horaEntregaAgendada) {
-        alert('Selecione a data e a hora da entrega agendada!');
+        toast.aviso('Selecione a data e a hora da entrega agendada!');
         return;
       }
-      dataHoraEntregaAgendadaPayload = `${dataEntregaAgendada}T${horaEntregaAgendada}:00`;
+      dataHoraEntregaAgendadaPayload = isoNoFuso(dataEntregaAgendada, horaEntregaAgendada, fusoDaEmpresa(empresa));
+    }
+
+    const bairroCliente = bairros.find((b) => b.id === clienteSelecionado.bairroId);
+    const prazoBairro = tipoEntrega === 'RETIRADA_BALCAO' ? undefined : bairroCliente?.tempoMedioMin || 40;
+    const valorFiado =
+      pagamentosPrevistosPayload?.reduce(
+        (acc, p) => acc + (p.forma === 'A_PRAZO_FIADO' ? Number(p.valor) || 0 : 0),
+        0
+      ) || 0;
+    if (valorFiado > 0) {
+      const dias = diasDividaFiado(pedidos, clienteSelecionado.id, clienteSelecionado.saldoDevedor || 0);
+      const estouraLimite =
+        typeof clienteSelecionado.limiteCredito === 'number' &&
+        clienteSelecionado.limiteCredito > 0 &&
+        (clienteSelecionado.saldoDevedor || 0) + valorFiado > clienteSelecionado.limiteCredito + 0.009;
+      const bloqueioDias = diasBloqueioFiado(empresa);
+      if (estouraLimite) {
+        toast.aviso(
+          `Fiado passa do limite de ${formatarMoeda(clienteSelecionado.limiteCredito || 0)}. Saldo atual: ${formatarMoeda(clienteSelecionado.saldoDevedor || 0)}.`
+        );
+        return;
+      }
+      if (bloqueioDias > 0 && (clienteSelecionado.saldoDevedor || 0) > 0 && dias > bloqueioDias) {
+        toast.aviso(
+          `Fiado bloqueado: dívida em aberto há ${dias} dias (prazo da empresa: ${bloqueioDias}). Quite o saldo antes de vender de novo a prazo.`
+        );
+        return;
+      }
     }
 
     setSalvando(true);
@@ -1012,6 +1281,7 @@ export const PdvModulo: React.FC<Props> = ({
         trocoPara: trocoParaPayload,
         tipoEntrega,
         dataHoraEntregaAgendada: dataHoraEntregaAgendadaPayload,
+        previsaoMinutos: prazoBairro,
         desconto: valorDesconto,
         observacoes,
         emitidoPorId: usuarioLogado?.id || 'u_pdv1',
@@ -1046,64 +1316,97 @@ export const PdvModulo: React.FC<Props> = ({
       setObservacoes('');
       setModoMultiploPagamento(false);
       setPagamentosMultiplos([{ id: 'pg_1', forma: 'DINHEIRO', valor: 0 }]);
-      setTipoEntrega('IMEDIATA');
+      setTipoEntrega(temDelivery ? 'IMEDIATA' : 'RETIRADA_BALCAO');
       setTimeout(() => {
         setSucessoFeedback(null);
         setUltimoPedidoCriado(null);
       }, 10000);
     } catch (err: any) {
       console.error(err);
-      alert('Falha ao registrar pedido: ' + err.message);
+      await priorityAlert({
+        titulo: 'Falha ao Registrar Pedido',
+        mensagem: err.message,
+        nivel: 'critico',
+      });
     } finally {
       setSalvando(false);
     }
   };
 
-  const tabsCategorias: TabItem<CategoriaProduto | 'TODOS' | 'MAIS_UTILIZADOS'>[] = [
-    { id: 'TODOS', label: 'Todos', badge: produtos.length },
-    { id: 'MAIS_UTILIZADOS', label: 'Mais Utilizados', icon: Star, badge: produtosMaisUtilizados.length },
-    { id: 'GAS', label: 'Gás', icon: Flame },
-    { id: 'AGUA', label: 'Água', icon: Droplet },
-    { id: 'BEBIDAS', label: 'Bebidas', icon: Beer },
-    { id: 'CONVENIENCIA', label: 'Conveniência', icon: Package },
-  ];
+  useEffect(() => {
+    const campo = document.getElementById('input-search-client') as HTMLInputElement | null;
+    campo?.focus();
+  }, []);
+
+  const finalizarRef = useRef(handleFinalizarPedido);
+  finalizarRef.current = handleFinalizarPedido;
+
+  useEffect(() => {
+    const aoTeclar = (evento: KeyboardEvent) => {
+      if (evento.key !== 'Enter' || evento.shiftKey || evento.altKey || evento.ctrlKey || evento.metaKey) return;
+      const alvo = evento.target as HTMLElement | null;
+      const tag = alvo?.tagName;
+      if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || alvo?.isContentEditable) return;
+      if (document.querySelector('.fixed.inset-0')) return;
+      if (!clienteSelecionado || carrinho.length === 0 || salvando) return;
+      evento.preventDefault();
+      void finalizarRef.current(imprimirAoGravar);
+    };
+    window.addEventListener('keydown', aoTeclar);
+    return () => window.removeEventListener('keydown', aoTeclar);
+  }, [clienteSelecionado, carrinho.length, salvando, imprimirAoGravar]);
+
+  const tabsCategorias = useMemo<TabItem<CategoriaProduto | 'TODOS' | 'MAIS_UTILIZADOS'>[]>(() => {
+    const catalogoCategorias: Record<CategoriaProduto, { label: string; icon: React.ComponentType<any> }> = {
+      GAS: { label: 'Gás', icon: Flame },
+      AGUA: { label: 'Água', icon: Droplet },
+      BEBIDAS: { label: 'Bebidas', icon: Beer },
+      CONVENIENCIA: { label: 'Conveniência', icon: Package },
+      ALIMENTOS: { label: 'Alimentos', icon: Store },
+      SALGADOS: { label: 'Salgados', icon: Sparkles },
+      INSUMOS: { label: 'Insumos', icon: Database },
+      OUTROS: { label: 'Outros', icon: Tag },
+    };
+
+    const tabs: TabItem<CategoriaProduto | 'TODOS' | 'MAIS_UTILIZADOS'>[] = [
+      { id: 'TODOS', label: 'Todos', badge: produtos.length },
+      { id: 'MAIS_UTILIZADOS', label: 'Mais Utilizados', icon: Star, badge: produtosMaisUtilizados.length },
+    ];
+
+    const categoriasEncontradas = Array.from(new Set(produtos.map((p) => p.categoria))) as CategoriaProduto[];
+    const ordemBase: CategoriaProduto[] =
+      categoriasEncontradas.length > 0
+        ? categoriasEncontradas
+        : temVasilhames
+        ? ['GAS', 'AGUA', 'BEBIDAS', 'CONVENIENCIA']
+        : ['BEBIDAS', 'CONVENIENCIA'];
+
+    ordemBase.forEach((cat) => {
+      const cfg = catalogoCategorias[cat] || { label: cat, icon: Tag };
+      tabs.push({ id: cat, label: cfg.label, icon: cfg.icon });
+    });
+
+    return tabs;
+  }, [produtos, produtosMaisUtilizados.length, temVasilhames]);
+
+  useEffect(() => {
+    if (!tabsCategorias.some((t) => t.id === categoriaAtiva)) {
+      setCategoriaAtiva('TODOS');
+    }
+  }, [tabsCategorias, categoriaAtiva]);
 
   return (
     <div className="space-y-4">
-      {/* Ações e Atalhos no TopBar */}
-      <TopBarActions>
-        <button
-          type="button"
-          onClick={() => setExibirKanban(!exibirKanban)}
-          className={`px-2.5 py-1.5 text-xs font-semibold rounded-xl shadow-xs transition-all flex items-center gap-1.5 shrink-0 border cursor-pointer ${
-            exibirKanban
-              ? 'bg-blue-600 text-white border-blue-500 shadow-sm'
-              : 'bg-slate-800 hover:bg-slate-700 text-slate-200 hover:text-white border-slate-700'
-          }`}
-          title="Exibir ou ocultar visão Kanban em tempo real na mesma tela"
-        >
-          <Columns className="w-3.5 h-3.5" />
-          <span className="hidden sm:inline">{exibirKanban ? 'Kanban Integrado: ON' : 'Exibir Kanban'}</span>
-        </button>
-        <button
-          type="button"
-          onClick={() => setModalImportarErp(true)}
-          className="px-2.5 py-1.5 bg-slate-800 hover:bg-slate-700 text-slate-200 hover:text-white border border-slate-700 text-xs font-semibold rounded-xl shadow-xs transition-all flex items-center gap-1.5 shrink-0"
-          title="Importar Catálogo de Produtos ERP"
-        >
-          <Database className="w-3.5 h-3.5 text-blue-400" />
-          <span className="hidden sm:inline">Importar ERP</span>
-        </button>
-        <button
-          id="btn-open-new-client-modal"
-          onClick={handleAbrirNovoCliente}
-          className="px-3 py-1.5 bg-blue-600 hover:bg-blue-500 text-white text-xs font-bold rounded-xl shadow-xs transition-all flex items-center gap-1.5 active:scale-95 shrink-0"
-        >
-          <UserPlus className="w-3.5 h-3.5" />
-          <span>Novo Cliente</span>
-        </button>
-      </TopBarActions>
-
+      {!empresaPodeVender(empresa?.status) && (
+        <div className="px-3 py-2 rounded-xl bg-rose-50 border border-rose-200 text-rose-800 text-xs font-bold">
+          Empresa {empresa?.status}. Novos pedidos ficam suspensos até a situação voltar para ATIVO.
+        </div>
+      )}
+      {quotas && quotas.percentualPedidos >= PERCENTUAL_AVISO_COTA && (
+        <div className="px-3 py-2 rounded-xl bg-amber-50 border border-amber-200 text-amber-900 text-xs font-bold">
+          Uso mensal de pedidos em {quotas.percentualPedidos}% ({quotas.pedidosMesAtual}/{quotas.limitePedidosMes}).
+        </div>
+      )}
       {/* Banner de Pedidos Devolvidos pelo Entregador para Correção */}
       {pedidosDevolvidos.length > 0 && (
         <div className="p-3 rounded-2xl bg-rose-50 dark:bg-rose-950/50 border border-rose-300 dark:border-rose-800 shadow-xs space-y-2 animate-fade-in">
@@ -1167,67 +1470,14 @@ export const PdvModulo: React.FC<Props> = ({
             <span>{sucessoFeedback}</span>
           </div>
           <div className="flex flex-wrap items-center gap-2">
-            {ultimoPedidoCriado && onDespacharPedidos && entregadores.length > 0 && ultimoPedidoCriado.status === 'PENDENTE' && (
-              <div className="flex items-center gap-1.5 bg-white/80 dark:bg-slate-900/80 px-2 py-1 rounded-lg border border-emerald-300 dark:border-emerald-700">
-                <select
-                  value={entregadorDestinoKanban}
-                  onChange={(e) => setEntregadorDestinoKanban(e.target.value)}
-                  className="bg-transparent text-slate-900 dark:text-white text-xs font-bold focus:outline-none"
-                >
-                  {entregadores.map((ent) => (
-                    <option key={ent.id} value={ent.id}>
-                      🛵 {ent.nome}
-                    </option>
-                  ))}
-                </select>
-                <button
-                  type="button"
-                  disabled={despachandoKanban || !entregadorDestinoKanban}
-                  onClick={async () => {
-                    try {
-                      setDespachandoKanban(true);
-                      await onDespacharPedidos([ultimoPedidoCriado.id], entregadorDestinoKanban, false);
-                      setSucessoFeedback(`Pedido ${ultimoPedidoCriado.codigo} despachado para a rota!`);
-                      setUltimoPedidoCriado((prev) => (prev ? { ...prev, status: 'EM_ROTA' } : null));
-                    } catch (err: any) {
-                      alert('Erro ao despachar: ' + err.message);
-                    } finally {
-                      setDespachandoKanban(false);
-                    }
-                  }}
-                  className="px-2.5 py-1 bg-blue-600 hover:bg-blue-700 text-white rounded-md text-[11px] font-black transition-all cursor-pointer disabled:opacity-50"
-                >
-                  🛵 Despachar Agora
-                </button>
-                <button
-                  type="button"
-                  disabled={despachandoKanban || !entregadorDestinoKanban}
-                  onClick={async () => {
-                    try {
-                      setDespachandoKanban(true);
-                      await onDespacharPedidos([ultimoPedidoCriado.id], entregadorDestinoKanban, true);
-                      setSucessoFeedback(`Pedido ${ultimoPedidoCriado.codigo} impresso e despachado!`);
-                      setUltimoPedidoCriado((prev) => (prev ? { ...prev, status: 'EM_ROTA' } : null));
-                    } catch (err: any) {
-                      alert('Erro ao despachar: ' + err.message);
-                    } finally {
-                      setDespachandoKanban(false);
-                    }
-                  }}
-                  className="px-2.5 py-1 bg-slate-800 hover:bg-slate-900 text-white rounded-md text-[11px] font-black transition-all cursor-pointer disabled:opacity-50"
-                >
-                  🖨️ Despachar + Comanda
-                </button>
-              </div>
-            )}
             {ultimoPedidoCriado && ultimoPedidoCriado.cliente?.telefone && (
               <button
+                type="button"
                 onClick={() => abrirWhatsApp(ultimoPedidoCriado.cliente.telefone, gerarMensagemWhatsApp(ultimoPedidoCriado, 'CONFIRMACAO'))}
-                className="inline-flex items-center gap-1.5 px-3 py-1.5 bg-emerald-600 hover:bg-emerald-700 text-white rounded-lg text-xs font-extrabold shadow-sm transition-all cursor-pointer active:scale-95"
-                title="Disparar confirmação e resumo completo no WhatsApp do cliente"
+                className="inline-flex items-center justify-center w-8 h-8 rounded-lg text-emerald-800 hover:bg-emerald-100 cursor-pointer"
+                title="WhatsApp do pedido"
               >
-                <MessageCircle className="w-3.5 h-3.5" />
-                <span>Enviar Confirmação WhatsApp</span>
+                <MessageCircle className="w-4 h-4" />
               </button>
             )}
           </div>
@@ -1367,10 +1617,10 @@ export const PdvModulo: React.FC<Props> = ({
         </div>
       )}
 
-      <div className={`grid grid-cols-1 ${exibirKanban ? 'lg:grid-cols-12 gap-3.5' : 'lg:grid-cols-12 gap-4'}`}>
+      <div className={`grid grid-cols-1 ${kanbanAtivo ? 'lg:grid-cols-12 gap-3.5' : 'lg:grid-cols-12 gap-4'}`}>
         
         {/* COLUNA 1: ATENDIMENTO / IDENTIFICAÇÃO DO CLIENTE & RESUMO DO PEDIDO */}
-        <div className={`${exibirKanban ? 'lg:col-span-4 xl:col-span-4' : 'lg:col-span-5'} space-y-3.5`}>
+        <div className={`${kanbanAtivo ? 'lg:col-span-4 xl:col-span-4' : 'lg:col-span-5'} space-y-3.5`}>
           {/* 1. SEÇÃO DO CLIENTE */}
           <div className="bg-[#eaecf0] p-3.5 rounded-2xl border border-slate-300/80 shadow-xs space-y-2.5">
             <div className="flex items-center justify-between">
@@ -1441,9 +1691,14 @@ export const PdvModulo: React.FC<Props> = ({
                     setBuscaCliente(e.target.value);
                     if (!e.target.value) setClienteSelecionado(null);
                   }}
-                  onBlur={() => {
+                  onBlur={async () => {
                     if (buscaCliente.trim() && !clienteSelecionado && clientesFiltrados.length === 0) {
-                      if (confirm('Cliente não encontrado. Deseja cadastrá-lo como novo cliente?')) {
+                      const ok = await confirmDialog({
+                        titulo: 'Cliente Não Encontrado',
+                        mensagem: 'Cliente não encontrado na base. Deseja cadastrá-lo como novo cliente?',
+                        textoConfirmar: 'Cadastrar Novo Cliente',
+                      });
+                      if (ok) {
                         setNovoTelefone(buscaCliente.replace(/\D/g, ''));
                         handleAbrirNovoCliente();
                       }
@@ -1522,6 +1777,7 @@ export const PdvModulo: React.FC<Props> = ({
                       onClick={() => {
                         setClienteSelecionado(null);
                         setBuscaCliente('');
+                        window.setTimeout(() => document.getElementById('input-search-client')?.focus(), 0);
                       }}
                       className="text-[10px] text-slate-500 hover:text-rose-600 font-semibold px-1 py-0.5 transition-colors cursor-pointer"
                       title="Desmarcar cliente"
@@ -1547,34 +1803,55 @@ export const PdvModulo: React.FC<Props> = ({
                   </div>
                 </div>
 
-                {(clienteSelecionado.vasilhamesPendentes.P13 > 0 ||
-                  clienteSelecionado.vasilhamesPendentes.P20L > 0) && (
-                  <div className="text-rose-600 font-bold text-[10px] pt-0.5 border-t border-rose-200">
-                    [!] Cascos Pendentes: {clienteSelecionado.vasilhamesPendentes.P13} P13,{' '}
-                    {clienteSelecionado.vasilhamesPendentes.P20L} Água
-                  </div>
-                )}
-
-                {(clienteSelecionado.saldoDevedor || 0) > 0 && (
-                  <div className="flex items-center justify-between gap-2 pt-1 border-t border-rose-200/80 text-[10px]">
-                    <span className="font-bold text-rose-700">
-                      Fiado em aberto: {formatarMoeda(clienteSelecionado.saldoDevedor || 0)}
-                    </span>
-                    <button
-                      type="button"
-                      onClick={() => {
-                        setValorFiadoPdv(Number(clienteSelecionado.saldoDevedor || 0).toFixed(2));
-                        setModalReceberFiadoPdv(true);
-                      }}
-                      className="px-2 py-0.5 rounded bg-emerald-600 hover:bg-emerald-700 text-white font-bold cursor-pointer"
-                    >
-                      Receber Fiado
-                    </button>
-                  </div>
-                )}
+                <p className="text-[12px] text-slate-700 pt-1 border-t border-slate-200 leading-snug">
+                  Cascos {textoSaldoCasco(unificarSaldoCasco(clienteSelecionado.vasilhamesComCliente, clienteSelecionado.vasilhamesPendentes))}
+                  {(clienteSelecionado.saldoDevedor || 0) > 0 && (
+                    <>
+                      {' · '}
+                      <span className="text-rose-800 font-semibold">
+                        Fiado {formatarMoeda(clienteSelecionado.saldoDevedor || 0)}{' '}
+                        {faixaFiado(
+                          diasDividaFiado(pedidos, clienteSelecionado.id, clienteSelecionado.saldoDevedor || 0),
+                          clienteSelecionado.saldoDevedor || 0
+                        )}
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setValorFiadoPdv(Number(clienteSelecionado.saldoDevedor || 0).toFixed(2));
+                          setModalReceberFiadoPdv(true);
+                        }}
+                        className="ml-1 underline text-slate-700 hover:text-slate-950 cursor-pointer"
+                      >
+                        receber
+                      </button>
+                    </>
+                  )}
+                  {clienteSelecionado.pedidoRecorrente?.ativo && (
+                    <>
+                      {' · '}
+                      {recorrenciaDisponivelHoje(
+                        clienteSelecionado.pedidoRecorrente,
+                        pedidos,
+                        clienteSelecionado.id,
+                        fusoDaEmpresa(empresa)
+                      ) ? (
+                        <button
+                          type="button"
+                          onClick={handleCarregarRecorrencia}
+                          className="underline text-amber-900 font-semibold cursor-pointer"
+                        >
+                          {textoPedidoRecorrente(clienteSelecionado.pedidoRecorrente)} · carregar
+                        </button>
+                      ) : (
+                        <span>{textoPedidoRecorrente(clienteSelecionado.pedidoRecorrente)}</span>
+                      )}
+                    </>
+                  )}
+                </p>
 
                 {ultimoPedidoDoCliente && (
-                  <div className="flex items-center justify-between gap-2 pt-1 border-t border-blue-200/70 text-[10px]">
+                  <div className="flex items-center justify-between gap-2 pt-1 border-t border-slate-200 text-[12px]">
                     <span className="text-slate-600 truncate">
                       Último ({ultimoPedidoDoCliente.codigo}):{' '}
                       <strong>
@@ -1583,15 +1860,25 @@ export const PdvModulo: React.FC<Props> = ({
                           .join(', ')}
                       </strong>
                     </span>
-                    <button
-                      type="button"
-                      onClick={handleRepetirUltimoPedido}
-                      className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-blue-600 hover:bg-blue-700 text-white font-bold shrink-0 cursor-pointer"
-                      title="Copiar itens e pagamento do último pedido deste cliente"
-                    >
-                      <RefreshCw className="w-2.5 h-2.5" />
-                      <span>Repetir Pedido</span>
-                    </button>
+                    <span className="inline-flex items-center gap-2 shrink-0">
+                      <button
+                        type="button"
+                        onClick={handleFixarRecorrencia}
+                        className="text-slate-600 hover:text-slate-950 underline cursor-pointer"
+                        title="Guardar este pedido para o mesmo dia e horário toda semana"
+                      >
+                        Fixar semana
+                      </button>
+                      <button
+                        type="button"
+                        onClick={handleRepetirUltimoPedido}
+                        className="inline-flex items-center gap-1 px-2 py-1 rounded bg-blue-600 hover:bg-blue-700 text-white font-bold cursor-pointer"
+                        title="Copiar itens e pagamento do último pedido deste cliente"
+                      >
+                        <RefreshCw className="w-3 h-3" />
+                        <span>Repetir</span>
+                      </button>
+                    </span>
                   </div>
                 )}
               </div>
@@ -1617,8 +1904,14 @@ export const PdvModulo: React.FC<Props> = ({
                 {carrinho.length > 0 && (
                   <button
                     type="button"
-                    onClick={() => {
-                      if (confirm('Deseja limpar todos os itens do carrinho?')) {
+                    onClick={async () => {
+                      const ok = await confirmDialog({
+                        titulo: 'Limpar Carrinho?',
+                        mensagem: 'Deseja limpar todos os itens do carrinho atual?',
+                        textoConfirmar: 'Limpar Carrinho',
+                        variante: 'aviso',
+                      });
+                      if (ok) {
                         setCarrinho([]);
                       }
                     }}
@@ -1641,8 +1934,9 @@ export const PdvModulo: React.FC<Props> = ({
             ) : (
               <div className="space-y-1.5 max-h-44 overflow-y-auto pr-1">
                 {carrinho.map((item, idx) => {
+                  const temCascoItem = temVasilhames && item.produto.tipoVasilhame !== 'NENHUM';
                   const precoUnit =
-                    item.tipoVenda === 'COMPLETO' && item.produto.permiteVendaCasco
+                    temCascoItem && item.tipoVenda === 'COMPLETO' && item.produto.permiteVendaCasco
                       ? item.produto.precoCompleto
                       : item.produto.precoRecarga;
                   const itemSubtotal = precoUnit * item.quantidade;
@@ -1655,14 +1949,19 @@ export const PdvModulo: React.FC<Props> = ({
                       <div className="min-w-0 flex-1">
                         <div className="font-bold text-slate-900 truncate text-[11px]">{item.produto.nome}</div>
                         <div className="text-[10px] text-slate-500">
-                          <span
-                            className={`font-bold ${
-                              item.tipoVenda === 'COMPLETO' ? 'text-amber-700' : 'text-blue-700'
-                            }`}
-                          >
-                            {item.tipoVenda === 'COMPLETO' ? 'COMPLETO' : 'RECARGA'}
-                          </span>{' '}
-                          • {formatarMoeda(precoUnit)}
+                          {temCascoItem && (
+                            <>
+                              <span
+                                className={`font-bold ${
+                                  item.tipoVenda === 'COMPLETO' ? 'text-amber-700' : 'text-blue-700'
+                                }`}
+                              >
+                                {item.tipoVenda === 'COMPLETO' ? 'COMPLETO' : 'RECARGA'}
+                              </span>{' '}
+                              •{' '}
+                            </>
+                          )}
+                          {formatarMoeda(precoUnit)}
                         </div>
                       </div>
 
@@ -1700,111 +1999,126 @@ export const PdvModulo: React.FC<Props> = ({
             )}
 
             {/* Agendamento de Entrega */}
-            <div className="space-y-1.5 pt-1.5 border-t border-slate-300/60 text-xs">
-              <div className="flex items-center justify-between">
-                <label className="font-bold text-slate-800 text-[11px] flex items-center gap-1">
-                  <CalendarClock className="w-3.5 h-3.5 text-blue-600" />
-                  <span>Entrega:</span>
-                </label>
-                <div className="flex items-center bg-slate-200/80 p-0.5 rounded-lg border border-slate-300/70">
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setTipoEntrega('IMEDIATA');
-                      if (clienteSelecionado && (Number(taxaEntrega) || 0) === 0) {
-                        const b = bairros.find((x) => x.id === clienteSelecionado.bairroId);
-                        if (b) setTaxaEntrega(String(b.taxaEntrega ?? 0));
-                      }
-                    }}
-                    className={`px-2 py-0.5 rounded-md text-[10px] font-bold transition-all cursor-pointer ${
-                      tipoEntrega === 'IMEDIATA'
-                        ? 'bg-blue-600 text-white shadow-xs'
-                        : 'text-slate-700 hover:text-slate-950'
-                    }`}
-                  >
-                    ⚡ Imediata
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setTipoEntrega('AGENDADA');
-                      if (clienteSelecionado && (Number(taxaEntrega) || 0) === 0) {
-                        const b = bairros.find((x) => x.id === clienteSelecionado.bairroId);
-                        if (b) setTaxaEntrega(String(b.taxaEntrega ?? 0));
-                      }
-                    }}
-                    className={`px-2 py-0.5 rounded-md text-[10px] font-bold transition-all cursor-pointer ${
-                      tipoEntrega === 'AGENDADA'
-                        ? 'bg-amber-600 text-white shadow-xs'
-                        : 'text-slate-700 hover:text-slate-950'
-                    }`}
-                  >
-                    ⏰ Agendada
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setTipoEntrega('RETIRADA_BALCAO');
-                      setTaxaEntrega('0');
-                    }}
-                    className={`px-2 py-0.5 rounded-md text-[10px] font-bold transition-all cursor-pointer ${
-                      tipoEntrega === 'RETIRADA_BALCAO'
-                        ? 'bg-emerald-600 text-white shadow-xs'
-                        : 'text-slate-700 hover:text-slate-950'
-                    }`}
-                  >
-                    🏪 Balcão
-                  </button>
+            {temDelivery ? (
+              <div className="space-y-1.5 pt-1.5 border-t border-slate-300/60 text-xs">
+                <div className="flex items-center justify-between">
+                  <label className="font-bold text-slate-800 text-[11px] flex items-center gap-1">
+                    <CalendarClock className="w-3.5 h-3.5 text-blue-600" />
+                    <span>Entrega:</span>
+                  </label>
+                  <div className="flex items-center bg-slate-200/80 p-0.5 rounded-lg border border-slate-300/70">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setTipoEntrega('IMEDIATA');
+                        if (clienteSelecionado && (Number(taxaEntrega) || 0) === 0) {
+                          const b = bairros.find((x) => x.id === clienteSelecionado.bairroId);
+                          if (b) setTaxaEntrega(String(b.taxaEntrega ?? 0));
+                        }
+                      }}
+                      className={`px-2 py-0.5 rounded-md text-[10px] font-bold transition-all cursor-pointer ${
+                        tipoEntrega === 'IMEDIATA'
+                          ? 'bg-blue-600 text-white shadow-xs'
+                          : 'text-slate-700 hover:text-slate-950'
+                      }`}
+                    >
+                      ⚡ Imediata
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setTipoEntrega('AGENDADA');
+                        if (clienteSelecionado && (Number(taxaEntrega) || 0) === 0) {
+                          const b = bairros.find((x) => x.id === clienteSelecionado.bairroId);
+                          if (b) setTaxaEntrega(String(b.taxaEntrega ?? 0));
+                        }
+                      }}
+                      className={`px-2 py-0.5 rounded-md text-[10px] font-bold transition-all cursor-pointer ${
+                        tipoEntrega === 'AGENDADA'
+                          ? 'bg-amber-600 text-white shadow-xs'
+                          : 'text-slate-700 hover:text-slate-950'
+                      }`}
+                    >
+                      ⏰ Agendada
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setTipoEntrega('RETIRADA_BALCAO');
+                        setTaxaEntrega('0');
+                      }}
+                      className={`px-2 py-0.5 rounded-md text-[10px] font-bold transition-all cursor-pointer ${
+                        tipoEntrega === 'RETIRADA_BALCAO'
+                          ? 'bg-emerald-600 text-white shadow-xs'
+                          : 'text-slate-700 hover:text-slate-950'
+                      }`}
+                    >
+                      🏪 Balcão
+                    </button>
+                  </div>
                 </div>
-              </div>
 
-              {tipoEntrega === 'RETIRADA_BALCAO' ? (
+                {tipoEntrega === 'RETIRADA_BALCAO' ? (
+                  <div className="p-2 rounded-xl bg-emerald-50/90 border border-emerald-200 flex items-center justify-between text-[11px] text-emerald-900 shadow-2xs">
+                    <div className="flex items-center gap-1.5 font-medium">
+                      <Store className="w-3.5 h-3.5 text-emerald-600 shrink-0" />
+                      <span>Retirada no balcão (sem motoboy)</span>
+                    </div>
+                    <span className="font-bold text-[10px] bg-emerald-100 border border-emerald-300 px-2 py-0.2 rounded text-emerald-800">
+                      Baixa Direta
+                    </span>
+                  </div>
+                ) : tipoEntrega === 'IMEDIATA' ? (
+                  <div className="p-2 rounded-xl bg-blue-50/80 border border-blue-200 flex items-center justify-between text-[11px] text-blue-900 shadow-2xs">
+                    <div className="flex items-center gap-1.5 font-medium">
+                      <Clock className="w-3 h-3 text-blue-600 shrink-0" />
+                      <span>Despacho imediato</span>
+                    </div>
+                    <span className="font-bold text-[10px] bg-blue-100 border border-blue-200 px-2 py-0.2 rounded text-blue-800 font-mono">
+                      ~{previsao.min}-{previsao.max} min
+                    </span>
+                  </div>
+                ) : (
+                  <div className="p-2 rounded-xl bg-amber-50/80 border border-amber-200/90 space-y-1.5 text-xs shadow-2xs">
+                    <div className="grid grid-cols-2 gap-1.5">
+                      <div>
+                        <label className="block text-[10px] font-bold text-amber-900 mb-0.5">Data:</label>
+                        <input
+                          id="input-data-entrega-agendada"
+                          type="date"
+                          value={dataEntregaAgendada}
+                          onChange={(e) => setDataEntregaAgendada(e.target.value)}
+                          className="w-full px-2 py-1 rounded-lg border border-amber-300 text-xs font-bold focus:outline-none focus:ring-1 focus:ring-amber-500 bg-slate-50 focus:bg-white text-slate-900"
+                        />
+                      </div>
+                      <div>
+                        <label className="block text-[10px] font-bold text-amber-900 mb-0.5">Horário:</label>
+                        <input
+                          id="input-hora-entrega-agendada"
+                          type="time"
+                          value={horaEntregaAgendada}
+                          onChange={(e) => setHoraEntregaAgendada(e.target.value)}
+                          className="w-full px-2 py-1 rounded-lg border border-amber-300 text-xs font-bold focus:outline-none focus:ring-1 focus:ring-amber-500 bg-slate-50 focus:bg-white text-slate-900"
+                        />
+                      </div>
+                    </div>
+                    {avisoFeriado && <p className="text-[10px] font-bold text-amber-900">{avisoFeriado}</p>}
+                  </div>
+                )}
+              </div>
+            ) : (
+              <div className="pt-1.5 border-t border-slate-300/60">
                 <div className="p-2 rounded-xl bg-emerald-50/90 border border-emerald-200 flex items-center justify-between text-[11px] text-emerald-900 shadow-2xs">
-                  <div className="flex items-center gap-1.5 font-medium">
+                  <div className="flex items-center gap-1.5 font-semibold">
                     <Store className="w-3.5 h-3.5 text-emerald-600 shrink-0" />
-                    <span>Retirada no balcão (sem motoboy)</span>
+                    <span>Venda Direta no Balcão (Retirada Imediata)</span>
                   </div>
                   <span className="font-bold text-[10px] bg-emerald-100 border border-emerald-300 px-2 py-0.2 rounded text-emerald-800">
                     Baixa Direta
                   </span>
                 </div>
-              ) : tipoEntrega === 'IMEDIATA' ? (
-                <div className="p-2 rounded-xl bg-blue-50/80 border border-blue-200 flex items-center justify-between text-[11px] text-blue-900 shadow-2xs">
-                  <div className="flex items-center gap-1.5 font-medium">
-                    <Clock className="w-3 h-3 text-blue-600 shrink-0" />
-                    <span>Despacho imediato</span>
-                  </div>
-                  <span className="font-bold text-[10px] bg-blue-100 border border-blue-200 px-2 py-0.2 rounded text-blue-800 font-mono">
-                    ~{previsao.min}-{previsao.max} min
-                  </span>
-                </div>
-              ) : (
-                <div className="p-2 rounded-xl bg-amber-50/80 border border-amber-200/90 space-y-1.5 text-xs shadow-2xs">
-                  <div className="grid grid-cols-2 gap-1.5">
-                    <div>
-                      <label className="block text-[10px] font-bold text-amber-900 mb-0.5">Data:</label>
-                      <input
-                        id="input-data-entrega-agendada"
-                        type="date"
-                        value={dataEntregaAgendada}
-                        onChange={(e) => setDataEntregaAgendada(e.target.value)}
-                        className="w-full px-2 py-1 rounded-lg border border-amber-300 text-xs font-bold focus:outline-none focus:ring-1 focus:ring-amber-500 bg-slate-50 focus:bg-white text-slate-900"
-                      />
-                    </div>
-                    <div>
-                      <label className="block text-[10px] font-bold text-amber-900 mb-0.5">Horário:</label>
-                      <input
-                        id="input-hora-entrega-agendada"
-                        type="time"
-                        value={horaEntregaAgendada}
-                        onChange={(e) => setHoraEntregaAgendada(e.target.value)}
-                        className="w-full px-2 py-1 rounded-lg border border-amber-300 text-xs font-bold focus:outline-none focus:ring-1 focus:ring-amber-500 bg-slate-50 focus:bg-white text-slate-900"
-                      />
-                    </div>
-                  </div>
-                </div>
-              )}
-            </div>
+              </div>
+            )}
 
             {/* Formas de Pagamento */}
             <div className="space-y-1.5 pt-1.5 border-t border-slate-300/60 text-xs">
@@ -1928,27 +2242,22 @@ export const PdvModulo: React.FC<Props> = ({
 
             {/* Taxa de Entrega, Desconto e Observações */}
             <div className="space-y-1.5 pt-1.5 border-t border-slate-300/60">
-              <div className="flex items-center justify-between text-[11px]">
-                <span className="font-bold text-slate-700">Taxa Entrega:</span>
-                <div className="flex items-center gap-1">
-                  <input
-                    id="input-taxa-entrega"
-                    type="number"
-                    step="0.5"
-                    min="0"
-                    value={taxaEntrega}
-                    onChange={(e) => setTaxaEntrega(e.target.value)}
-                    className="w-16 px-1.5 py-0.5 rounded border border-slate-300 text-[11px] font-mono font-bold bg-slate-50 text-slate-900"
-                  />
-                  <button
-                    type="button"
-                    onClick={() => setTaxaEntrega('0')}
-                    className="px-1.5 py-0.5 rounded text-[9px] font-bold border bg-slate-100 text-slate-700 border-slate-300"
-                  >
-                    Grátis
-                  </button>
+              {temDelivery && (
+                <div className="flex items-center justify-between text-[11px]">
+                  <span className="font-bold text-slate-700">Taxa Entrega:</span>
+                  <div className="flex items-center gap-1">
+                    <input
+                      id="input-taxa-entrega"
+                      type="number"
+                      step="0.5"
+                      min="0"
+                      value={taxaEntrega}
+                      onChange={(e) => setTaxaEntrega(e.target.value)}
+                      className="w-16 px-1.5 py-0.5 rounded border border-slate-300 text-[11px] font-mono font-bold bg-slate-50 text-slate-900"
+                    />
+                  </div>
                 </div>
-              </div>
+              )}
 
               <div className="grid grid-cols-2 gap-1.5">
                 <div>
@@ -1982,66 +2291,60 @@ export const PdvModulo: React.FC<Props> = ({
                   <span>Subtotal:</span>
                   <span className="font-bold text-slate-800">{formatarMoeda(subtotal)}</span>
                 </div>
-                <div className="flex justify-between text-slate-600 text-[10px]">
-                  <span>Taxa:</span>
-                  <span className={valorTaxaEntrega === 0 ? 'text-emerald-700 font-bold' : 'text-slate-900 font-bold'}>
-                    {valorTaxaEntrega === 0 ? 'Grátis' : `+ ${formatarMoeda(valorTaxaEntrega)}`}
-                  </span>
-                </div>
+                {temDelivery && (
+                  <div className="flex justify-between text-slate-600 text-[10px]">
+                    <span>Taxa:</span>
+                    <span className={valorTaxaEntrega === 0 ? 'text-emerald-700 font-bold' : 'text-slate-900 font-bold'}>
+                      {valorTaxaEntrega === 0 ? 'Grátis' : `+ ${formatarMoeda(valorTaxaEntrega)}`}
+                    </span>
+                  </div>
+                )}
                 {valorDesconto > 0 && (
                   <div className="flex justify-between text-rose-600 text-[10px] font-bold">
                     <span>Desconto:</span>
                     <span>- {formatarMoeda(valorDesconto)}</span>
                   </div>
                 )}
-                <div className="flex justify-between items-center font-bold text-sm text-slate-900 pt-1.5 border-t border-slate-300">
-                  <span>TOTAL:</span>
-                  <span className="text-base text-blue-700 font-black">{formatarMoeda(total)}</span>
+                <div className="flex justify-between items-center font-bold text-slate-900 pt-1.5 border-t border-slate-300">
+                  <span className="text-sm">TOTAL</span>
+                  <span className="text-2xl text-slate-950 font-black tracking-tight">{formatarMoeda(total)}</span>
                 </div>
               </div>
             </div>
 
             {/* Action Buttons */}
             <div className="space-y-1.5 pt-1">
+              <label className="flex items-center gap-2 text-[12px] text-slate-700 cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={imprimirAoGravar}
+                  onChange={(e) => {
+                    setImprimirAoGravar(e.target.checked);
+                    try {
+                      localStorage.setItem('pdv-imprimir', e.target.checked ? '1' : '0');
+                    } catch {
+                      /* preferência local */
+                    }
+                  }}
+                />
+                Imprimir comanda
+              </label>
               <button
                 id="btn-finalizar-pedido"
                 disabled={salvando || !clienteSelecionado || carrinho.length === 0}
-                onClick={() => handleFinalizarPedido(false)}
-                className={`w-full flex items-center justify-center gap-1.5 py-2.5 rounded-xl ${
-                  tipoEntrega === 'RETIRADA_BALCAO'
-                    ? 'bg-emerald-600 hover:bg-emerald-700'
-                    : 'bg-blue-600 hover:bg-blue-700'
-                } disabled:opacity-50 disabled:cursor-not-allowed text-white font-extrabold text-xs transition-all shadow-xs active:scale-98 cursor-pointer`}
+                onClick={() => handleFinalizarPedido(imprimirAoGravar)}
+                className="w-full flex items-center justify-center gap-1.5 py-3 rounded-xl bg-blue-600 hover:bg-blue-700 disabled:opacity-50 disabled:cursor-not-allowed text-white font-extrabold text-sm transition-all cursor-pointer"
               >
-                <CheckCircle2 className="w-3.5 h-3.5" />
-                <span>
-                  {salvando
-                    ? 'Gravando...'
-                    : tipoEntrega === 'RETIRADA_BALCAO'
-                    ? 'Concluir Venda no Balcão'
-                    : 'Gravar Pedido (Pendente)'}
-                </span>
-              </button>
-
-              <button
-                id="btn-finalizar-e-imprimir"
-                disabled={salvando || !clienteSelecionado || carrinho.length === 0}
-                onClick={() => handleFinalizarPedido(true)}
-                className="w-full flex items-center justify-center gap-1.5 py-2 rounded-xl bg-slate-800 hover:bg-slate-900 disabled:opacity-50 disabled:cursor-not-allowed text-white font-bold text-xs transition-all shadow-xs active:scale-98 cursor-pointer"
-              >
-                <Printer className="w-3.5 h-3.5" />
-                <span>
-                  {tipoEntrega === 'RETIRADA_BALCAO'
-                    ? 'Concluir Balcão e Imprimir Recibo'
-                    : 'Gravar e Imprimir Comanda'}
-                </span>
+                <CheckCircle2 className="w-4 h-4" />
+                <span>{salvando ? 'Gravando...' : 'Gravar'}</span>
+                <span className="text-[11px] font-semibold opacity-80">Enter</span>
               </button>
             </div>
           </div>
         </div>
 
         {/* COLUNA 2: COLUNA DEDICADA DE PRODUTOS (CATÁLOGO VERTICAL) */}
-        <div className={`${exibirKanban ? 'lg:col-span-3 xl:col-span-3' : 'lg:col-span-7'} space-y-3.5`}>
+        <div className={`${kanbanAtivo ? 'lg:col-span-3 xl:col-span-3' : 'lg:col-span-7'} space-y-3.5`}>
           <div className="bg-[#eaecf0] p-3.5 rounded-2xl border border-slate-300/80 shadow-xs space-y-3">
             {/* Catalog Header */}
             <div className="flex items-center justify-between pb-1.5 border-b border-slate-300/60">
@@ -2117,7 +2420,7 @@ export const PdvModulo: React.FC<Props> = ({
             ) : (
               <div className="space-y-2 max-h-[calc(100vh-250px)] overflow-y-auto pr-1">
                 {produtosFiltrados.map((prod) => {
-                  const temCasco = prod.tipoVasilhame !== 'NENHUM';
+                  const temCasco = temVasilhames && prod.tipoVasilhame !== 'NENHUM';
 
                   return (
                     <div
@@ -2226,7 +2529,7 @@ export const PdvModulo: React.FC<Props> = ({
         </div>
 
         {/* COLUNA 3: KANBAN EM TEMPO REAL & ESTIMATIVA DE TEMPO DE ENTREGA */}
-        {exibirKanban && (
+        {kanbanAtivo && (
           <div className="lg:col-span-5 xl:col-span-5 space-y-3.5">
             {/* WIDGET ESTIMATIVA DE TEMPO DE ENTREGA */}
             <div className="p-3.5 rounded-2xl border border-amber-300 bg-amber-50/90 shadow-xs space-y-2">
@@ -2273,7 +2576,7 @@ export const PdvModulo: React.FC<Props> = ({
                 </div>
 
                 <div className="flex items-center gap-1.5">
-                  {onAbrirTurnoModal && entregadores.length > 0 && !entregadores.some((e) => Boolean(e.turnoAtivoId)) && (
+                  {temFrota && onAbrirTurnoModal && entregadores.length > 0 && !entregadores.some((e) => Boolean(e.turnoAtivoId)) && (
                     <button
                       type="button"
                       onClick={onAbrirTurnoModal}
@@ -2323,20 +2626,35 @@ export const PdvModulo: React.FC<Props> = ({
                       </button>
                     </div>
                     <div className="flex items-center gap-1">
-                      <select
-                        value={entregadorDestinoKanban}
-                        onChange={(e) => setEntregadorDestinoKanban(e.target.value)}
-                        className="flex-1 px-1.5 py-1 rounded border border-blue-300 text-[10px] font-bold bg-[#eaecf0] text-slate-800"
-                      >
-                        {entregadores.map((ent) => (
-                          <option key={ent.id} value={ent.id}>
-                            🛵 {ent.nome}
-                          </option>
-                        ))}
-                      </select>
+                      {entregadoresComTurnoAberto.length > 0 ? (
+                        <select
+                          value={entregadorDestinoKanban}
+                          onChange={(e) => setEntregadorDestinoKanban(e.target.value)}
+                          className="flex-1 px-1.5 py-1 rounded border border-blue-300 text-[10px] font-bold bg-[#eaecf0] text-slate-800"
+                        >
+                          {entregadoresComTurnoAberto.map((ent) => (
+                            <option key={ent.id} value={ent.id}>
+                              🛵 {ent.nome}
+                            </option>
+                          ))}
+                        </select>
+                      ) : (
+                        <div className="flex-1 text-[9px] text-amber-800 bg-amber-50 border border-amber-200 px-2 py-1 rounded font-semibold flex items-center justify-between gap-1">
+                          <span>Nenhum entregador c/ turno aberto</span>
+                          {onAbrirTurnoModal && (
+                            <button
+                              type="button"
+                              onClick={onAbrirTurnoModal}
+                              className="text-[9px] bg-blue-600 text-white font-bold px-1.5 py-0.5 rounded cursor-pointer hover:bg-blue-700 shrink-0"
+                            >
+                              Abrir
+                            </button>
+                          )}
+                        </div>
+                      )}
                       <button
                         type="button"
-                        disabled={despachandoKanban || !entregadorDestinoKanban}
+                        disabled={despachandoKanban || !entregadorDestinoKanban || entregadoresComTurnoAberto.length === 0}
                         onClick={() => handleDespacharKanban(false)}
                         className="px-2 py-1 rounded bg-blue-600 hover:bg-blue-700 text-white font-bold text-[10px] disabled:opacity-50"
                       >
@@ -2356,6 +2674,8 @@ export const PdvModulo: React.FC<Props> = ({
                   ) : (
                     pedidosPendentes.map((pedido) => {
                       const isSelected = pedidosSelecionadosKanban.includes(pedido.id);
+                      const naJanela = pedidoDentroDaJanela(pedido, Date.now(), minutosAntecedenciaAgenda(empresa));
+                      const atrasado = pedidoAtrasado(pedido);
 
                       return (
                         <div
@@ -2372,11 +2692,14 @@ export const PdvModulo: React.FC<Props> = ({
                                 <input
                                   type="checkbox"
                                   checked={isSelected}
-                                  onChange={() => toggleSelecionarPedidoKanban(pedido.id)}
-                                  className="w-3 h-3 rounded text-blue-600 cursor-pointer"
+                                  disabled={!naJanela}
+                                  onChange={() => naJanela && toggleSelecionarPedidoKanban(pedido.id)}
+                                  className="w-3 h-3 rounded text-blue-600 cursor-pointer disabled:opacity-40"
                                 />
                               )}
                               <span className="font-black text-slate-900 text-[11px]">{pedido.codigo}</span>
+                              {!naJanela && <span className="text-[9px] font-bold text-amber-700">aguardando horário</span>}
+                              {atrasado && <span className="text-[9px] font-bold text-rose-700">atrasado</span>}
                             </div>
                             <span className="text-[9px] text-slate-500 font-mono">
                               {formatarDataHora(pedido.criadoEm).split(' ')[1] || ''}
@@ -2915,15 +3238,6 @@ export const PdvModulo: React.FC<Props> = ({
           </div>
         </div>
       )}
-
-      {/* Modal de Importação de Produtos do ERP */}
-      <ModalImportarProdutosErp
-        aberto={modalImportarErp}
-        onFechar={() => setModalImportarErp(false)}
-        onProdutosImportados={() => {
-          if (onProdutosAtualizados) onProdutosAtualizados();
-        }}
-      />
     </div>
   );
 };

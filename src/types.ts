@@ -54,8 +54,16 @@ export interface OrdemProducao {
   dataPrevisaoEntrega?: string;
   status: StatusOrdemProducao;
   tipoOrigem: TipoOrigemOP;
+  roleId?: string;
+  roleName?: string;
+  responsibleUserId?: string;
+  responsibleUserName?: string;
+  responsibleAssignmentType?: AssignmentType;
   responsavelId?: string;
   responsavelNome?: string;
+  createdByUserId?: string;
+  executedByUserId?: string;
+  executedByUserName?: string;
   observacoes?: string;
   criadoEm: string;
   iniciadoEm?: string;
@@ -78,6 +86,96 @@ export type PerfilUsuario = 'SUPER_ADMIN' | 'ADMIN' | 'GERENTE' | 'ATENDENTE_PDV
 export type PlanoEmpresa = 'BASICO' | 'PRO' | 'ENTERPRISE';
 
 export type StatusEmpresa = 'ATIVO' | 'BLOQUEADO' | 'PENDENTE';
+
+export type MainTab =
+  | 'pdv'
+  | 'producao'
+  | 'despacho'
+  | 'acerto'
+  | 'estoque'
+  | 'vasilhames'
+  | 'gerencia'
+  | 'jornadas'
+  | 'cadastros'
+  | 'usuarios'
+  | 'plano'
+  | 'entregador';
+
+export type ModuloSistema =
+  | 'core_pdv'
+  | 'estoque'
+  | 'delivery_rotas'
+  | 'app_entregador_gps'
+  | 'acerto_financeiro'
+  | 'vasilhames'
+  | 'producao'
+  | 'frota_jornadas'
+  | 'importador_erp';
+
+export interface EmpresaModuloConfig {
+  moduloCodigo: ModuloSistema;
+  ativo: boolean;
+  origem?: 'PLANO' | 'ADDON' | 'TRIAL';
+  precoNegociado?: number;
+  validoAte?: string | null;
+}
+
+export interface ModuloTrialRegistro {
+  iniciadoEm: string;
+  validoAte: string;
+  convertidoEm?: string;
+}
+
+export interface TrialModuloResumo {
+  moduloCodigo: ModuloSistema;
+  iniciadoEm: string;
+  validoAte: string;
+  diasRestantes: number;
+}
+
+export interface QuotasEmpresa {
+  usuariosAtivos: number;
+  limiteUsuarios: number;
+  percentualUsuarios: number;
+  pedidosMesAtual: number;
+  limitePedidosMes: number;
+  percentualPedidos: number;
+}
+
+export type StatusSolicitacaoUpgrade = 'PENDENTE' | 'APROVADA' | 'RECUSADA';
+
+export interface SolicitacaoUpgrade {
+  id: string;
+  empresaId: string;
+  empresaNome: string;
+  usuarioSolicitanteId?: string;
+  usuarioSolicitanteNome?: string;
+  planoAtual: PlanoEmpresa;
+  planoDesejado?: PlanoEmpresa;
+  modulosAtuais: ModuloSistema[];
+  modulosDesejados: ModuloSistema[];
+  valorAtual: number;
+  valorEstimado: number;
+  observacao?: string;
+  contatoWhatsApp?: string;
+  status: StatusSolicitacaoUpgrade;
+  motivoDecisao?: string;
+  criadoEm: string;
+  decididoEm?: string;
+}
+
+export interface BillingEvento {
+  id: string;
+  eventId?: string;
+  empresaId?: string;
+  empresaNome?: string;
+  provedor: string;
+  tipoEvento: string;
+  status: 'PROCESSADO' | 'IGNORADO' | 'ERRO';
+  resumo: string;
+  payload?: Record<string, any>;
+  criadoEm: string;
+}
 
 export interface Empresa {
   id: string;
@@ -103,10 +201,17 @@ export interface Empresa {
   observacoes?: string;
   criadoEm: string;
   ultimoAcesso?: string;
+  modulosAtivos?: ModuloSistema[];
+  modulosConfig?: EmpresaModuloConfig[];
   configuracoes?: {
     logoUrl?: string;
     corTema?: string;
     cobrarTaxaEntregaPadrao?: number;
+    modulosTrials?: Partial<Record<ModuloSistema, ModuloTrialRegistro>>;
+    percentualCashback?: number;
+    diasBloqueioFiado?: number;
+    minutosAntecedenciaAgenda?: number;
+    bloquearDespachoAcimaCapacidade?: boolean;
   };
 }
 
@@ -124,6 +229,53 @@ export interface PermissoesUsuario {
   importarErp: boolean;
 }
 
+export type AssignmentType = 'titular' | 'interino' | 'transicao';
+
+export interface Role {
+  id: string;
+  empresaId: string;
+  name: string;
+  department?: string;
+  quantidadeVagas: number;
+  vagasOcupadas?: number;
+  vagasDisponiveis?: number;
+  permissions: Partial<PermissoesUsuario>;
+  isActive: boolean;
+  createdAt: string;
+  currentHolder?: RoleHolderResolution | null;
+  activeHolders?: RoleHolderResolution[];
+}
+
+export interface UserRoleAssignment {
+  id: string;
+  empresaId: string;
+  roleId: string;
+  userId: string;
+  userName?: string;
+  userLogin?: string;
+  userAtivo?: boolean;
+  roleName?: string;
+  roleDepartment?: string;
+  startDate: string;
+  endDate?: string | null;
+  assignmentType: AssignmentType;
+  notes?: string;
+  createdByUserId?: string;
+  createdByUserName?: string;
+  createdAt: string;
+}
+
+export interface RoleHolderResolution {
+  assignmentId: string;
+  roleId: string;
+  roleName?: string;
+  userId: string;
+  userName: string;
+  assignmentType: AssignmentType;
+  startDate: string;
+  endDate?: string | null;
+}
+
 export interface Usuario {
   id: string;
   empresaId?: string | null; // null para SUPER_ADMIN (Acesso global a todas as empresas)
@@ -138,6 +290,8 @@ export interface Usuario {
   pinAcesso?: string;
   entregadorIdVinculado?: string;
   permissoes: PermissoesUsuario;
+  activeRoles?: Role[];
+  activeAssignments?: UserRoleAssignment[];
   criadoEm: string;
   ultimoAcesso?: string;
 }
@@ -149,6 +303,21 @@ export interface BairroTaxa {
   taxaEntrega: number;
   tempoMedioMin: number;
   ativo: boolean;
+}
+
+export interface ItemPedidoRecorrente {
+  produtoId: string;
+  tipoVenda: string;
+  quantidade: number;
+}
+
+export interface PedidoRecorrente {
+  ativo: boolean;
+  diaSemana: number;
+  hora: string;
+  itens: ItemPedidoRecorrente[];
+  formaPagamento?: string;
+  trocoPara?: number;
 }
 
 export interface Cliente {
@@ -170,13 +339,21 @@ export interface Cliente {
   lat: number;
   lng: number;
   saldoDevedor: number;
+  limiteCredito?: number | null;
   totalPedidos: number;
   saldoCashback?: number;
   pontosFidelidade?: number;
   vasilhamesPendentes: {
     P13: number;
     P20L: number;
+    P45?: number;
   };
+  vasilhamesComCliente?: {
+    P13: number;
+    P20L: number;
+    P45?: number;
+  };
+  pedidoRecorrente?: PedidoRecorrente | null;
 }
 
 export interface Produto {
@@ -333,6 +510,7 @@ export interface Colaborador {
   cidade?: string;
   dataNascimento?: string;
   dataAdmissao?: string;
+  dataDemissao?: string;
   cargo: string; // Ex: 'Entregador', 'Motorista', 'Atendente'
   usuarioIdVinculado?: string; // ID da conta de Usuario do sistema
   veiculoIdAtual?: string;
@@ -348,6 +526,9 @@ export interface Entregador {
   telefone: string;
   veiculo: string; // 'Moto 01 (Honda Fan)', 'Carro 01 (Fiorino)'
   placa: string;
+  capacidadeP13?: number;
+  capacidadeP20l?: number;
+  capacidadeP45?: number;
   status: StatusEntregador;
   pedidosAtivosCount: number;
   bateriaNivel: number;

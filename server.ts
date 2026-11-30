@@ -20,6 +20,7 @@ import {
   INITIAL_VEICULOS,
 } from './src/data/initialData.js';
 import { SQL_SCHEMA_POSTGRESQL, SQL_TRIGGER_ESTOQUE } from './src/data/schemaSql.js';
+import { encontrarColaboradorDoEntregador } from './src/lib/vinculoRh.js';
 import {
   BairroTaxa,
   Cliente,
@@ -50,7 +51,47 @@ import {
   StatusOrdemProducao,
   TipoOrigemOP,
   TipoItemProduto,
+  ModuloSistema,
+  PermissoesUsuario,
+  PlanoEmpresa,
+  BillingEvento,
+  QuotasEmpresa,
+  SolicitacaoUpgrade,
+  AssignmentType,
+  Role,
+  UserRoleAssignment,
+  RoleHolderResolution,
 } from './src/types.js';
+import {
+  CATALOGO_MODULOS,
+  DIAS_TRIAL_PADRAO,
+  PLANOS_PRESETS,
+  VALOR_BASE_CORE,
+  calcularValorSugeridoModulos,
+  empresaPossuiModulo,
+  normalizarModulosComDependencias,
+  obterModuloCatalogo,
+  obterModulosContratadosPermanentes,
+  obterTrialsAtivosEmpresa,
+  obterTrialsExpiradosEmpresa,
+  removerModuloComDependentes,
+  resolverModulosAtivosEmpresa,
+} from './src/config/modulesCatalog.js';
+import {
+  avaliarNovoFiado,
+  calcularCashback,
+  cargaDeItens,
+  diasBloqueioFiado,
+  diasDividaFiado,
+  empresaPodeVender,
+  excessoDeCapacidade,
+  minutosAntecedenciaAgenda,
+  normalizarPedidoRecorrente,
+  pedidoDentroDaJanela,
+  somarCarga,
+  unificarSaldoCasco,
+  valorFiadoDePagamentos,
+} from './src/lib/operacaoRegras.js';
 
 // In-Memory Relational Store
 let empresas: Empresa[] = [...INITIAL_EMPRESAS];
@@ -64,6 +105,8 @@ let turnos: TurnoEntregador[] = [...INITIAL_TURNOS];
 let usuarios: Usuario[] = [...INITIAL_USUARIOS];
 let pedidos: Pedido[] = [...INITIAL_PEDIDOS];
 let fechamentos: FechamentoCaixaEntregador[] = [];
+let solicitacoesUpgrade: SolicitacaoUpgrade[] = [];
+let billingEventos: BillingEvento[] = [];
 let recebimentosFiado: Array<{
   id: string;
   empresaId: string;
@@ -79,6 +122,70 @@ let recebimentosFiado: Array<{
 let produtosEstruturas: ItemEstruturaProduto[] = [];
 let ordensProducao: OrdemProducao[] = [];
 let ordensProducaoInsumos: InsumoOrdemProducao[] = [];
+let roles: Role[] = [];
+let userRoleAssignments: UserRoleAssignment[] = [];
+
+function inferirDepartamentoPorPerfil(perfil: string): string {
+  switch (perfil) {
+    case 'ADMIN':
+      return 'Diretoria';
+    case 'GERENTE':
+      return 'Operações';
+    case 'ATENDENTE_PDV':
+      return 'Comercial / PDV';
+    case 'ENTREGADOR':
+      return 'Logística';
+    default:
+      return 'Geral';
+  }
+}
+
+function inicializarCargosEmMemoria() {
+  if (roles.length > 0) return;
+  const roleMap = new Map<string, Role>();
+
+  for (const u of usuarios) {
+    if (!u.empresaId) continue;
+    const roleName = (u.cargo || '').trim() || u.perfil;
+    const key = `${u.empresaId}:${roleName.toLowerCase()}`;
+    let role = roleMap.get(key);
+    if (!role) {
+      role = {
+        id: `role_init_${roleMap.size + 1}`,
+        empresaId: u.empresaId,
+        name: roleName,
+        department: inferirDepartamentoPorPerfil(u.perfil),
+        quantidadeVagas: 0,
+        permissions: { ...(u.permissoes || {}) },
+        isActive: true,
+        createdAt: u.criadoEm || new Date().toISOString(),
+      };
+      roleMap.set(key, role);
+      roles.push(role);
+    }
+
+    if (u.ativo) {
+      role.quantidadeVagas += 1;
+      userRoleAssignments.push({
+        id: `ura_init_${userRoleAssignments.length + 1}`,
+        empresaId: u.empresaId,
+        roleId: role.id,
+        userId: u.id,
+        startDate: u.criadoEm || new Date().toISOString(),
+        endDate: null,
+        assignmentType: 'titular',
+        notes: 'Vínculo inicial automático',
+        createdAt: new Date().toISOString(),
+      });
+    }
+  }
+
+  for (const r of roles) {
+    if (r.quantidadeVagas < 1) r.quantidadeVagas = 1;
+  }
+}
+
+inicializarCargosEmMemoria();
 
 // Histórico de Localizações GPS / Telemetria dos Entregadores
 const agoraTimestamp = Date.now();
@@ -756,6 +863,106 @@ function verificarTokenJwt(token: string): JwtTokenPayload | null {
   }
 }
 
+// --------------------------------------------------------------------------
+// HASH DE SENHAS (SCRYPT), NORMALIZAÇÃO DE PIN & HELPERS RBAC
+// --------------------------------------------------------------------------
+function hashSenha(plain: string): string {
+  const clean = String(plain || '').trim();
+  if (!clean) return '';
+  if (clean.startsWith('scrypt$')) return clean;
+  const salt = crypto.randomBytes(16).toString('hex');
+  const derived = crypto.scryptSync(clean, salt, 64).toString('hex');
+  return `scrypt$${salt}$${derived}`;
+}
+
+function verificarSenha(plain: string, stored?: string): boolean {
+  const cleanPlain = String(plain || '').trim();
+  const cleanStored = String(stored || '').trim();
+  if (!cleanPlain || !cleanStored) return false;
+
+  if (cleanStored.startsWith('scrypt$')) {
+    const parts = cleanStored.split('$');
+    if (parts.length !== 3) return false;
+    const [, salt, hashHex] = parts;
+    try {
+      const derived = crypto.scryptSync(cleanPlain, salt, 64);
+      const expected = Buffer.from(hashHex, 'hex');
+      if (derived.length !== expected.length) return false;
+      return crypto.timingSafeEqual(derived, expected);
+    } catch {
+      return false;
+    }
+  }
+
+  // Compatibilidade retroativa com senhas legadas em texto puro no banco/seed
+  return cleanStored === cleanPlain;
+}
+
+function normalizarPinAcesso(pinRaw?: string, fallback = ''): string {
+  const base = String(pinRaw ?? fallback).trim();
+  if (!base || base === '••••') return String(fallback || '').trim().slice(0, 10);
+  return base.slice(0, 10);
+}
+
+function canManageUsers(req: any): boolean {
+  return Boolean(
+    req.isSuperAdmin ||
+      req.user?.perfil === 'ADMIN' ||
+      req.user?.permissoes?.gerenciarUsuarios
+  );
+}
+
+function validarLimiteUsuariosAtivos(targetEmpresaId?: string | null): string | null {
+  if (!targetEmpresaId) return null;
+  const emp = empresas.find((e) => e.id === targetEmpresaId);
+  if (emp && emp.limiteUsuarios > 0) {
+    const ativosCount = usuarios.filter(
+      (u) => u.empresaId === targetEmpresaId && u.ativo && u.perfil !== 'SUPER_ADMIN'
+    ).length;
+    if (ativosCount >= emp.limiteUsuarios) {
+      return `Limite de usuários ativos do plano (${emp.limiteUsuarios}) atingido para esta empresa.`;
+    }
+  }
+  return null;
+}
+
+async function syncSupabaseAuthUser(
+  email?: string,
+  plainPassword?: string,
+  metadata?: Record<string, any>
+) {
+  const cleanEmail = String(email || '').trim().toLowerCase();
+  const cleanPass = String(plainPassword || '').trim();
+  if (!cleanEmail || !cleanEmail.includes('@') || cleanPass.length < 6) return;
+
+  try {
+    const supabase = getSupabase();
+    const authAdmin = (supabase?.auth as any)?.admin;
+    if (!authAdmin) return;
+
+    const { data: listData } = await authAdmin.listUsers?.({ page: 1, perPage: 1000 });
+    const existing = listData?.users?.find(
+      (au: any) => String(au.email || '').toLowerCase() === cleanEmail
+    );
+
+    if (existing) {
+      await authAdmin.updateUserById?.(existing.id, {
+        password: cleanPass,
+        user_metadata: metadata ? { ...(existing.user_metadata || {}), ...metadata } : existing.user_metadata,
+      });
+    } else {
+      await authAdmin.createUser?.({
+        email: cleanEmail,
+        password: cleanPass,
+        email_confirm: true,
+        user_metadata: metadata || {},
+      });
+    }
+  } catch (err: any) {
+    console.warn('[Supabase Auth Sync] Aviso:', err?.message || err);
+  }
+}
+
 function getTargetEmpresaId(req: any): string | null {
   // Se a requisição foi autenticada pelo authMiddleware:
   // Se for SUPER_ADMIN, permite alternar o contexto de visualização entre empresas
@@ -781,67 +988,356 @@ function getTargetEmpresaId(req: any): string | null {
   return val ? String(val).trim() : null;
 }
 
-function authMiddleware(req: any, res: express.Response, next: express.NextFunction) {
-  const path = req.path || '';
-  const originalUrl = req.originalUrl || '';
+function belongsToTenant(
+  entityEmpresaId: string | null | undefined,
+  targetEmpresaId: string | null | undefined
+): boolean {
+  if (!targetEmpresaId) return true;
+  return (entityEmpresaId || 'emp1') === targetEmpresaId;
+}
 
-  // Rotas públicas que não requerem token
-  const isPublic =
-    path === '/auth/login' || originalUrl.includes('/api/auth/login') ||
-    path === '/auth/esqueci-senha' || originalUrl.includes('/api/auth/esqueci-senha') ||
-    path === '/health' || originalUrl.includes('/api/health') ||
-    path === '/status/supabase' || originalUrl.includes('/api/status/supabase') ||
-    path === '/push/vapid-public-key' || originalUrl.includes('/api/push/vapid-public-key') ||
-    path === '/schema/sql' || originalUrl.includes('/api/schema/sql') ||
-    path.startsWith('/consulta/') || originalUrl.includes('/api/consulta/');
+async function authMiddleware(req: any, res: express.Response, next: express.NextFunction) {
+  try {
+    const normalizedPath = (req.path || '').replace(/\/+$/, '') || '/';
 
-  if (isPublic) {
-    return next();
+    // Rotas públicas que não requerem token (comparação estrita de path para evitar bypass via query/URL)
+    const isPublic =
+      normalizedPath === '/auth/login' ||
+      normalizedPath === '/auth/esqueci-senha' ||
+      normalizedPath === '/health' ||
+      normalizedPath === '/status/supabase' ||
+      normalizedPath === '/push/vapid-public-key' ||
+      normalizedPath === '/schema/sql' ||
+      normalizedPath === '/billing/webhook' ||
+      normalizedPath.startsWith('/consulta/');
+
+    if (isPublic) {
+      return next();
+    }
+
+    const authHeader = req.headers ? (req.headers['authorization'] as string) : null;
+    let token: string | null = null;
+    if (authHeader && authHeader.startsWith('Bearer ')) {
+      token = authHeader.substring(7).trim();
+    }
+    if (!token && req.headers && req.headers['x-auth-token']) {
+      token = String(req.headers['x-auth-token']).trim();
+    }
+    if (!token && req.query && req.query.token) {
+      token = String(req.query.token).trim();
+    }
+
+    if (!token) {
+      return res.status(401).json({ error: 'Acesso não autorizado. Token de autenticação ausente.' });
+    }
+
+    const payload = verificarTokenJwt(token);
+    if (!payload) {
+      return res.status(401).json({ error: 'Token de autenticação inválido ou expirado.' });
+    }
+
+    let user = usuarios.find((u) => u.id === payload.userId && u.ativo);
+    if (!user) {
+      await getFreshUsuarios();
+      user = usuarios.find((u) => u.id === payload.userId && u.ativo);
+    }
+    if (!user) {
+      return res.status(401).json({ error: 'Usuário associado à sessão não encontrado ou inativo.' });
+    }
+
+    req.user = user;
+    req.userPayload = payload;
+    req.isSuperAdmin = user.perfil === 'SUPER_ADMIN';
+    req.activeAssignments = getUserActiveAssignments(user.id, user.empresaId || undefined);
+    req.activeRoles = getUserActiveRoles(user.id, user.empresaId || undefined);
+    req.effectivePermissions = resolveEffectivePermissions(user);
+
+    // Isolamento Multi-tenant estrito:
+    // SUPER_ADMIN pode escolher a empresa alvo; demais usuários são estritamente restritos ao seu empresaId
+    if (req.isSuperAdmin) {
+      const requestedTenant = req.headers ? (req.headers['x-empresa-id'] as string) : null;
+      req.empresaId = requestedTenant ? requestedTenant.trim() : (user.empresaId || undefined);
+    } else {
+      req.empresaId = user.empresaId || 'emp1';
+      let emp = empresas.find((e) => e.id === req.empresaId);
+      if (!emp) {
+        await getFreshEmpresas();
+        emp = empresas.find((e) => e.id === req.empresaId);
+      }
+      if (emp && (emp.status === 'BLOQUEADO' || emp.status === 'PENDENTE')) {
+        return res.status(403).json({
+          error:
+            emp.status === 'PENDENTE'
+              ? 'O cadastro desta empresa ainda está pendente de liberação.'
+              : 'O acesso desta empresa está temporariamente bloqueado. Entre em contato com o suporte.',
+        });
+      }
+    }
+
+    next();
+  } catch (err) {
+    next(err);
   }
+}
 
-  const authHeader = req.headers ? (req.headers['authorization'] as string) : null;
-  let token: string | null = null;
-  if (authHeader && authHeader.startsWith('Bearer ')) {
-    token = authHeader.substring(7).trim();
-  }
-  if (!token && req.headers && req.headers['x-auth-token']) {
-    token = String(req.headers['x-auth-token']).trim();
-  }
-  if (!token && req.query && req.query.token) {
-    token = String(req.query.token).trim();
-  }
+function requireModule(modulo: ModuloSistema) {
+  return async (req: any, res: express.Response, next: express.NextFunction) => {
+    try {
+      if (modulo === 'core_pdv' || req.isSuperAdmin) return next();
+      const empId = getTargetEmpresaId(req);
+      if (!empId) return next();
+      let emp = empresas.find((e) => e.id === empId);
+      if (!emp) {
+        await getFreshEmpresas();
+        emp = empresas.find((e) => e.id === empId);
+      }
+      if (!empresaPossuiModulo(emp, modulo)) {
+        return res.status(403).json({
+          error: `O módulo "${modulo}" não está habilitado no plano desta empresa.`,
+          codigoErro: 'MODULO_NAO_CONTRATADO',
+          modulo,
+        });
+      }
+      next();
+    } catch (err) {
+      next(err);
+    }
+  };
+}
 
-  if (!token) {
-    return res.status(401).json({ error: 'Acesso não autorizado. Token de autenticação ausente.' });
+function requirePermission(...perms: Array<keyof PermissoesUsuario>) {
+  return (req: any, res: express.Response, next: express.NextFunction) => {
+    if (req.isSuperAdmin || req.user?.perfil === 'ADMIN') return next();
+    const userPerms = req.effectivePermissions || resolveEffectivePermissions(req.user);
+    const allowed = perms.some((p) => Boolean(userPerms[p]));
+    if (!allowed) {
+      return res.status(403).json({
+        error: 'Você não possui permissão para executar esta operação.',
+        codigoErro: 'PERMISSAO_NEGADA',
+        permissoesRequeridas: perms,
+      });
+    }
+    next();
+  };
+}
+
+async function sincronizarEmpresaModulosSupabase(
+  empresaId: string,
+  modulos: ModuloSistema[],
+  origem: 'PLANO' | 'ADDON' | 'TRIAL' = 'PLANO',
+  empresaRef?: Empresa | null
+) {
+  try {
+    const supabase = getSupabase();
+    if (!supabase) return;
+    const ativosSet = new Set(modulos);
+    const trialsMap = new Map(obterTrialsAtivosEmpresa(empresaRef).map((t) => [t.moduloCodigo, t]));
+    const agoraIso = new Date().toISOString();
+    const rows = CATALOGO_MODULOS.map((m) => {
+      const trial = trialsMap.get(m.codigo);
+      const emTrial = !ativosSet.has(m.codigo) && Boolean(trial);
+      return {
+        id: `${empresaId}_${m.codigo}`,
+        empresa_id: empresaId,
+        modulo_codigo: m.codigo,
+        ativo: ativosSet.has(m.codigo) || emTrial,
+        origem: emTrial ? 'TRIAL' : origem,
+        preco_negociado: m.precoMensalSugerido,
+        valido_ate: emTrial && trial ? trial.validoAte : null,
+        atualizado_em: agoraIso,
+      };
+    });
+    await supabase.from('empresa_modulos').upsert(rows);
+  } catch {
+    // Tabela empresa_modulos opcional caso a migração SQL da Etapa 2 ainda não tenha sido aplicada
   }
+}
 
-  const payload = verificarTokenJwt(token);
-  if (!payload) {
-    return res.status(401).json({ error: 'Token de autenticação inválido ou expirado.' });
+function calcularQuotasEmpresa(emp: Empresa): QuotasEmpresa {
+  const usuariosAtivos = usuarios.filter(
+    (u) => u.empresaId === emp.id && u.ativo && u.perfil !== 'SUPER_ADMIN'
+  ).length;
+  const limiteUsuarios = Math.max(1, Number(emp.limiteUsuarios) || 1);
+  const agora = new Date();
+  const inicioMes = new Date(agora.getFullYear(), agora.getMonth(), 1);
+  const pedidosMesAtual = pedidos.filter((p) => {
+    if ((p.empresaId || 'emp1') !== emp.id || p.status === 'CANCELADO') return false;
+    const dt = new Date(p.criadoEm);
+    return !Number.isNaN(dt.getTime()) && dt >= inicioMes;
+  }).length;
+  const limitePedidosMes = Math.max(1, Number(emp.limitePedidosMes) || 1);
+
+  return {
+    usuariosAtivos,
+    limiteUsuarios,
+    percentualUsuarios: Math.min(100, Math.round((usuariosAtivos / limiteUsuarios) * 100)),
+    pedidosMesAtual,
+    limitePedidosMes,
+    percentualPedidos: Math.min(100, Math.round((pedidosMesAtual / limitePedidosMes) * 100)),
+  };
+}
+
+async function persistirSolicitacaoUpgradeSupabase(sol: SolicitacaoUpgrade) {
+  try {
+    const supabase = getSupabase();
+    if (!supabase) return;
+    await supabase.from('solicitacoes_upgrade').upsert([
+      {
+        id: sol.id,
+        empresa_id: sol.empresaId,
+        empresa_nome: sol.empresaNome,
+        usuario_solicitante_id: sol.usuarioSolicitanteId || null,
+        usuario_solicitante_nome: sol.usuarioSolicitanteNome || null,
+        plano_atual: sol.planoAtual,
+        plano_desejado: sol.planoDesejado || null,
+        modulos_atuais: sol.modulosAtuais,
+        modulos_desejados: sol.modulosDesejados,
+        valor_atual: sol.valorAtual,
+        valor_estimado: sol.valorEstimado,
+        observacao: sol.observacao || null,
+        contato_whatsapp: sol.contatoWhatsApp || null,
+        status: sol.status,
+        motivo_decisao: sol.motivoDecisao || null,
+        criado_em: sol.criadoEm,
+        decidido_em: sol.decididoEm || null,
+      },
+    ]);
+  } catch {
+    // Tabela opcional caso a migração SQL da Etapa 4 ainda não tenha sido aplicada
   }
+}
 
-  const user = usuarios.find((u) => u.id === payload.userId && u.ativo);
-  if (!user) {
-    return res.status(401).json({ error: 'Usuário associado à sessão não encontrado ou inativo.' });
+async function registrarBillingEvento(
+  ev: Omit<BillingEvento, 'id' | 'criadoEm'> & { id?: string; criadoEm?: string }
+): Promise<BillingEvento> {
+  const completo: BillingEvento = {
+    id: ev.id || `bil_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+    criadoEm: ev.criadoEm || new Date().toISOString(),
+    ...ev,
+  };
+  billingEventos = [completo, ...billingEventos].slice(0, 300);
+
+  try {
+    const supabase = getSupabase();
+    if (supabase) {
+      await supabase.from('billing_eventos').upsert([
+        {
+          id: completo.id,
+          event_id: completo.eventId || null,
+          empresa_id: completo.empresaId || null,
+          empresa_nome: completo.empresaNome || null,
+          provedor: completo.provedor,
+          tipo_evento: completo.tipoEvento,
+          status: completo.status,
+          resumo: completo.resumo,
+          payload: completo.payload || null,
+          criado_em: completo.criadoEm,
+        },
+      ]);
+    }
+  } catch {
+    // Tabela opcional caso a migração SQL da Etapa 4 ainda não tenha sido aplicada
   }
+  return completo;
+}
 
-  req.user = user;
-  req.userPayload = payload;
-  req.isSuperAdmin = user.perfil === 'SUPER_ADMIN';
+let comercializacaoCarregada = false;
+async function carregarComercializacaoSupabase(force = false) {
+  if (comercializacaoCarregada && !force) return;
+  try {
+    const supabase = getSupabase();
+    if (!supabase) return;
 
-  // Isolamento Multi-tenant estrito:
-  // SUPER_ADMIN pode escolher a empresa alvo; demais usuários são estritamente restritos ao seu empresaId
-  if (req.isSuperAdmin) {
-    const requestedTenant = req.headers ? (req.headers['x-empresa-id'] as string) : null;
-    req.empresaId = requestedTenant ? requestedTenant.trim() : (user.empresaId || undefined);
-  } else {
-    req.empresaId = user.empresaId || 'emp1';
+    const { data: sols, error: solErr } = await supabase
+      .from('solicitacoes_upgrade')
+      .select('*')
+      .order('criado_em', { ascending: false })
+      .limit(100);
+    if (!solErr && Array.isArray(sols)) {
+      const mappedSols: SolicitacaoUpgrade[] = sols.map((r: any) => ({
+        id: r.id,
+        empresaId: r.empresa_id,
+        empresaNome: r.empresa_nome || '',
+        usuarioSolicitanteId: r.usuario_solicitante_id || undefined,
+        usuarioSolicitanteNome: r.usuario_solicitante_nome || undefined,
+        planoAtual: r.plano_atual || 'PRO',
+        planoDesejado: r.plano_desejado || undefined,
+        modulosAtuais: Array.isArray(r.modulos_atuais) ? r.modulos_atuais : [],
+        modulosDesejados: Array.isArray(r.modulos_desejados) ? r.modulos_desejados : [],
+        valorAtual: Number(r.valor_atual ?? 0),
+        valorEstimado: Number(r.valor_estimado ?? 0),
+        observacao: r.observacao || undefined,
+        contatoWhatsApp: r.contato_whatsapp || undefined,
+        status: r.status || 'PENDENTE',
+        motivoDecisao: r.motivo_decisao || undefined,
+        criadoEm: r.criado_em || new Date().toISOString(),
+        decididoEm: r.decidido_em || undefined,
+      }));
+      const ids = new Set(mappedSols.map((s) => s.id));
+      solicitacoesUpgrade = [...mappedSols, ...solicitacoesUpgrade.filter((s) => !ids.has(s.id))];
+    }
+
+    const { data: evs, error: evErr } = await supabase
+      .from('billing_eventos')
+      .select('*')
+      .order('criado_em', { ascending: false })
+      .limit(150);
+    if (!evErr && Array.isArray(evs)) {
+      const mappedEvs: BillingEvento[] = evs.map((r: any) => ({
+        id: r.id,
+        eventId: r.event_id || undefined,
+        empresaId: r.empresa_id || undefined,
+        empresaNome: r.empresa_nome || undefined,
+        provedor: r.provedor || 'SISTEMA',
+        tipoEvento: r.tipo_evento || 'EVENTO',
+        status: r.status || 'PROCESSADO',
+        resumo: r.resumo || '',
+        payload: r.payload || undefined,
+        criadoEm: r.criado_em || new Date().toISOString(),
+      }));
+      const ids = new Set(mappedEvs.map((e) => e.id));
+      billingEventos = [...mappedEvs, ...billingEventos.filter((e) => !ids.has(e.id))].slice(0, 300);
+    }
+
+    comercializacaoCarregada = true;
+  } catch {
+    // Tabelas da Etapa 4 ainda não criadas no Supabase — segue normalmente em memória
   }
+}
 
-  next();
+function validarAssinaturaBillingWebhook(req: express.Request): { ok: true } | { ok: false; status: number; error: string } {
+  const configuredSecret = (process.env.BILLING_WEBHOOK_SECRET || '').trim();
+  if (!configuredSecret) {
+    return {
+      ok: false,
+      status: 503,
+      error: 'BILLING_WEBHOOK_SECRET não configurado no servidor (endpoint desativado por segurança).',
+    };
+  }
+  const providedRaw =
+    req.headers['x-billing-secret'] ||
+    req.headers['asaas-access-token'] ||
+    req.headers['x-webhook-secret'] ||
+    '';
+  const provided = String(Array.isArray(providedRaw) ? providedRaw[0] : providedRaw).trim();
+  if (!provided) {
+    return { ok: false, status: 401, error: 'Cabeçalho de autenticação do webhook ausente.' };
+  }
+  const bufExpected = Buffer.from(configuredSecret, 'utf8');
+  const bufProvided = Buffer.from(provided, 'utf8');
+  if (bufExpected.length !== bufProvided.length || !crypto.timingSafeEqual(bufExpected, bufProvided)) {
+    return { ok: false, status: 401, error: 'Segredo do webhook inválido.' };
+  }
+  return { ok: true };
 }
 
 function mapEmpresaFromDb(r: any): Empresa {
+  const rawModulos = Array.isArray(r.modulos_ativos)
+    ? normalizarModulosComDependencias(r.modulos_ativos)
+    : Array.isArray(r.modulosAtivos)
+    ? normalizarModulosComDependencias(r.modulosAtivos)
+    : undefined;
+
   return {
     id: r.id,
     razaoSocial: r.razao_social || r.razaoSocial || r.nome_fantasia || '',
@@ -866,6 +1362,7 @@ function mapEmpresaFromDb(r: any): Empresa {
     observacoes: r.observacoes || '',
     criadoEm: r.criado_em || r.criadoEm || new Date().toISOString(),
     ultimoAcesso: r.ultimo_acesso || r.ultimoAcesso || new Date().toISOString(),
+    modulosAtivos: rawModulos,
     configuracoes: r.configuracoes || {},
   };
 }
@@ -979,9 +1476,81 @@ function mapClienteFromDb(r: any): Cliente {
     lat: Number(r.lat ?? -23.55052),
     lng: Number(r.lng ?? -46.633308),
     saldoDevedor: Number(r.saldo_devedor ?? r.saldoDevedor ?? 0),
+    limiteCredito:
+      r.limite_credito === null || r.limite_credito === undefined
+        ? r.limiteCredito === null || r.limiteCredito === undefined
+          ? null
+          : Number(r.limiteCredito)
+        : Number(r.limite_credito),
     totalPedidos: Number(r.total_pedidos ?? r.totalPedidos ?? 0),
-    vasilhamesPendentes: r.vasilhames_com_cliente || r.vasilhamesPendentes || { P13: 0, P20L: 0 },
+    saldoCashback: Number(r.saldo_cashback ?? r.saldoCashback ?? 0),
+    pontosFidelidade: Number(r.pontos_fidelidade ?? r.pontosFidelidade ?? 0),
+    vasilhamesPendentes: unificarSaldoCasco(r.vasilhames_com_cliente || r.vasilhamesComCliente, r.vasilhames_pendentes || r.vasilhamesPendentes),
+    vasilhamesComCliente: unificarSaldoCasco(r.vasilhames_com_cliente || r.vasilhamesComCliente, r.vasilhames_pendentes || r.vasilhamesPendentes),
+    pedidoRecorrente: normalizarPedidoRecorrente(r.pedido_recorrente || r.pedidoRecorrente),
   };
+}
+
+function espelharSaldoCasco(cli: Cliente) {
+  const saldo = unificarSaldoCasco(cli.vasilhamesComCliente, cli.vasilhamesPendentes);
+  cli.vasilhamesPendentes = saldo;
+  cli.vasilhamesComCliente = saldo;
+  return saldo;
+}
+
+function persistirFinanceiroCliente(cli: Cliente) {
+  const saldo = espelharSaldoCasco(cli);
+  const supabase = getSupabase();
+  if (!supabase) return;
+  const patch: Record<string, unknown> = {
+    saldo_devedor: cli.saldoDevedor || 0,
+    saldo_cashback: cli.saldoCashback || 0,
+    pontos_fidelidade: cli.pontosFidelidade || 0,
+    vasilhames_pendentes: saldo,
+    vasilhames_com_cliente: saldo,
+  };
+  if (cli.limiteCredito !== undefined) patch.limite_credito = cli.limiteCredito;
+  supabase
+    .from('clientes')
+    .update(patch)
+    .eq('id', cli.id)
+    .then(({ error }) => {
+      if (error && /limite_credito/i.test(error.message || '')) {
+        delete patch.limite_credito;
+        supabase.from('clientes').update(patch).eq('id', cli.id).then();
+      }
+    });
+}
+
+function aplicarCashbackNoPedido(pedido: Pedido) {
+  if ((pedido.cashbackGanho && pedido.cashbackGanho > 0) || (pedido.observacoes || '').includes('[CASHBACK')) return;
+  const emp = empresas.find((e) => e.id === (pedido.empresaId || 'emp1'));
+  const valor = calcularCashback(pedido.total, emp?.configuracoes?.percentualCashback);
+  if (valor <= 0) return;
+  pedido.cashbackGanho = valor;
+  pedido.observacoes = `${pedido.observacoes || ''} [CASHBACK R$ ${valor.toFixed(2)}]`.trim();
+  const cli = clientes.find((c) => c.id === pedido.clienteId && belongsToTenant(c.empresaId, pedido.empresaId));
+  if (!cli) return;
+  cli.saldoCashback = Number(((cli.saldoCashback || 0) + valor).toFixed(2));
+  cli.pontosFidelidade = (cli.pontosFidelidade || 0) + Math.max(1, Math.round(valor));
+  if (pedido.cliente) {
+    pedido.cliente.saldoCashback = cli.saldoCashback;
+    pedido.cliente.pontosFidelidade = cli.pontosFidelidade;
+  }
+  persistirFinanceiroCliente(cli);
+}
+
+function motivoRecusaFiado(empId: string | undefined, cliente: Cliente, valorNovo: number): string | null {
+  if (valorNovo <= 0.009) return null;
+  const emp = empresas.find((e) => e.id === (empId || cliente.empresaId || 'emp1'));
+  const dias = diasDividaFiado(pedidos, cliente.id, Number(cliente.saldoDevedor || 0));
+  return avaliarNovoFiado({
+    saldoAtual: Number(cliente.saldoDevedor || 0),
+    limiteCredito: cliente.limiteCredito,
+    valorNovo,
+    diasEmAberto: dias,
+    diasBloqueio: diasBloqueioFiado(emp),
+  });
 }
 
 function mapEntregadorFromDb(r: any): Entregador {
@@ -992,6 +1561,9 @@ function mapEntregadorFromDb(r: any): Entregador {
     telefone: r.telefone || '',
     veiculo: r.veiculo || 'Moto',
     placa: r.placa || 'ABC-1234',
+    capacidadeP13: r.capacidade_p13 != null ? Number(r.capacidade_p13) : r.capacidadeP13 != null ? Number(r.capacidadeP13) : undefined,
+    capacidadeP20l: r.capacidade_p20l != null ? Number(r.capacidade_p20l) : r.capacidadeP20l != null ? Number(r.capacidadeP20l) : undefined,
+    capacidadeP45: r.capacidade_p45 != null ? Number(r.capacidade_p45) : r.capacidadeP45 != null ? Number(r.capacidadeP45) : undefined,
     status: r.status || 'DISPONIVEL',
     pedidosAtivosCount: Number(r.pedidos_ativos_count ?? r.pedidosAtivosCount ?? 0),
     bateriaNivel: Number(r.bateria ?? r.bateriaNivel ?? 100),
@@ -1022,6 +1594,8 @@ function mapEntregadorToDb(e: Partial<Entregador>) {
   if (e.telefone !== undefined) obj.telefone = e.telefone;
   if (e.veiculo !== undefined) obj.veiculo = e.veiculo;
   if (e.placa !== undefined) obj.placa = e.placa;
+  if (e.capacidadeP13 !== undefined) obj.capacidade_p13 = e.capacidadeP13;
+  if (e.capacidadeP20l !== undefined) obj.capacidade_p20l = e.capacidadeP20l;
   if (e.status !== undefined) obj.status = e.status;
   if (e.pedidosAtivosCount !== undefined) obj.pedidos_ativos_count = e.pedidosAtivosCount;
   if (e.bateriaNivel !== undefined) obj.bateria = e.bateriaNivel;
@@ -1087,7 +1661,9 @@ function mapPedidoFromDb(r: any): Pedido {
           id: it.id,
           pedidoId: it.pedido_id || r.id,
           produtoId: it.produto_id,
-          produtoNome: it.nome_produto || it.produto_nome || 'Produto',
+          nomeProduto: it.nome_produto || it.produto_nome || 'Produto',
+          categoria: it.categoria || 'OUTROS',
+          tipoVasilhame: it.tipo_vasilhame || 'NENHUM',
           quantidade: Number(it.quantidade || 1),
           tipoVenda: it.tipo_venda || 'RECARGA',
           precoUnitario: Number(it.preco_unitario || 0),
@@ -1102,10 +1678,16 @@ function mapPedidoFromDb(r: any): Pedido {
     desconto: Number(r.desconto || 0),
     total: Number(r.total || 0),
     formaPagamentoPrevista: r.forma_pagamento_prevista || r.formaPagamentoPrevista || 'PIX',
+    pagamentosPrevistos: r.pagamentos_previstos || r.pagamentosPrevistos,
     trocoPara: r.troco_para ?? r.trocoPara,
     formaPagamentoRealizada: r.forma_pagamento_realizada || r.formaPagamentoRealizada,
+    pagamentosRealizados: r.pagamentos_realizados || r.pagamentosRealizados,
     valorRecebido: r.valor_recebido ?? r.valorRecebido,
     observacoes: r.observacoes || '',
+    tipoEntrega: r.tipo_entrega || r.tipoEntrega || 'IMEDIATA',
+    dataHoraEntregaAgendada: r.data_hora_entrega_agendada || r.dataHoraEntregaAgendada,
+    previsaoMinutos: Number(r.tempo_estimado_min ?? r.previsaoMinutos ?? r.previsao_minutos ?? 0) || undefined,
+    cashbackGanho: r.cashback_ganho != null ? Number(r.cashback_ganho) : r.cashbackGanho != null ? Number(r.cashbackGanho) : undefined,
     emitidoPorId: r.emitido_por_id || r.emitidoPorId,
     emitidoPorNome: r.emitido_por_nome || r.emitidoPorNome,
     emitidoPorPerfil: r.emitido_por_perfil || r.emitidoPorPerfil,
@@ -1206,6 +1788,7 @@ function mapColaboradorFromDb(r: any): Colaborador {
     cidade: r.cidade,
     dataNascimento: r.data_nascimento || r.dataNascimento,
     dataAdmissao: r.data_admissao || r.dataAdmissao,
+    dataDemissao: r.data_demissao || r.dataDemissao,
     cargo: r.cargo || 'Entregador de Rota',
     usuarioIdVinculado: r.usuario_id_vinculado || r.usuarioIdVinculado,
     veiculoIdAtual: r.veiculo_id_atual || r.veiculoIdAtual,
@@ -1303,6 +1886,7 @@ function mapColaboradorToDb(c: Partial<Colaborador>) {
   if (c.cidade !== undefined) obj.cidade = c.cidade;
   if (c.dataNascimento !== undefined) obj.data_nascimento = c.dataNascimento;
   if (c.dataAdmissao !== undefined) obj.data_admissao = c.dataAdmissao;
+  if (c.dataDemissao !== undefined) obj.data_demissao = c.dataDemissao;
   if (c.cargo !== undefined) obj.cargo = c.cargo;
   if (c.usuarioIdVinculado !== undefined) obj.usuario_id_vinculado = c.usuarioIdVinculado;
   if (c.veiculoIdAtual !== undefined) obj.veiculo_id_atual = c.veiculoIdAtual;
@@ -1516,6 +2100,176 @@ async function getFreshUsuarios(): Promise<Usuario[]> {
   return usuarios;
 }
 
+function mapRoleFromDb(r: any): Role {
+  return {
+    id: r.id,
+    empresaId: r.empresa_id || r.empresaId || 'emp1',
+    name: r.name || r.nome || '',
+    department: r.department || r.departamento || 'Geral',
+    quantidadeVagas: Math.max(1, Number(r.quantidade_vagas ?? r.quantidadeVagas ?? 1) || 1),
+    permissions: r.permissions || r.permissoes || {},
+    isActive: r.is_active !== undefined ? Boolean(r.is_active) : r.isActive !== undefined ? Boolean(r.isActive) : true,
+    createdAt: r.created_at || r.createdAt || new Date().toISOString(),
+  };
+}
+
+function mapAssignmentFromDb(r: any): UserRoleAssignment {
+  return {
+    id: r.id,
+    empresaId: r.empresa_id || r.empresaId || 'emp1',
+    roleId: r.role_id || r.roleId,
+    userId: r.user_id || r.userId,
+    startDate: r.start_date || r.startDate,
+    endDate: r.end_date !== undefined ? r.end_date : r.endDate ?? null,
+    assignmentType: (r.assignment_type || r.assignmentType || 'titular') as AssignmentType,
+    notes: r.notes || undefined,
+    createdByUserId: r.created_by_user_id || r.createdByUserId || undefined,
+    createdAt: r.created_at || r.createdAt || new Date().toISOString(),
+  };
+}
+
+async function getFreshRoles(): Promise<Role[]> {
+  const sb = getSupabase();
+  if (sb) {
+    try {
+      const { data, error } = await sb.from('roles').select('*');
+      if (!error && data && data.length > 0) {
+        const mapped = data.map(mapRoleFromDb);
+        roles.splice(0, roles.length, ...mapped);
+      }
+    } catch (e) {}
+  }
+  if (roles.length === 0) {
+    inicializarCargosEmMemoria();
+  }
+  return roles;
+}
+
+async function getFreshUserRoleAssignments(): Promise<UserRoleAssignment[]> {
+  const sb = getSupabase();
+  if (sb) {
+    try {
+      const { data, error } = await sb.from('user_role_assignments').select('*');
+      if (!error && data && data.length > 0) {
+        const mapped = data.map(mapAssignmentFromDb);
+        userRoleAssignments.splice(0, userRoleAssignments.length, ...mapped);
+      }
+    } catch (e) {}
+  }
+  return userRoleAssignments;
+}
+
+const ASSIGNMENT_PRIORITY: Record<AssignmentType, number> = {
+  titular: 1,
+  interino: 2,
+  transicao: 3,
+};
+
+function getRoleHolderAtDate(
+  roleId: string,
+  targetDate: string | Date = new Date(),
+  empresaId?: string
+): RoleHolderResolution | null {
+  if (!roleId) return null;
+  const targetMs = typeof targetDate === 'string' ? new Date(targetDate).getTime() : targetDate.getTime();
+  if (!Number.isFinite(targetMs)) return null;
+
+  const role = roles.find((r) => r.id === roleId && (!empresaId || r.empresaId === empresaId));
+  const candidates = userRoleAssignments
+    .filter((a) => {
+      if (a.roleId !== roleId) return false;
+      if (empresaId && a.empresaId !== empresaId) return false;
+      const startMs = new Date(a.startDate).getTime();
+      const endMs = a.endDate ? new Date(a.endDate).getTime() : Infinity;
+      return startMs <= targetMs && targetMs <= endMs;
+    })
+    .sort((a, b) => {
+      const prioDiff = (ASSIGNMENT_PRIORITY[a.assignmentType] || 9) - (ASSIGNMENT_PRIORITY[b.assignmentType] || 9);
+      if (prioDiff !== 0) return prioDiff;
+      return new Date(b.startDate).getTime() - new Date(a.startDate).getTime();
+    });
+
+  const best = candidates[0];
+  if (!best) return null;
+
+  const user = usuarios.find((u) => u.id === best.userId);
+  return {
+    assignmentId: best.id,
+    roleId: best.roleId,
+    roleName: role?.name,
+    userId: best.userId,
+    userName: user?.nome || 'Colaborador',
+    assignmentType: best.assignmentType,
+    startDate: best.startDate,
+    endDate: best.endDate ?? null,
+  };
+}
+
+function getUserActiveAssignments(userId: string, empresaId?: string): UserRoleAssignment[] {
+  const nowMs = Date.now();
+  return userRoleAssignments
+    .filter((a) => {
+      if (a.userId !== userId) return false;
+      if (empresaId && a.empresaId !== empresaId) return false;
+      const startMs = new Date(a.startDate).getTime();
+      const endMs = a.endDate ? new Date(a.endDate).getTime() : Infinity;
+      return startMs <= nowMs && nowMs <= endMs;
+    })
+    .map((a) => {
+      const role = roles.find((r) => r.id === a.roleId);
+      return {
+        ...a,
+        roleName: role?.name,
+        roleDepartment: role?.department,
+      };
+    });
+}
+
+function getUserActiveRoles(userId: string, empresaId?: string): Role[] {
+  const activeAssignments = getUserActiveAssignments(userId, empresaId);
+  const roleIds = new Set(activeAssignments.map((a) => a.roleId));
+  return roles.filter((r) => r.isActive && roleIds.has(r.id) && (!empresaId || r.empresaId === empresaId));
+}
+
+function resolveEffectivePermissions(user?: Usuario | null): PermissoesUsuario {
+  const base: PermissoesUsuario = {
+    emitirPedidos: false,
+    despacharPedidos: false,
+    cancelarPedidos: false,
+    editarPedidos: false,
+    devolverPedidos: false,
+    realizarAcertoCaixa: false,
+    ajustarEstoque: false,
+    verDashboardGerencial: false,
+    acessarCadastros: false,
+    gerenciarUsuarios: false,
+    importarErp: false,
+    ...(user?.permissoes || {}),
+  };
+
+  if (!user) return base;
+  const activeRoles = getUserActiveRoles(user.id, user.empresaId || undefined);
+  for (const role of activeRoles) {
+    const perms = role.permissions || {};
+    (Object.keys(perms) as Array<keyof PermissoesUsuario>).forEach((k) => {
+      if (perms[k]) base[k] = true;
+    });
+  }
+  return base;
+}
+
+function enrichUsuarioWithRoles<T extends Omit<Usuario, 'senha'>>(u: T): T {
+  const activeAssignments = getUserActiveAssignments(u.id, u.empresaId || undefined);
+  const activeRoles = getUserActiveRoles(u.id, u.empresaId || undefined);
+  const effectivePerms = resolveEffectivePermissions(u as Usuario);
+  return {
+    ...u,
+    permissoes: effectivePerms,
+    activeRoles,
+    activeAssignments,
+  };
+}
+
 async function getFreshVeiculos(): Promise<Veiculo[]> {
   const sb = getSupabase();
   if (sb) {
@@ -1617,7 +2371,7 @@ if (!vapidKeys.publicKey || !vapidKeys.privateKey) {
   } catch (e) {
     console.warn('[Web Push] Aviso ao gerar chaves VAPID:', e);
   }
-
+}
 
 try {
   if (vapidKeys.publicKey && vapidKeys.privateKey) {
@@ -1630,10 +2384,6 @@ try {
   }
 } catch (e) {
   console.warn('[Web Push] Aviso ao configurar VAPID details:', e);
-
-
-}
-
 }
 // Push Subscriptions & Push Notifications Log (Supabase / Web Push)
 let pushSubscriptions: PushSubscriptionData[] = [];
@@ -1704,13 +2454,16 @@ async function dispararNotificacaoPush(
   pushNotificationsLog.unshift(notificacao);
   if (pushNotificationsLog.length > 100) pushNotificationsLog.pop();
 
+  const entDestino = entregadores.find((e) => e.id === notificacao.entregadorId);
+  const empresaNotif = entDestino?.empresaId || 'emp1';
+
   // 1. Tenta persistir no Supabase (se configurado)
   try {
     const supabase = getSupabase();
     if (supabase) {
       const notifDb = {
         id: notificacao.id,
-        empresa_id: 'emp1',
+        empresa_id: empresaNotif,
         entregador_id: notificacao.entregadorId,
         pedido_id: notificacao.pedidoId,
         pedido_codigo: notificacao.pedidoCodigo,
@@ -1773,8 +2526,6 @@ async function dispararNotificacaoPush(
   });
 
   // 3. Envia via Server-Sent Events (SSE) para conexões abertas no navegador
-  const entDestino = entregadores.find((e) => e.id === notificacao.entregadorId);
-  const empresaNotif = entDestino?.empresaId || 'emp1';
   pushSSEClients.forEach((client) => {
     const matchEntregador = !client.entregadorId || client.entregadorId === notificacao.entregadorId;
     const matchEmpresa = !client.empresaId || client.empresaId === empresaNotif;
@@ -1917,7 +2668,7 @@ const ai = new GoogleGenAI({
 // --------------------------------------------------------------------------
 
 // OCR Document Parsing Endpoints (Gemini AI Vision)
-app.post('/api/ocr/veiculo', async (req, res) => {
+app.post('/api/ocr/veiculo', requireModule('frota_jornadas'), requirePermission('acessarCadastros'), async (req, res) => {
   try {
     const { imageBase64, mimeType } = req.body;
     if (!imageBase64) {
@@ -1991,7 +2742,7 @@ Se algum campo não for identificado com clareza no documento, retorne null para
   }
 });
 
-app.post('/api/ocr/colaborador', async (req, res) => {
+app.post('/api/ocr/colaborador', requireModule('frota_jornadas'), requirePermission('acessarCadastros'), async (req, res) => {
   try {
     const { imageBase64, mimeType } = req.body;
     if (!imageBase64) {
@@ -2072,27 +2823,611 @@ Se algum campo não for identificado no documento, retorne null para ele.`;
     res.json({ status: 'ok', serverTime: new Date().toISOString() });
   });
 
-  // 1.1 Multi-Tenant Empresas (Super Admin)
-  app.get('/api/empresas', async (req, res) => {
-    const emps = await getFreshEmpresas();
-    res.json(emps);
+  // 1.0 Catálogo de Módulos e Contexto da Sessão (Entitlements)
+  app.get('/api/modulos/catalogo', (_req, res) => {
+    res.json({
+      valorBaseCore: VALOR_BASE_CORE,
+      modulos: CATALOGO_MODULOS,
+      planosPresets: PLANOS_PRESETS,
+    });
   });
 
-  app.get('/api/empresas/:id', async (req, res) => {
+  app.get('/api/me/context', async (req: any, res) => {
+    const empId = getTargetEmpresaId(req);
+    let emp: Empresa | null = null;
+    if (empId) {
+      emp = empresas.find((e) => e.id === empId) || null;
+      if (!emp) {
+        await getFreshEmpresas();
+        emp = empresas.find((e) => e.id === empId) || null;
+      }
+      await getFreshUsuarios();
+      await Promise.all([getFreshRoles(), getFreshUserRoleAssignments(), getFreshPedidos()]);
+    }
+    res.json({
+      usuario: req.user ? enrichUsuarioWithRoles(sanitizeUsuario(req.user)) : null,
+      empresa: emp,
+      activeRoles: req.user ? getUserActiveRoles(req.user.id, empId || req.user.empresaId || undefined) : [],
+      activeAssignments: req.user ? getUserActiveAssignments(req.user.id, empId || req.user.empresaId || undefined) : [],
+      modulosAtivos: resolverModulosAtivosEmpresa(emp),
+      quotas: emp ? calcularQuotasEmpresa(emp) : null,
+      trialsAtivos: obterTrialsAtivosEmpresa(emp),
+      isSuperAdmin: Boolean(req.isSuperAdmin),
+    });
+  });
+
+  app.put('/api/empresas/:id/modulos', async (req: any, res) => {
+    if (!req.isSuperAdmin) {
+      return res.status(403).json({ error: 'Apenas o Super Admin pode alterar módulos contratados.' });
+    }
     const { id } = req.params;
+    const emp = empresas.find((e) => e.id === id);
+    if (!emp) return res.status(404).json({ error: 'Empresa não encontrada' });
+
+    const { modulosAtivos, valorMensalidade } = req.body || {};
+    if (!Array.isArray(modulosAtivos)) {
+      return res.status(400).json({ error: 'modulosAtivos deve ser um array de códigos de módulo.' });
+    }
+
+    emp.modulosAtivos = normalizarModulosComDependencias(modulosAtivos);
+    if (valorMensalidade !== undefined && Number.isFinite(Number(valorMensalidade))) {
+      emp.valorMensalidade = Number(valorMensalidade);
+    }
+    emp.ultimoAcesso = new Date().toISOString();
+
+    try {
+      const supabase = getSupabase();
+      if (supabase) {
+        await supabase
+          .from('empresas')
+          .update({
+            modulos_ativos: emp.modulosAtivos,
+            valor_mensalidade: emp.valorMensalidade,
+            ultimo_acesso: emp.ultimoAcesso,
+          })
+          .eq('id', emp.id);
+        await sincronizarEmpresaModulosSupabase(emp.id, emp.modulosAtivos, 'ADDON', emp);
+      }
+    } catch (err: any) {
+      console.warn('[Supabase Modulos] Erro ao atualizar modulos da empresa:', err?.message || err);
+    }
+
+    res.json({
+      sucesso: true,
+      empresa: emp,
+      modulosAtivos: resolverModulosAtivosEmpresa(emp),
+    });
+  });
+
+  // 1.0.1 Comercialização & Self-Service (Meu Plano, Trials, Upgrades, Auditoria de Quotas e Webhook)
+  app.get('/api/meu-plano/resumo', async (req: any, res) => {
+    if (!req.isSuperAdmin && req.user?.perfil !== 'ADMIN' && req.user?.perfil !== 'GERENTE') {
+      return res.status(403).json({ error: 'Apenas administradores ou gerentes podem visualizar os detalhes do plano.' });
+    }
+    const empId = getTargetEmpresaId(req);
+    if (!empId) return res.status(400).json({ error: 'Empresa não identificada no contexto da sessão.' });
+
+    const emps = await getFreshEmpresas();
+    const emp = emps.find((e) => e.id === empId);
+    if (!emp) return res.status(404).json({ error: 'Empresa não encontrada.' });
+
+    await getFreshUsuarios();
+    await getFreshPedidos();
+    await carregarComercializacaoSupabase();
+
+    const agoraMs = Date.now();
+    const quotas = calcularQuotasEmpresa(emp);
+    const contratados = new Set(obterModulosContratadosPermanentes(emp));
+    const trialsAtivos = obterTrialsAtivosEmpresa(emp, agoraMs);
+    const trialsExpirados = new Set(obterTrialsExpiradosEmpresa(emp, agoraMs));
+    const trialsAtivosMap = new Map(trialsAtivos.map((t) => [t.moduloCodigo, t]));
+    const ativosTotais = resolverModulosAtivosEmpresa(emp, agoraMs);
+    const trialsHist = emp.configuracoes?.modulosTrials || {};
+
+    const modulos = CATALOGO_MODULOS.map((m) => {
+      const trialAtivo = trialsAtivosMap.get(m.codigo);
+      const jaUsouTrial = Boolean(trialsHist[m.codigo]);
+      const status = m.obrigatorio
+        ? 'INCLUSO_CORE'
+        : contratados.has(m.codigo)
+        ? 'CONTRATADO'
+        : trialAtivo
+        ? 'TRIAL'
+        : trialsExpirados.has(m.codigo)
+        ? 'EXPIRADO'
+        : 'DISPONIVEL';
+
+      return {
+        ...m,
+        status,
+        ativoAgora: ativosTotais.includes(m.codigo),
+        validoAte: trialAtivo?.validoAte || null,
+        diasRestantes: trialAtivo?.diasRestantes ?? null,
+        podeIniciarTrial: !m.obrigatorio && !contratados.has(m.codigo) && !jaUsouTrial,
+        jaUsouTrial,
+      };
+    });
+
+    res.json({
+      empresa: emp,
+      quotas,
+      valorBaseCore: VALOR_BASE_CORE,
+      valorSugeridoAtual: calcularValorSugeridoModulos(Array.from(contratados)),
+      valorSugeridoComTrials: calcularValorSugeridoModulos(ativosTotais),
+      modulos,
+      trialsAtivos,
+      solicitacoes: solicitacoesUpgrade.filter((s) => s.empresaId === emp.id),
+      eventosRecentes: billingEventos.filter((e) => e.empresaId === emp.id).slice(0, 15),
+    });
+  });
+
+  app.post('/api/meu-plano/iniciar-trial', async (req: any, res) => {
+    if (!req.isSuperAdmin && req.user?.perfil !== 'ADMIN') {
+      return res.status(403).json({ error: 'Apenas o administrador da empresa pode ativar testes gratuitos de módulos.' });
+    }
+    const empId = getTargetEmpresaId(req);
+    if (!empId) return res.status(400).json({ error: 'Empresa não identificada.' });
+
+    const emps = await getFreshEmpresas();
+    const emp = emps.find((e) => e.id === empId);
+    if (!emp) return res.status(404).json({ error: 'Empresa não encontrada.' });
+
+    const moduloCodigo = String(req.body?.moduloCodigo || '') as ModuloSistema;
+    const moduloInfo = obterModuloCatalogo(moduloCodigo);
+    if (!moduloInfo) {
+      return res.status(400).json({ error: 'Módulo informado não encontrado no catálogo.' });
+    }
+    if (moduloInfo.obrigatorio) {
+      return res.status(400).json({ error: 'Este módulo já faz parte do núcleo obrigatório (Core).' });
+    }
+
+    const contratados = obterModulosContratadosPermanentes(emp);
+    if (contratados.includes(moduloCodigo)) {
+      return res.status(409).json({ error: `O módulo "${moduloInfo.nomeCurto}" já está contratado permanentemente.` });
+    }
+
+    const cfgAtual = emp.configuracoes || {};
+    const trialsHist = { ...(cfgAtual.modulosTrials || {}) };
+    if (trialsHist[moduloCodigo] && !req.isSuperAdmin) {
+      return res.status(409).json({
+        error: `Esta empresa já utilizou o período de teste gratuito para "${moduloInfo.nomeCurto}". Solicite a contratação definitiva.`,
+      });
+    }
+
+    const agora = new Date();
+    const validoAte = new Date(agora.getTime() + DIAS_TRIAL_PADRAO * 86400000).toISOString();
+    trialsHist[moduloCodigo] = {
+      iniciadoEm: agora.toISOString(),
+      validoAte,
+    };
+
+    emp.configuracoes = {
+      ...cfgAtual,
+      modulosTrials: trialsHist,
+    };
+    emp.ultimoAcesso = agora.toISOString();
+
+    try {
+      const supabase = getSupabase();
+      if (supabase) {
+        await supabase
+          .from('empresas')
+          .update({
+            configuracoes: emp.configuracoes,
+            ultimo_acesso: emp.ultimoAcesso,
+          })
+          .eq('id', emp.id);
+        await sincronizarEmpresaModulosSupabase(emp.id, contratados, 'PLANO', emp);
+      }
+    } catch (err: any) {
+      console.warn('[Trial] Erro ao persistir trial no Supabase:', err?.message || err);
+    }
+
+    await registrarBillingEvento({
+      empresaId: emp.id,
+      empresaNome: emp.nomeFantasia,
+      provedor: 'SELF_SERVICE',
+      tipoEvento: 'TRIAL_INICIADO',
+      status: 'PROCESSADO',
+      resumo: `Trial de ${DIAS_TRIAL_PADRAO} dias ativado para ${moduloInfo.nomeCurto} por ${req.user?.nome || 'Admin'}.`,
+      payload: { moduloCodigo, validoAte },
+    });
+
+    res.status(201).json({
+      sucesso: true,
+      moduloCodigo,
+      validoAte,
+      diasRestantes: DIAS_TRIAL_PADRAO,
+      empresa: emp,
+      modulosAtivos: resolverModulosAtivosEmpresa(emp),
+      trialsAtivos: obterTrialsAtivosEmpresa(emp),
+    });
+  });
+
+  app.post('/api/meu-plano/solicitar-upgrade', async (req: any, res) => {
+    if (!req.isSuperAdmin && req.user?.perfil !== 'ADMIN' && req.user?.perfil !== 'GERENTE') {
+      return res.status(403).json({ error: 'Apenas administradores ou gerentes podem solicitar contratação de módulos.' });
+    }
+    const empId = getTargetEmpresaId(req);
+    if (!empId) return res.status(400).json({ error: 'Empresa não identificada.' });
+
+    const emps = await getFreshEmpresas();
+    const emp = emps.find((e) => e.id === empId);
+    if (!emp) return res.status(404).json({ error: 'Empresa não encontrada.' });
+
+    const { modulosDesejados, planoDesejado, observacao, contatoWhatsApp } = req.body || {};
+    const contratados = obterModulosContratadosPermanentes(emp);
+    const listaBase: string[] = Array.isArray(modulosDesejados) && modulosDesejados.length > 0
+      ? [...contratados, ...modulosDesejados]
+      : planoDesejado && PLANOS_PRESETS[planoDesejado as PlanoEmpresa]
+      ? PLANOS_PRESETS[planoDesejado as PlanoEmpresa].modulos
+      : contratados;
+
+    const modulosNormalizados = normalizarModulosComDependencias(listaBase);
+    const valorEstimado =
+      planoDesejado && PLANOS_PRESETS[planoDesejado as PlanoEmpresa] && (!Array.isArray(modulosDesejados) || modulosDesejados.length === 0)
+        ? PLANOS_PRESETS[planoDesejado as PlanoEmpresa].valorMensalidade
+        : calcularValorSugeridoModulos(modulosNormalizados);
+
+    const sol: SolicitacaoUpgrade = {
+      id: `upg_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+      empresaId: emp.id,
+      empresaNome: emp.nomeFantasia || emp.razaoSocial,
+      usuarioSolicitanteId: req.user?.id,
+      usuarioSolicitanteNome: req.user?.nome,
+      planoAtual: emp.plano,
+      planoDesejado: planoDesejado || undefined,
+      modulosAtuais: contratados,
+      modulosDesejados: modulosNormalizados,
+      valorAtual: Number(emp.valorMensalidade || 0),
+      valorEstimado,
+      observacao: observacao ? String(observacao).slice(0, 500) : undefined,
+      contatoWhatsApp: contatoWhatsApp ? String(contatoWhatsApp).slice(0, 40) : emp.telefone,
+      status: 'PENDENTE',
+      criadoEm: new Date().toISOString(),
+    };
+
+    solicitacoesUpgrade = [sol, ...solicitacoesUpgrade];
+    await persistirSolicitacaoUpgradeSupabase(sol);
+    await registrarBillingEvento({
+      empresaId: emp.id,
+      empresaNome: emp.nomeFantasia,
+      provedor: 'SELF_SERVICE',
+      tipoEvento: 'UPGRADE_SOLICITADO',
+      status: 'PROCESSADO',
+      resumo: `Solicitação de upgrade (${modulosNormalizados.length} módulos, R$ ${valorEstimado.toFixed(2)}/mês) enviada por ${req.user?.nome || 'Admin'}.`,
+      payload: { solicitacaoId: sol.id, modulosDesejados: modulosNormalizados, planoDesejado },
+    });
+
+    res.status(201).json({ sucesso: true, solicitacao: sol });
+  });
+
+  app.get('/api/superadmin/solicitacoes-upgrade', async (req: any, res) => {
+    if (!req.isSuperAdmin) {
+      return res.status(403).json({ error: 'Apenas o Super Admin pode consultar a fila de upgrades.' });
+    }
+    await carregarComercializacaoSupabase();
+    res.json(solicitacoesUpgrade);
+  });
+
+  app.post('/api/superadmin/solicitacoes-upgrade/:id/aprovar', async (req: any, res) => {
+    if (!req.isSuperAdmin) {
+      return res.status(403).json({ error: 'Apenas o Super Admin pode aprovar solicitações de upgrade.' });
+    }
+    await carregarComercializacaoSupabase();
+    const sol = solicitacoesUpgrade.find((s) => s.id === req.params.id);
+    if (!sol) return res.status(404).json({ error: 'Solicitação de upgrade não encontrada.' });
+    if (sol.status !== 'PENDENTE') {
+      return res.status(409).json({ error: `Esta solicitação já foi ${sol.status.toLowerCase()}.` });
+    }
+
+    const emps = await getFreshEmpresas();
+    const emp = emps.find((e) => e.id === sol.empresaId);
+    if (!emp) return res.status(404).json({ error: 'Empresa da solicitação não encontrada.' });
+
+    const { valorMensalidade, motivoDecisao } = req.body || {};
+    const novosModulos = normalizarModulosComDependencias(sol.modulosDesejados);
+    emp.modulosAtivos = novosModulos;
+    if (sol.planoDesejado && PLANOS_PRESETS[sol.planoDesejado]) {
+      emp.plano = sol.planoDesejado;
+      emp.limiteUsuarios = Math.max(emp.limiteUsuarios, PLANOS_PRESETS[sol.planoDesejado].limiteUsuarios);
+      emp.limitePedidosMes = Math.max(emp.limitePedidosMes, PLANOS_PRESETS[sol.planoDesejado].limitePedidosMes);
+    }
+    if (valorMensalidade !== undefined && Number.isFinite(Number(valorMensalidade))) {
+      emp.valorMensalidade = Number(valorMensalidade);
+    } else if (sol.valorEstimado > 0) {
+      emp.valorMensalidade = sol.valorEstimado;
+    }
+
+    const agoraIso = new Date().toISOString();
+    emp.ultimoAcesso = agoraIso;
+    if (emp.configuracoes?.modulosTrials) {
+      const nextTrials = { ...emp.configuracoes.modulosTrials };
+      for (const cod of novosModulos) {
+        if (nextTrials[cod] && !nextTrials[cod]!.convertidoEm) {
+          nextTrials[cod] = { ...nextTrials[cod]!, convertidoEm: agoraIso };
+        }
+      }
+      emp.configuracoes = { ...emp.configuracoes, modulosTrials: nextTrials };
+    }
+
+    sol.status = 'APROVADA';
+    sol.motivoDecisao = motivoDecisao ? String(motivoDecisao) : 'Aprovado pelo Super Admin';
+    sol.decididoEm = agoraIso;
+
+    try {
+      const supabase = getSupabase();
+      if (supabase) {
+        await supabase
+          .from('empresas')
+          .update({
+            plano: emp.plano,
+            limite_usuarios: emp.limiteUsuarios,
+            limite_pedidos_mes: emp.limitePedidosMes,
+            modulos_ativos: emp.modulosAtivos,
+            valor_mensalidade: emp.valorMensalidade,
+            configuracoes: emp.configuracoes,
+            ultimo_acesso: emp.ultimoAcesso,
+          })
+          .eq('id', emp.id);
+        await sincronizarEmpresaModulosSupabase(emp.id, emp.modulosAtivos, 'ADDON', emp);
+      }
+    } catch (err: any) {
+      console.warn('[Upgrade Aprovar] Erro ao atualizar empresa no Supabase:', err?.message || err);
+    }
+
+    await persistirSolicitacaoUpgradeSupabase(sol);
+    await registrarBillingEvento({
+      empresaId: emp.id,
+      empresaNome: emp.nomeFantasia,
+      provedor: 'SUPERADMIN',
+      tipoEvento: 'UPGRADE_APROVADO',
+      status: 'PROCESSADO',
+      resumo: `Upgrade aprovado para ${emp.nomeFantasia}: ${emp.modulosAtivos.length} módulos ativos (R$ ${emp.valorMensalidade.toFixed(2)}/mês).`,
+      payload: { solicitacaoId: sol.id, modulosAtivos: emp.modulosAtivos, valorMensalidade: emp.valorMensalidade },
+    });
+
+    res.json({ sucesso: true, solicitacao: sol, empresa: emp });
+  });
+
+  app.post('/api/superadmin/solicitacoes-upgrade/:id/recusar', async (req: any, res) => {
+    if (!req.isSuperAdmin) {
+      return res.status(403).json({ error: 'Apenas o Super Admin pode recusar solicitações de upgrade.' });
+    }
+    await carregarComercializacaoSupabase();
+    const sol = solicitacoesUpgrade.find((s) => s.id === req.params.id);
+    if (!sol) return res.status(404).json({ error: 'Solicitação de upgrade não encontrada.' });
+    if (sol.status !== 'PENDENTE') {
+      return res.status(409).json({ error: `Esta solicitação já foi ${sol.status.toLowerCase()}.` });
+    }
+
+    sol.status = 'RECUSADA';
+    sol.motivoDecisao = req.body?.motivoDecisao ? String(req.body.motivoDecisao) : 'Recusado pelo Super Admin';
+    sol.decididoEm = new Date().toISOString();
+    await persistirSolicitacaoUpgradeSupabase(sol);
+
+    res.json({ sucesso: true, solicitacao: sol });
+  });
+
+  app.get('/api/superadmin/billing-eventos', async (req: any, res) => {
+    if (!req.isSuperAdmin) {
+      return res.status(403).json({ error: 'Apenas o Super Admin pode consultar os eventos de cobrança.' });
+    }
+    await carregarComercializacaoSupabase();
+    res.json({
+      webhookConfigurado: Boolean((process.env.BILLING_WEBHOOK_SECRET || '').trim()),
+      eventos: billingEventos,
+    });
+  });
+
+  app.post('/api/billing/webhook', async (req: express.Request, res: express.Response) => {
+    const auth = validarAssinaturaBillingWebhook(req);
+    if ('error' in auth) {
+      return res.status(auth.status).json({ error: auth.error });
+    }
+
+    const body = req.body || {};
+    const provedor = String(body.provedor || (body.event && body.payment ? 'ASAAS' : 'WEBHOOK')).toUpperCase();
+    const tipoEvento = String(body.tipoEvento || body.event || body.type || '').trim();
+    const eventId = body.eventId ? String(body.eventId) : body.id ? String(body.id) : undefined;
+    const empresaId = body.empresaId || body.payment?.externalReference || body.customerExternalReference;
+    const cnpjLimpo = body.cnpj ? String(body.cnpj).replace(/\D/g, '') : '';
+
+    if (!tipoEvento) {
+      return res.status(400).json({ error: 'Campo tipoEvento/event obrigatório.' });
+    }
+
+    if (eventId && billingEventos.some((e) => e.eventId === eventId)) {
+      return res.status(200).json({ sucesso: true, idempotente: true, mensagem: 'Evento já processado anteriormente.' });
+    }
+
+    const emps = await getFreshEmpresas();
+    const emp = emps.find(
+      (e) => (empresaId && e.id === String(empresaId)) || (cnpjLimpo && e.cnpj.replace(/\D/g, '') === cnpjLimpo)
+    );
+
+    if (!emp) {
+      await registrarBillingEvento({
+        eventId,
+        provedor,
+        tipoEvento,
+        status: 'IGNORADO',
+        resumo: `Empresa não encontrada para o webhook (${empresaId || cnpjLimpo || 'sem referência'}).`,
+        payload: body,
+      });
+      return res.status(404).json({ error: 'Empresa não encontrada para referência informada.' });
+    }
+
+    const modulosPayload: ModuloSistema[] = Array.isArray(body.modulos)
+      ? body.modulos
+      : Array.isArray(body.modulosAtivos)
+      ? body.modulosAtivos
+      : [];
+    const agoraIso = new Date().toISOString();
+    let resumoAcao = `Evento ${tipoEvento} aplicado em ${emp.nomeFantasia}.`;
+
+    const tipoNorm = tipoEvento.toUpperCase();
+    if (tipoNorm === 'PAYMENT_CONFIRMED' || tipoNorm === 'PAYMENT_RECEIVED' || tipoNorm === 'INVOICE.PAID') {
+      emp.status = 'ATIVO';
+      if (modulosPayload.length > 0) {
+        const atuais = obterModulosContratadosPermanentes(emp);
+        emp.modulosAtivos = normalizarModulosComDependencias([...atuais, ...modulosPayload]);
+      }
+      resumoAcao = `Pagamento confirmado: empresa ${emp.nomeFantasia} reativada/mantida ATIVA.`;
+    } else if (
+      tipoNorm === 'PAYMENT_OVERDUE' ||
+      tipoNorm === 'SUBSCRIPTION_SUSPENDED' ||
+      tipoNorm === 'INVOICE.PAYMENT_FAILED'
+    ) {
+      emp.status = 'BLOQUEADO';
+      resumoAcao = `Inadimplência/suspensão (${tipoEvento}): empresa ${emp.nomeFantasia} bloqueada automaticamente.`;
+    } else if (tipoNorm === 'ADDON_ACTIVATED' || tipoNorm === 'MODULE_ACTIVATED') {
+      const atuais = obterModulosContratadosPermanentes(emp);
+      emp.modulosAtivos = normalizarModulosComDependencias([...atuais, ...modulosPayload]);
+      if (body.valorMensalidade !== undefined && Number.isFinite(Number(body.valorMensalidade))) {
+        emp.valorMensalidade = Number(body.valorMensalidade);
+      }
+      resumoAcao = `Add-on ativado em ${emp.nomeFantasia}: ${emp.modulosAtivos.length} módulos ativos.`;
+    } else if (tipoNorm === 'ADDON_CANCELLED' || tipoNorm === 'MODULE_REMOVED') {
+      let atuais = obterModulosContratadosPermanentes(emp);
+      for (const m of modulosPayload) {
+        atuais = removerModuloComDependentes(atuais, m);
+      }
+      emp.modulosAtivos = atuais;
+      if (body.valorMensalidade !== undefined && Number.isFinite(Number(body.valorMensalidade))) {
+        emp.valorMensalidade = Number(body.valorMensalidade);
+      }
+      resumoAcao = `Add-on removido de ${emp.nomeFantasia}: ${emp.modulosAtivos.length} módulos ativos.`;
+    } else if (tipoNorm === 'PLAN_UPDATED') {
+      const novoPlano = String(body.plano || '').toUpperCase() as PlanoEmpresa;
+      if (PLANOS_PRESETS[novoPlano]) {
+        emp.plano = novoPlano;
+        emp.limiteUsuarios = Number(body.limiteUsuarios) || PLANOS_PRESETS[novoPlano].limiteUsuarios;
+        emp.limitePedidosMes = Number(body.limitePedidosMes) || PLANOS_PRESETS[novoPlano].limitePedidosMes;
+        emp.valorMensalidade =
+          body.valorMensalidade !== undefined
+            ? Number(body.valorMensalidade)
+            : PLANOS_PRESETS[novoPlano].valorMensalidade;
+        emp.modulosAtivos =
+          modulosPayload.length > 0
+            ? normalizarModulosComDependencias(modulosPayload)
+            : [...PLANOS_PRESETS[novoPlano].modulos];
+      }
+      resumoAcao = `Plano atualizado via webhook para ${emp.plano} em ${emp.nomeFantasia}.`;
+    } else {
+      await registrarBillingEvento({
+        eventId,
+        empresaId: emp.id,
+        empresaNome: emp.nomeFantasia,
+        provedor,
+        tipoEvento,
+        status: 'IGNORADO',
+        resumo: `Tipo de evento não mapeado (${tipoEvento}) registrado para auditoria.`,
+        payload: body,
+      });
+      return res.status(200).json({ sucesso: true, ignorado: true, mensagem: 'Tipo de evento registrado sem alterações.' });
+    }
+
+    emp.ultimoAcesso = agoraIso;
+    try {
+      const supabase = getSupabase();
+      if (supabase) {
+        await supabase
+          .from('empresas')
+          .update({
+            status: emp.status,
+            plano: emp.plano,
+            limite_usuarios: emp.limiteUsuarios,
+            limite_pedidos_mes: emp.limitePedidosMes,
+            valor_mensalidade: emp.valorMensalidade,
+            modulos_ativos: emp.modulosAtivos,
+            ultimo_acesso: emp.ultimoAcesso,
+          })
+          .eq('id', emp.id);
+        await sincronizarEmpresaModulosSupabase(emp.id, obterModulosContratadosPermanentes(emp), 'ADDON', emp);
+      }
+    } catch (err: any) {
+      console.warn('[Billing Webhook] Erro ao persistir no Supabase:', err?.message || err);
+    }
+
+    await registrarBillingEvento({
+      eventId,
+      empresaId: emp.id,
+      empresaNome: emp.nomeFantasia,
+      provedor,
+      tipoEvento,
+      status: 'PROCESSADO',
+      resumo: resumoAcao,
+      payload: body,
+    });
+
+    res.json({
+      sucesso: true,
+      empresaId: emp.id,
+      status: emp.status,
+      plano: emp.plano,
+      modulosAtivos: resolverModulosAtivosEmpresa(emp),
+    });
+  });
+
+  // 1.1 Multi-Tenant Empresas (Super Admin)
+  app.get('/api/empresas', async (req: any, res) => {
+    const emps = await getFreshEmpresas();
+    if (req.isSuperAdmin) {
+      return res.json(emps);
+    }
+    const ownEmpId = req.empresaId;
+    res.json(ownEmpId ? emps.filter((e) => e.id === ownEmpId) : []);
+  });
+
+  app.get('/api/empresas/:id', async (req: any, res) => {
+    const { id } = req.params;
+    if (!req.isSuperAdmin && req.empresaId !== id) {
+      return res.status(403).json({ error: 'Acesso negado: você só pode consultar os dados da sua empresa.' });
+    }
     const emps = await getFreshEmpresas();
     const emp = emps.find((e) => e.id === id);
     if (!emp) return res.status(404).json({ error: 'Empresa não encontrada' });
     res.json(emp);
   });
 
-  app.post('/api/empresas', async (req, res) => {
+  app.post('/api/empresas', async (req: any, res) => {
+    if (!req.isSuperAdmin) {
+      return res.status(403).json({ error: 'Apenas o Super Admin pode cadastrar novas empresas.' });
+    }
     const dados = req.body;
     if (!dados.nomeFantasia || !dados.cnpj) {
       return res.status(400).json({ error: 'Nome fantasia e CNPJ são obrigatórios' });
     }
 
+    await getFreshUsuarios();
+
+    // 1. Criação Automática do Usuário Administrador (Master) da Empresa (Supabase Auth Ready)
+    const adminData = dados.adminInicial || {};
     const empresaId = dados.id || `emp_${Date.now()}`;
+    const cleanFantasia = String(dados.nomeFantasia).toLowerCase().replace(/[^a-z0-9]/g, '');
+    let adminEmail = (adminData.email || adminData.login || dados.email || '').trim().toLowerCase();
+    if (!adminEmail || !adminEmail.includes('@')) {
+      adminEmail = `admin@${cleanFantasia || empresaId}.com.br`;
+    }
+    const adminLogin = adminEmail;
+
+    const loginDuplicado = usuarios.find(
+      (u) =>
+        (u.login && u.login.toLowerCase().trim() === adminLogin) ||
+        (u.email && u.email.toLowerCase().trim() === adminEmail)
+    );
+    if (loginDuplicado) {
+      return res.status(400).json({
+        error: `Já existe um usuário cadastrado com o login/e-mail "${adminEmail}". Informe outro e-mail na aba Acesso Master.`,
+      });
+    }
+
+    const planoEscolhido = (dados.plano || 'PRO') as PlanoEmpresa;
+    const modulosResolvidos = Array.isArray(dados.modulosAtivos)
+      ? normalizarModulosComDependencias(dados.modulosAtivos)
+      : [...(PLANOS_PRESETS[planoEscolhido]?.modulos || PLANOS_PRESETS.PRO.modulos)];
+
     const novaEmpresa: Empresa = {
       id: empresaId,
       razaoSocial: dados.razaoSocial || dados.nomeFantasia,
@@ -2107,32 +3442,28 @@ Se algum campo não for identificado no documento, retorne null para ele.`;
       numero: dados.numero || '',
       bairro: dados.bairro || '',
       complemento: dados.complemento || '',
-      plano: dados.plano || 'PRO',
+      plano: planoEscolhido,
       status: dados.status || 'ATIVO',
-      limiteUsuarios: Number(dados.limiteUsuarios) || 10,
-      limitePedidosMes: Number(dados.limitePedidosMes) || 5000,
-      valorMensalidade: Number(dados.valorMensalidade) || 199.0,
+      limiteUsuarios: Number(dados.limiteUsuarios) || PLANOS_PRESETS[planoEscolhido]?.limiteUsuarios || 10,
+      limitePedidosMes: Number(dados.limitePedidosMes) || PLANOS_PRESETS[planoEscolhido]?.limitePedidosMes || 5000,
+      valorMensalidade: Number(dados.valorMensalidade) || PLANOS_PRESETS[planoEscolhido]?.valorMensalidade || 199.0,
       totalPedidosRealizados: 0,
       totalUsuariosAtivos: 1,
       observacoes: dados.observacoes || '',
       criadoEm: new Date().toISOString(),
       ultimoAcesso: new Date().toISOString(),
+      modulosAtivos: modulosResolvidos,
       configuracoes: dados.configuracoes || {},
     };
 
     empresas.push(novaEmpresa);
 
-    // 1. Criação Automática do Usuário Administrador (Master) da Empresa (Supabase Auth Ready)
-    const adminData = dados.adminInicial || {};
     const adminNome = adminData.nome?.trim() || `Admin ${novaEmpresa.nomeFantasia}`;
-    const cleanFantasia = novaEmpresa.nomeFantasia.toLowerCase().replace(/[^a-z0-9]/g, '');
-    let adminEmail = (adminData.email || adminData.login || dados.email || '').trim().toLowerCase();
-    if (!adminEmail || !adminEmail.includes('@')) {
-      adminEmail = `admin@${cleanFantasia || novaEmpresa.id}.com.br`;
-    }
-    const adminLogin = adminEmail;
-    const adminSenha = adminData.senha?.trim() || 'Admin@123';
-    const adminPin = adminData.pinAcesso?.trim() || Math.floor(1000 + Math.random() * 9000).toString();
+    const adminSenhaPlana = adminData.senha?.trim() || 'Admin@123';
+    const adminPin = normalizarPinAcesso(
+      adminData.pinAcesso,
+      Math.floor(1000 + Math.random() * 9000).toString()
+    );
     const adminTelefone = adminData.telefone?.trim() || dados.telefone?.trim() || '';
 
     const novoUsuarioAdmin: Usuario = {
@@ -2141,109 +3472,128 @@ Se algum campo não for identificado no documento, retorne null para ele.`;
       nome: adminNome,
       login: adminLogin,
       email: adminEmail,
-      senha: adminSenha,
+      senha: hashSenha(adminSenhaPlana),
       pinAcesso: adminPin,
       telefone: adminTelefone,
       perfil: 'ADMIN',
       cargo: 'Diretor / Administrador',
       ativo: true,
-      permissoes: {
-        emitirPedidos: true,
-        despacharPedidos: true,
-        cancelarPedidos: true,
-        editarPedidos: true,
-        devolverPedidos: true,
-        realizarAcertoCaixa: true,
-        ajustarEstoque: true,
-        verDashboardGerencial: true,
-        acessarCadastros: true,
-        gerenciarUsuarios: true,
-        importarErp: true,
-      },
+      permissoes: { ...defaultPermissoes.ADMIN },
       criadoEm: new Date().toISOString(),
     };
 
     usuarios.push(novoUsuarioAdmin);
 
-    // 2. Seeding básico para a nova empresa (Produtos e Bairros iniciais)
-    const bairroCentro: BairroTaxa = {
-      id: `b_${Date.now()}_1`,
-      empresaId: novaEmpresa.id,
-      nome: 'Centro',
-      taxaEntrega: 5.0,
-      tempoMedioMin: 25,
-      ativo: true,
-    };
-    bairros.push(bairroCentro);
+    // 2. Seeding condicional conforme módulos contratados pela empresa
+    const bairroCentro: BairroTaxa | null = modulosResolvidos.includes('delivery_rotas')
+      ? {
+          id: `b_${Date.now()}_1`,
+          empresaId: novaEmpresa.id,
+          nome: 'Centro',
+          taxaEntrega: 5.0,
+          tempoMedioMin: 25,
+          ativo: true,
+        }
+      : null;
+    if (bairroCentro) {
+      bairros.push(bairroCentro);
+    }
 
-    const prodGas: Produto = {
-      id: `p_${Date.now()}_gas`,
-      empresaId: novaEmpresa.id,
-      codigo: 'GAS-P13',
-      nome: 'Gás de Cozinha P13 (GLP 13kg)',
-      marca: 'Ultragaz / Nacional',
-      unidadeMedida: 'UN',
-      categoria: 'GAS',
-      tipoVasilhame: 'P13',
-      precoRecarga: 115.0,
-      precoCompleto: 280.0,
-      estoqueCheio: 50,
-      estoqueVazio: 30,
-      estoqueMinimo: 10,
-      permiteVendaCasco: true,
-      maisUtilizado: true,
-      vendasCount: 0,
-    };
-    const prodAgua: Produto = {
-      id: `p_${Date.now()}_agua`,
-      empresaId: novaEmpresa.id,
-      codigo: 'AGUA-20L',
-      nome: 'Água Mineral Galão 20L',
-      marca: 'Fonte Natural',
-      unidadeMedida: 'UN',
-      categoria: 'AGUA',
-      tipoVasilhame: 'P20L',
-      precoRecarga: 15.0,
-      precoCompleto: 45.0,
-      estoqueCheio: 40,
-      estoqueVazio: 20,
-      estoqueMinimo: 8,
-      permiteVendaCasco: true,
-      maisUtilizado: true,
-      vendasCount: 0,
-    };
-    produtos.push(prodGas, prodAgua);
+    const produtosSeed: Produto[] = modulosResolvidos.includes('vasilhames')
+      ? [
+          {
+            id: `p_${Date.now()}_gas`,
+            empresaId: novaEmpresa.id,
+            codigo: 'GAS-P13',
+            nome: 'Gás de Cozinha P13 (GLP 13kg)',
+            marca: 'Ultragaz / Nacional',
+            unidadeMedida: 'UN',
+            categoria: 'GAS',
+            tipoVasilhame: 'P13',
+            precoRecarga: 115.0,
+            precoCompleto: 280.0,
+            estoqueCheio: 50,
+            estoqueVazio: 30,
+            estoqueMinimo: 10,
+            permiteVendaCasco: true,
+            maisUtilizado: true,
+            vendasCount: 0,
+          },
+          {
+            id: `p_${Date.now()}_agua`,
+            empresaId: novaEmpresa.id,
+            codigo: 'AGUA-20L',
+            nome: 'Água Mineral Galão 20L',
+            marca: 'Fonte Natural',
+            unidadeMedida: 'UN',
+            categoria: 'AGUA',
+            tipoVasilhame: 'P20L',
+            precoRecarga: 15.0,
+            precoCompleto: 45.0,
+            estoqueCheio: 40,
+            estoqueVazio: 20,
+            estoqueMinimo: 8,
+            permiteVendaCasco: true,
+            maisUtilizado: true,
+            vendasCount: 0,
+          },
+        ]
+      : [
+          {
+            id: `p_${Date.now()}_starter`,
+            empresaId: novaEmpresa.id,
+            codigo: 'PROD-001',
+            nome: 'Produto Exemplo',
+            marca: 'Padrão',
+            unidadeMedida: 'UN',
+            categoria: 'OUTROS',
+            tipoVasilhame: 'NENHUM',
+            precoRecarga: 25.0,
+            precoCompleto: 25.0,
+            estoqueCheio: 20,
+            estoqueVazio: 0,
+            estoqueMinimo: 5,
+            permiteVendaCasco: false,
+            maisUtilizado: true,
+            vendasCount: 0,
+          },
+        ];
+    produtos.push(...produtosSeed);
 
     // 3. Sincronização com Supabase se configurado
     try {
       const supabase = getSupabase();
       if (supabase) {
-        await supabase
-          .from('empresas')
-          .insert([
-            {
-              id: novaEmpresa.id,
-              razao_social: novaEmpresa.razaoSocial,
-              nome_fantasia: novaEmpresa.nomeFantasia,
-              cnpj: novaEmpresa.cnpj,
-              telefone: novaEmpresa.telefone,
-              email: novaEmpresa.email,
-              cep: novaEmpresa.cep,
-              cidade: novaEmpresa.cidade,
-              estado: novaEmpresa.estado,
-              endereco: novaEmpresa.endereco,
-              numero: novaEmpresa.numero,
-              bairro: novaEmpresa.bairro,
-              complemento: novaEmpresa.complemento,
-              plano: novaEmpresa.plano,
-              status: novaEmpresa.status,
-              limite_usuarios: novaEmpresa.limiteUsuarios,
-              limite_pedidos_mes: novaEmpresa.limitePedidosMes,
-              valor_mensalidade: novaEmpresa.valorMensalidade,
-              observacoes: novaEmpresa.observacoes,
-              configuracoes: novaEmpresa.configuracoes,
-            },
-          ]);
+        const empInsertPayload = {
+          id: novaEmpresa.id,
+          razao_social: novaEmpresa.razaoSocial,
+          nome_fantasia: novaEmpresa.nomeFantasia,
+          cnpj: novaEmpresa.cnpj,
+          telefone: novaEmpresa.telefone,
+          email: novaEmpresa.email,
+          cep: novaEmpresa.cep,
+          cidade: novaEmpresa.cidade,
+          estado: novaEmpresa.estado,
+          endereco: novaEmpresa.endereco,
+          numero: novaEmpresa.numero,
+          bairro: novaEmpresa.bairro,
+          complemento: novaEmpresa.complemento,
+          plano: novaEmpresa.plano,
+          status: novaEmpresa.status,
+          limite_usuarios: novaEmpresa.limiteUsuarios,
+          limite_pedidos_mes: novaEmpresa.limitePedidosMes,
+          valor_mensalidade: novaEmpresa.valorMensalidade,
+          observacoes: novaEmpresa.observacoes,
+          modulos_ativos: novaEmpresa.modulosAtivos,
+          configuracoes: novaEmpresa.configuracoes,
+        };
+        const { error: errInsertEmp } = await supabase.from('empresas').insert([empInsertPayload]);
+        if (errInsertEmp) {
+          const { modulos_ativos: _omit, ...fallbackPayload } = empInsertPayload;
+          await supabase.from('empresas').insert([fallbackPayload]);
+        }
+
+        await sincronizarEmpresaModulosSupabase(novaEmpresa.id, modulosResolvidos, 'PLANO');
 
         await supabase
           .from('usuarios')
@@ -2264,57 +3614,40 @@ Se algum campo não for identificado no documento, retorne null para ele.`;
             },
           ]);
 
-        await supabase
-          .from('bairros_taxas')
-          .insert([
-            {
-              id: bairroCentro.id,
-              empresa_id: novaEmpresa.id,
-              nome: bairroCentro.nome,
-              taxa_entrega: bairroCentro.taxaEntrega,
-              tempo_medio_min: bairroCentro.tempoMedioMin,
-              ativo: true,
-            },
-          ]);
+        if (bairroCentro) {
+          await supabase
+            .from('bairros_taxas')
+            .insert([
+              {
+                id: bairroCentro.id,
+                empresa_id: novaEmpresa.id,
+                nome: bairroCentro.nome,
+                taxa_entrega: bairroCentro.taxaEntrega,
+                tempo_medio_min: bairroCentro.tempoMedioMin,
+                ativo: true,
+              },
+            ]);
+        }
 
-        await supabase
-          .from('produtos')
-          .insert([
-            {
-              id: prodGas.id,
-              empresa_id: novaEmpresa.id,
-              codigo: prodGas.codigo,
-              nome: prodGas.nome,
-              marca: prodGas.marca,
-              unidade_medida: prodGas.unidadeMedida,
-              categoria: prodGas.categoria,
-              tipo_vasilhame: prodGas.tipoVasilhame,
-              preco_recarga: prodGas.precoRecarga,
-              preco_completo: prodGas.precoCompleto,
-              estoque_cheio: prodGas.estoqueCheio,
-              estoque_vazio: prodGas.estoqueVazio,
-              estoque_minimo: prodGas.estoqueMinimo,
-              permite_venda_casco: prodGas.permiteVendaCasco,
-              mais_utilizado: true,
-            },
-            {
-              id: prodAgua.id,
-              empresa_id: novaEmpresa.id,
-              codigo: prodAgua.codigo,
-              nome: prodAgua.nome,
-              marca: prodAgua.marca,
-              unidade_medida: prodAgua.unidadeMedida,
-              categoria: prodAgua.categoria,
-              tipo_vasilhame: prodAgua.tipoVasilhame,
-              preco_recarga: prodAgua.precoRecarga,
-              preco_completo: prodAgua.precoCompleto,
-              estoque_cheio: prodAgua.estoqueCheio,
-              estoque_vazio: prodAgua.estoqueVazio,
-              estoque_minimo: prodAgua.estoqueMinimo,
-              permite_venda_casco: prodAgua.permiteVendaCasco,
-              mais_utilizado: true,
-            },
-          ]);
+        await supabase.from('produtos').insert(
+          produtosSeed.map((prod) => ({
+            id: prod.id,
+            empresa_id: novaEmpresa.id,
+            codigo: prod.codigo,
+            nome: prod.nome,
+            marca: prod.marca,
+            unidade_medida: prod.unidadeMedida,
+            categoria: prod.categoria,
+            tipo_vasilhame: prod.tipoVasilhame,
+            preco_recarga: prod.precoRecarga,
+            preco_completo: prod.precoCompleto,
+            estoque_cheio: prod.estoqueCheio,
+            estoque_vazio: prod.estoqueVazio,
+            estoque_minimo: prod.estoqueMinimo,
+            permite_venda_casco: prod.permiteVendaCasco,
+            mais_utilizado: true,
+          }))
+        );
       }
     } catch (err: any) {
       console.warn('[Supabase Sync Error]:', err?.message || err);
@@ -2323,12 +3656,12 @@ Se algum campo não for identificado no documento, retorne null para ele.`;
     res.status(201).json({
       sucesso: true,
       ...novaEmpresa,
-      usuarioAdmin: novoUsuarioAdmin,
+      usuarioAdmin: sanitizeUsuario(novoUsuarioAdmin),
       credenciais: {
         nome: novoUsuarioAdmin.nome,
         login: novoUsuarioAdmin.login,
         email: novoUsuarioAdmin.email,
-        senha: novoUsuarioAdmin.senha,
+        senha: adminSenhaPlana,
         pinAcesso: novoUsuarioAdmin.pinAcesso,
         perfil: 'ADMIN',
         cargo: novoUsuarioAdmin.cargo,
@@ -2337,10 +3670,20 @@ Se algum campo não for identificado no documento, retorne null para ele.`;
         empresaId: novaEmpresa.id,
       },
     });
+
+    syncSupabaseAuthUser(novoUsuarioAdmin.email, adminSenhaPlana, {
+      nome: novoUsuarioAdmin.nome,
+      empresaId: novaEmpresa.id,
+      perfil: 'ADMIN',
+      cargo: novoUsuarioAdmin.cargo,
+    });
   });
 
-  app.put('/api/empresas/:id', async (req, res) => {
+  app.put('/api/empresas/:id', async (req: any, res) => {
     const { id } = req.params;
+    if (!req.isSuperAdmin && !(req.user?.perfil === 'ADMIN' && req.empresaId === id)) {
+      return res.status(403).json({ error: 'Acesso negado: apenas o Super Admin ou o Admin da empresa podem editar estes dados.' });
+    }
     const emp = empresas.find((e) => e.id === id);
     if (!emp) return res.status(404).json({ error: 'Empresa não encontrada' });
 
@@ -2357,13 +3700,42 @@ Se algum campo não for identificado no documento, retorne null para ele.`;
     if (dados.numero !== undefined) emp.numero = dados.numero;
     if (dados.bairro !== undefined) emp.bairro = dados.bairro;
     if (dados.complemento !== undefined) emp.complemento = dados.complemento;
-    if (dados.plano !== undefined) emp.plano = dados.plano;
-    if (dados.status !== undefined) emp.status = dados.status;
-    if (dados.limiteUsuarios !== undefined) emp.limiteUsuarios = Number(dados.limiteUsuarios);
-    if (dados.limitePedidosMes !== undefined) emp.limitePedidosMes = Number(dados.limitePedidosMes);
-    if (dados.valorMensalidade !== undefined) emp.valorMensalidade = Number(dados.valorMensalidade);
-    if (dados.observacoes !== undefined) emp.observacoes = dados.observacoes;
-    if (dados.configuracoes !== undefined) emp.configuracoes = { ...emp.configuracoes, ...dados.configuracoes };
+    if (req.isSuperAdmin) {
+      if (dados.plano !== undefined) emp.plano = dados.plano;
+      if (dados.status !== undefined) emp.status = dados.status;
+      if (dados.limiteUsuarios !== undefined) emp.limiteUsuarios = Number(dados.limiteUsuarios);
+      if (dados.limitePedidosMes !== undefined) emp.limitePedidosMes = Number(dados.limitePedidosMes);
+      if (dados.valorMensalidade !== undefined) emp.valorMensalidade = Number(dados.valorMensalidade);
+      if (dados.observacoes !== undefined) emp.observacoes = dados.observacoes;
+      if (Array.isArray(dados.modulosAtivos)) {
+        emp.modulosAtivos = normalizarModulosComDependencias(dados.modulosAtivos);
+      }
+    }
+    if (dados.configuracoes && typeof dados.configuracoes === 'object') {
+      const cfg = dados.configuracoes;
+      const cfgSegura = req.isSuperAdmin
+        ? cfg
+        : {
+            ...(cfg.logoUrl !== undefined ? { logoUrl: cfg.logoUrl } : {}),
+            ...(cfg.corTema !== undefined ? { corTema: cfg.corTema } : {}),
+            ...(cfg.cobrarTaxaEntregaPadrao !== undefined
+              ? { cobrarTaxaEntregaPadrao: Number(cfg.cobrarTaxaEntregaPadrao) }
+              : {}),
+            ...(cfg.percentualCashback !== undefined
+              ? { percentualCashback: Math.max(0, Number(cfg.percentualCashback) || 0) }
+              : {}),
+            ...(cfg.diasBloqueioFiado !== undefined
+              ? { diasBloqueioFiado: Math.max(0, Number(cfg.diasBloqueioFiado) || 0) }
+              : {}),
+            ...(cfg.minutosAntecedenciaAgenda !== undefined
+              ? { minutosAntecedenciaAgenda: Math.max(0, Number(cfg.minutosAntecedenciaAgenda) || 0) }
+              : {}),
+            ...(cfg.bloquearDespachoAcimaCapacidade !== undefined
+              ? { bloquearDespachoAcimaCapacidade: Boolean(cfg.bloquearDespachoAcimaCapacidade) }
+              : {}),
+          };
+      emp.configuracoes = { ...emp.configuracoes, ...cfgSegura };
+    }
     emp.ultimoAcesso = new Date().toISOString();
 
     // Atualização opcional do Administrador Master da Empresa existente
@@ -2380,38 +3752,49 @@ Se algum campo não for identificado no documento, retorne null para ele.`;
       const adminPin = adminData.pinAcesso?.trim();
       const adminTelefone = adminData.telefone?.trim();
 
+      const targetLoginCheck = adminEmail || adminLogin;
+      if (targetLoginCheck) {
+        const conflito = usuarios.find(
+          (u) =>
+            u.id !== adminUsr?.id &&
+            ((u.login && u.login.toLowerCase().trim() === targetLoginCheck) ||
+              (u.email && u.email.toLowerCase().trim() === targetLoginCheck))
+        );
+        if (conflito) {
+          return res.status(400).json({
+            error: `Já existe outro usuário utilizando o login/e-mail "${targetLoginCheck}".`,
+          });
+        }
+      }
+
       if (!adminUsr) {
         // Se a empresa ainda não tinha um admin cadastrado, cria um agora
         const cleanFantasia = emp.nomeFantasia.toLowerCase().replace(/[^a-z0-9]/g, '');
         const emailFinal = adminEmail || emp.email || `admin@${cleanFantasia || emp.id}.com.br`;
+        const senhaInicial = adminSenha || 'Admin@123';
         adminUsr = {
           id: `usr_${Date.now()}_${Math.floor(Math.random() * 1000)}`,
           empresaId: emp.id,
           nome: adminNome || `Admin ${emp.nomeFantasia}`,
           login: emailFinal,
           email: emailFinal,
-          senha: adminSenha || 'Admin@123',
-          pinAcesso: adminPin || '1234',
+          senha: hashSenha(senhaInicial),
+          pinAcesso: normalizarPinAcesso(adminPin, '1234'),
           telefone: adminTelefone || emp.telefone || '',
           perfil: 'ADMIN',
           cargo: 'Diretor / Administrador',
           ativo: true,
-          permissoes: {
-            emitirPedidos: true,
-            despacharPedidos: true,
-            cancelarPedidos: true,
-            editarPedidos: true,
-            devolverPedidos: true,
-            realizarAcertoCaixa: true,
-            ajustarEstoque: true,
-            verDashboardGerencial: true,
-            acessarCadastros: true,
-            gerenciarUsuarios: true,
-            importarErp: true,
-          },
+          permissoes: { ...defaultPermissoes.ADMIN },
           criadoEm: new Date().toISOString(),
         };
         usuarios.push(adminUsr);
+        if (adminSenha || !adminData.senha) {
+          await syncSupabaseAuthUser(adminUsr.email, senhaInicial, {
+            nome: adminUsr.nome,
+            empresaId: emp.id,
+            perfil: 'ADMIN',
+          });
+        }
       } else {
         if (adminNome) adminUsr.nome = adminNome;
         if (adminEmail) {
@@ -2421,8 +3804,15 @@ Se algum campo não for identificado no documento, retorne null para ele.`;
           adminUsr.login = adminLogin;
         }
         if (adminTelefone !== undefined) adminUsr.telefone = adminTelefone;
-        if (adminPin) adminUsr.pinAcesso = adminPin;
-        if (adminSenha) adminUsr.senha = adminSenha;
+        if (adminPin) adminUsr.pinAcesso = normalizarPinAcesso(adminPin, adminUsr.pinAcesso || '1234');
+        if (adminSenha) {
+          adminUsr.senha = hashSenha(adminSenha);
+          await syncSupabaseAuthUser(adminUsr.email || adminUsr.login, adminSenha, {
+            nome: adminUsr.nome,
+            empresaId: emp.id,
+            perfil: adminUsr.perfil,
+          });
+        }
         adminUsr.ativo = true;
       }
 
@@ -2430,12 +3820,12 @@ Se algum campo não for identificado no documento, retorne null para ele.`;
       const permissoesAdmin = adminUsr.permissoes || defaultPermissoes.ADMIN;
       adminUsr.permissoes = permissoesAdmin;
 
-      // Se foi fornecida senha ou solicitação explícita, inclui credenciais no retorno
+      // Nunca retornar a senha armazenada/hash; apenas retorna se nova senha foi explicitamente informada
       credenciaisGeradas = {
         nome: adminUsr.nome,
         login: adminUsr.login,
         email: adminUsr.email,
-        senha: adminSenha || adminUsr.senha || '(Mantida anterior)',
+        senha: adminSenha || '(Mantida anterior)',
         pinAcesso: adminUsr.pinAcesso || '1234',
         telefone: adminUsr.telefone || emp.telefone || '',
         perfil: 'ADMIN',
@@ -2499,6 +3889,7 @@ Se algum campo não for identificado no documento, retorne null para ele.`;
           limite_pedidos_mes: emp.limitePedidosMes,
           valor_mensalidade: emp.valorMensalidade,
           observacoes: emp.observacoes,
+          modulos_ativos: emp.modulosAtivos ?? null,
           configuracoes: emp.configuracoes,
           ultimo_acesso: emp.ultimoAcesso,
         };
@@ -2507,6 +3898,10 @@ Se algum campo não for identificado no documento, retorne null para ele.`;
           .from('empresas')
           .update(payloadCompleto)
           .eq('id', emp.id);
+
+        if (emp.modulosAtivos) {
+          await sincronizarEmpresaModulosSupabase(emp.id, emp.modulosAtivos, 'ADDON', emp);
+        }
 
         if (updateError) {
           console.warn('[Supabase] Tentando update com campos essenciais:', updateError.message);
@@ -2539,18 +3934,18 @@ Se algum campo não for identificado no documento, retorne null para ele.`;
       sucesso: true,
       ...emp,
       empresa: emp,
-      usuarioAdmin: usuarioAdminAtualizado,
+      usuarioAdmin: usuarioAdminAtualizado ? sanitizeUsuario(usuarioAdminAtualizado) : null,
       credenciais: credenciaisGeradas,
     });
   });
 
   // 1.2.3 Obter Administrador Master de uma Empresa Específica (Protegido para Admin / Super Admin)
-  app.get('/api/empresas/:id/admin', (req, res) => {
+  app.get('/api/empresas/:id/admin', (req: any, res) => {
     const { id } = req.params;
-    const callerId = req.headers ? (req.headers['x-user-id'] as string) : null;
-    const caller = callerId ? usuarios.find((u) => u.id === callerId && u.ativo) : null;
-    const isSuperAdmin = caller && caller.perfil === 'SUPER_ADMIN';
-    const isEmpresaAdmin = caller && caller.empresaId === id && (caller.perfil === 'ADMIN' || caller.perfil === 'GERENTE');
+    const isSuperAdmin = Boolean(req.isSuperAdmin);
+    const isEmpresaAdmin = Boolean(
+      req.user && req.user.empresaId === id && (req.user.perfil === 'ADMIN' || req.user.perfil === 'GERENTE')
+    );
 
     if (!isSuperAdmin && !isEmpresaAdmin) {
       return res.status(403).json({ error: 'Acesso negado: dados confidenciais restritos ao administrador.' });
@@ -2568,25 +3963,13 @@ Se algum campo não for identificado no documento, retorne null para ele.`;
         nome: `Administrador - ${emp.nomeFantasia}`,
         login: `admin_${emp.nomeFantasia.toLowerCase().replace(/[^a-z0-9]/g, '') || emp.id}`,
         email: emp.email || '',
-        senha: 'Admin@123',
+        senha: hashSenha('Admin@123'),
         pinAcesso: Math.floor(1000 + Math.random() * 9000).toString(),
         telefone: emp.telefone || '',
         perfil: 'ADMIN',
         cargo: 'Diretor / Administrador',
         ativo: true,
-        permissoes: {
-          emitirPedidos: true,
-          despacharPedidos: true,
-          cancelarPedidos: true,
-          editarPedidos: true,
-          devolverPedidos: true,
-          realizarAcertoCaixa: true,
-          ajustarEstoque: true,
-          verDashboardGerencial: true,
-          acessarCadastros: true,
-          gerenciarUsuarios: true,
-          importarErp: true,
-        },
+        permissoes: { ...defaultPermissoes.ADMIN },
         criadoEm: new Date().toISOString(),
       };
       usuarios.push(admin);
@@ -2603,7 +3986,7 @@ Se algum campo não for identificado no documento, retorne null para ele.`;
         login: admin.login,
         email: admin.email,
         telefone: admin.telefone || emp.telefone || '',
-        pinAcesso: admin.pinAcesso || '',
+        pinAcesso: admin.pinAcesso ? '••••' : '',
         perfil: admin.perfil,
         cargo: admin.cargo,
         ativo: admin.ativo,
@@ -2613,12 +3996,12 @@ Se algum campo não for identificado no documento, retorne null para ele.`;
   });
 
   // 1.2.4 Redefinir Acesso / Senha do Administrador de uma Empresa (Protegido)
-  app.post('/api/empresas/:id/redefinir-acesso', async (req, res) => {
+  app.post('/api/empresas/:id/redefinir-acesso', async (req: any, res) => {
     const { id } = req.params;
-    const callerId = req.headers ? (req.headers['x-user-id'] as string) : null;
-    const caller = callerId ? usuarios.find((u) => u.id === callerId && u.ativo) : null;
-    const isSuperAdmin = caller && caller.perfil === 'SUPER_ADMIN';
-    const isEmpresaAdmin = caller && caller.empresaId === id && (caller.perfil === 'ADMIN' || caller.perfil === 'GERENTE');
+    const isSuperAdmin = Boolean(req.isSuperAdmin);
+    const isEmpresaAdmin = Boolean(
+      req.user && req.user.empresaId === id && req.user.perfil === 'ADMIN'
+    );
 
     if (!isSuperAdmin && !isEmpresaAdmin) {
       return res.status(403).json({ error: 'Acesso negado: apenas o Super Admin ou o Admin da empresa podem redefinir o acesso.' });
@@ -2630,9 +4013,24 @@ Se algum campo não for identificado no documento, retorne null para ele.`;
     const { nome, login, email, senha, pinAcesso, telefone } = req.body;
     let admin = usuarios.find((u) => u.empresaId === id && (u.perfil === 'ADMIN' || u.perfil === 'GERENTE'));
 
-    const novaSenha = senha?.trim() || Math.random().toString(36).slice(-8) + '!';
-    const novoPin = pinAcesso?.trim() || Math.floor(1000 + Math.random() * 9000).toString();
+    const novaSenhaPlana = senha?.trim() || Math.random().toString(36).slice(-8) + '!';
+    const novoPin = normalizarPinAcesso(
+      pinAcesso,
+      Math.floor(1000 + Math.random() * 9000).toString()
+    );
     const emailFinal = (email || login || emp.email || '').trim().toLowerCase();
+
+    if (emailFinal) {
+      const conflito = usuarios.find(
+        (u) =>
+          u.id !== admin?.id &&
+          ((u.login && u.login.toLowerCase().trim() === emailFinal) ||
+            (u.email && u.email.toLowerCase().trim() === emailFinal))
+      );
+      if (conflito) {
+        return res.status(400).json({ error: `Já existe outro usuário utilizando o e-mail/login "${emailFinal}".` });
+      }
+    }
 
     if (!admin) {
       admin = {
@@ -2641,25 +4039,13 @@ Se algum campo não for identificado no documento, retorne null para ele.`;
         nome: nome?.trim() || `Admin ${emp.nomeFantasia}`,
         login: emailFinal || `admin_${emp.nomeFantasia.toLowerCase().replace(/[^a-z0-9]/g, '')}`,
         email: emailFinal || emp.email || '',
-        senha: novaSenha,
+        senha: hashSenha(novaSenhaPlana),
         pinAcesso: novoPin,
         telefone: telefone?.trim() || emp.telefone || '',
         perfil: 'ADMIN',
         cargo: 'Diretor / Administrador',
         ativo: true,
-        permissoes: {
-          emitirPedidos: true,
-          despacharPedidos: true,
-          cancelarPedidos: true,
-          editarPedidos: true,
-          devolverPedidos: true,
-          realizarAcertoCaixa: true,
-          ajustarEstoque: true,
-          verDashboardGerencial: true,
-          acessarCadastros: true,
-          gerenciarUsuarios: true,
-          importarErp: true,
-        },
+        permissoes: { ...defaultPermissoes.ADMIN },
         criadoEm: new Date().toISOString(),
       };
       usuarios.push(admin);
@@ -2670,7 +4056,7 @@ Se algum campo não for identificado no documento, retorne null para ele.`;
         admin.login = emailFinal;
       }
       if (telefone !== undefined) admin.telefone = telefone.trim();
-      admin.senha = novaSenha;
+      admin.senha = hashSenha(novaSenhaPlana);
       admin.pinAcesso = novoPin;
       admin.ativo = true;
     }
@@ -2698,6 +4084,11 @@ Se algum campo não for identificado no documento, retorne null para ele.`;
             },
           ]);
       }
+      await syncSupabaseAuthUser(admin.email || admin.login, novaSenhaPlana, {
+        nome: admin.nome,
+        empresaId: emp.id,
+        perfil: admin.perfil,
+      });
     } catch (e: any) {
       console.warn('[Supabase] Erro ao redefinir acesso:', e?.message || e);
     }
@@ -2706,12 +4097,12 @@ Se algum campo não for identificado no documento, retorne null para ele.`;
       sucesso: true,
       mensagem: 'Credenciais de acesso redefinidas com sucesso!',
       empresa: emp,
-      usuarioAdmin: admin,
+      usuarioAdmin: sanitizeUsuario(admin),
       credenciais: {
         nome: admin.nome,
         login: admin.login,
         email: admin.email,
-        senha: novaSenha,
+        senha: novaSenhaPlana,
         pinAcesso: novoPin,
         telefone: admin.telefone || emp.telefone || '',
         perfil: 'ADMIN',
@@ -2723,12 +4114,34 @@ Se algum campo não for identificado no documento, retorne null para ele.`;
     });
   });
 
-  app.delete('/api/empresas/:id', (req, res) => {
+  app.delete('/api/empresas/:id', async (req: any, res) => {
+    if (!req.isSuperAdmin) {
+      return res.status(403).json({ error: 'Apenas o Super Admin pode excluir empresas.' });
+    }
     const { id } = req.params;
     const index = empresas.findIndex((e) => e.id === id);
     if (index === -1) return res.status(404).json({ error: 'Empresa não encontrada' });
 
     const [removida] = empresas.splice(index, 1);
+
+    // Remove registros vinculados da memória para evitar sessões/usuários órfãos
+    usuarios = usuarios.filter((u) => u.empresaId !== id);
+    bairros = bairros.filter((b) => b.empresaId !== id);
+    produtos = produtos.filter((p) => p.empresaId !== id);
+    clientes = clientes.filter((c) => c.empresaId !== id);
+    entregadores = entregadores.filter((e) => e.empresaId !== id);
+    veiculos = veiculos.filter((v) => v.empresaId !== id);
+    colaboradores = colaboradores.filter((c) => c.empresaId !== id);
+
+    try {
+      const supabase = getSupabase();
+      if (supabase) {
+        await supabase.from('empresas').delete().eq('id', id);
+      }
+    } catch (err: any) {
+      console.warn('[Supabase] Erro ao excluir empresa:', err?.message || err);
+    }
+
     res.json({ sucesso: true, empresa: removida });
   });
 
@@ -3283,13 +4696,19 @@ Se algum campo não for identificado no documento, retorne null para ele.`;
   });
 
   // 1.2.1 Sincronização Manual / Re-sincronização do Supabase
-  app.get('/api/supabase/sync', async (req, res) => {
+  app.get('/api/supabase/sync', async (req: any, res) => {
     const result = await syncFromSupabase();
+    if (!req.isSuperAdmin) {
+      return res.json({ success: result.success, mensagem: result.mensagem, error: result.error });
+    }
     res.json(result);
   });
 
-  app.post('/api/supabase/sync', async (req, res) => {
+  app.post('/api/supabase/sync', async (req: any, res) => {
     const result = await syncFromSupabase();
+    if (!req.isSuperAdmin) {
+      return res.json({ success: result.success, mensagem: result.mensagem, error: result.error });
+    }
     res.json(result);
   });
 
@@ -3299,11 +4718,29 @@ Se algum campo não for identificado no documento, retorne null para ele.`;
     const loginFormatado = String(login || '').toLowerCase().trim();
     const senhaOuPin = String(senha || pin || '').trim();
 
-    if (!loginFormatado && !senhaOuPin) {
-      return res.status(400).json({ error: 'Informe suas credenciais para autenticar.' });
+    if (!loginFormatado || !senhaOuPin) {
+      return res.status(400).json({ error: 'Informe seu login/e-mail/CNPJ e senha para autenticar.' });
     }
 
     try {
+      await Promise.all([getFreshUsuarios(), getFreshEmpresas(), getFreshRoles(), getFreshUserRoleAssignments()]);
+
+      const validarStatusUsuarioEEmpresa = (usr: Usuario): string | null => {
+        if (!usr.ativo) {
+          return 'Sua conta de usuário está desativada. Contate o administrador.';
+        }
+        if (usr.perfil !== 'SUPER_ADMIN' && usr.empresaId) {
+          const empUser = empresas.find((e) => e.id === usr.empresaId);
+          if (empUser?.status === 'BLOQUEADO') {
+            return 'O acesso desta empresa está bloqueado. Contate o administrador da plataforma.';
+          }
+          if (empUser?.status === 'PENDENTE') {
+            return 'O cadastro desta empresa ainda está pendente de liberação.';
+          }
+        }
+        return null;
+      };
+
       const supabase = getSupabase();
       if (supabase && loginFormatado.includes('@') && senhaOuPin) {
         // Tenta autenticação real no Supabase Auth se houver e-mail e senha
@@ -3338,8 +4775,14 @@ Se algum campo não for identificado no documento, retorne null para ele.`;
             usuarios.push(usuarioEncontrado);
           }
 
+          const bloqueioMsg = validarStatusUsuarioEEmpresa(usuarioEncontrado);
+          if (bloqueioMsg) {
+            return res.status(403).json({ error: bloqueioMsg });
+          }
+
+          usuarioEncontrado.ultimoAcesso = new Date().toISOString();
           const emp = usuarioEncontrado.empresaId
-            ? empresas.find((e) => e.id === usuarioEncontrado.empresaId)
+            ? empresas.find((e) => e.id === usuarioEncontrado!.empresaId)
             : null;
 
           const tokenJwt = gerarTokenJwt({
@@ -3351,7 +4794,7 @@ Se algum campo não for identificado no documento, retorne null para ele.`;
 
           return res.json({
             sucesso: true,
-            usuario: sanitizeUsuario(usuarioEncontrado),
+            usuario: enrichUsuarioWithRoles(sanitizeUsuario(usuarioEncontrado)),
             empresa: emp || null,
             token: tokenJwt,
             modo: 'SUPABASE_AUTH',
@@ -3359,76 +4802,52 @@ Se algum campo não for identificado no documento, retorne null para ele.`;
         }
       }
 
-      // Fallback em memória / Local
-      let usuarioLocal: Usuario | undefined;
+      // Fallback em memória / Banco delivery.usuarios
+      let usuarioLocal: Usuario | undefined = usuarios.find(
+        (u) =>
+          (u.login && u.login.toLowerCase().trim() === loginFormatado) ||
+          (u.email && u.email.toLowerCase().trim() === loginFormatado)
+      );
 
-      if (loginFormatado) {
-        // 1. Tenta buscar usuário por login exato ou e-mail exato (trim e case-insensitive)
-        usuarioLocal = usuarios.find(
-          (u) =>
-            u.ativo &&
-            ((u.login && u.login.toLowerCase().trim() === loginFormatado) ||
-              (u.email && u.email.toLowerCase().trim() === loginFormatado))
-        );
+      // Se não achou por login ou e-mail direto, tenta associar pela empresa (CNPJ ou E-mail da empresa)
+      if (!usuarioLocal) {
+        const cleanLoginDigitos = loginFormatado.replace(/\D/g, '');
+        const empMatch = empresas.find((e) => {
+          const cleanCnpj = (e.cnpj || '').replace(/\D/g, '');
+          const cleanTel = (e.telefone || '').replace(/\D/g, '');
+          return (
+            (cleanLoginDigitos.length === 14 && cleanCnpj === cleanLoginDigitos) ||
+            (cleanLoginDigitos.length >= 8 && cleanTel.endsWith(cleanLoginDigitos)) ||
+            (e.email && e.email.toLowerCase().trim() === loginFormatado)
+          );
+        });
 
-        // 1.1 Se não achou por login ou e-mail direto, tenta associar pela empresa (CNPJ ou E-mail da empresa)
-        if (!usuarioLocal) {
-          const cleanLoginDigitos = loginFormatado.replace(/\D/g, '');
-          const empMatch = empresas.find((e) => {
-            const cleanCnpj = (e.cnpj || '').replace(/\D/g, '');
-            const cleanTel = (e.telefone || '').replace(/\D/g, '');
-            return (
-              (cleanLoginDigitos.length === 14 && cleanCnpj === cleanLoginDigitos) ||
-              (cleanLoginDigitos.length >= 8 && cleanTel.endsWith(cleanLoginDigitos)) ||
-              (e.email && e.email.toLowerCase().trim() === loginFormatado)
-            );
-          });
-
-          if (empMatch) {
-            usuarioLocal = usuarios.find(
-              (u) => u.empresaId === empMatch.id && u.ativo && (u.perfil === 'ADMIN' || u.perfil === 'GERENTE')
-            );
-          }
+        if (empMatch) {
+          usuarioLocal = usuarios.find(
+            (u) => u.empresaId === empMatch.id && (u.perfil === 'ADMIN' || u.perfil === 'GERENTE')
+          );
         }
-
-        if (usuarioLocal) {
-          // Senha ou PIN OBRIGATÓRIOS quando o usuário for identificado por login/email/empresa
-          if (!senhaOuPin) {
-            return res.status(401).json({ error: 'Senha ou PIN é obrigatório.' });
-          }
-          const pinValido = Boolean(usuarioLocal.pinAcesso && usuarioLocal.pinAcesso.trim() === senhaOuPin);
-          const senhaValida = Boolean(usuarioLocal.senha && usuarioLocal.senha.trim() === senhaOuPin);
-
-          if (!pinValido && !senhaValida) {
-            return res.status(401).json({ error: 'Credenciais inválidas. Verifique seu login, senha ou PIN.' });
-          }
-        } else {
-          // 2. Se o campo login tiver apenas um PIN, busca prioritariamente em usuários normais (NÃO super admin)
-          const pinBuscado = senhaOuPin || loginFormatado;
-          if (pinBuscado) {
-            usuarioLocal = usuarios.find(
-              (u) => u.ativo && u.pinAcesso && u.pinAcesso.trim() === pinBuscado && u.perfil !== 'SUPER_ADMIN'
-            );
-
-            // 3. Se não achou usuário comum e for PIN do Super Admin
-            if (!usuarioLocal) {
-              usuarioLocal = usuarios.find(
-                (u) => u.ativo && u.pinAcesso && u.pinAcesso.trim() === pinBuscado && u.perfil === 'SUPER_ADMIN'
-              );
-            }
-          }
-        }
-      } else if (senhaOuPin) {
-        // Apenas PIN fornecido no payload
-        usuarioLocal = usuarios.find(
-          (u) => u.ativo && u.pinAcesso && u.pinAcesso === senhaOuPin
-        );
       }
 
       if (usuarioLocal) {
+        const bloqueioMsg = validarStatusUsuarioEEmpresa(usuarioLocal);
+        if (bloqueioMsg) {
+          return res.status(403).json({ error: bloqueioMsg });
+        }
+
+        const senhaValida = verificarSenha(senhaOuPin, usuarioLocal.senha);
+        // Para SUPER_ADMIN, exige exclusivamente validação de senha (nunca PIN curto genérico)
+        const pinValido =
+          usuarioLocal.perfil !== 'SUPER_ADMIN' &&
+          Boolean(usuarioLocal.pinAcesso && usuarioLocal.pinAcesso.trim() === senhaOuPin);
+
+        if (!pinValido && !senhaValida) {
+          return res.status(401).json({ error: 'Credenciais inválidas. Verifique seu login, senha ou PIN.' });
+        }
+
         usuarioLocal.ultimoAcesso = new Date().toISOString();
         const emp = usuarioLocal.empresaId
-          ? empresas.find((e) => e.id === usuarioLocal.empresaId)
+          ? empresas.find((e) => e.id === usuarioLocal!.empresaId)
           : null;
 
         const tokenJwt = gerarTokenJwt({
@@ -3440,14 +4859,14 @@ Se algum campo não for identificado no documento, retorne null para ele.`;
 
         return res.json({
           sucesso: true,
-          usuario: sanitizeUsuario(usuarioLocal),
+          usuario: enrichUsuarioWithRoles(sanitizeUsuario(usuarioLocal)),
           empresa: emp || null,
           token: tokenJwt,
           modo: 'LOCAL_DEV',
         });
       }
 
-      return res.status(401).json({ error: 'Credenciais inválidas. Verifique seu login, e-mail ou PIN.' });
+      return res.status(401).json({ error: 'Credenciais inválidas. Verifique seu login, e-mail ou senha.' });
     } catch (err: any) {
       console.error('[Auth] Login error:', err);
       res.status(500).json({ error: 'Erro interno na autenticação.' });
@@ -3455,19 +4874,30 @@ Se algum campo não for identificado no documento, retorne null para ele.`;
   });
 
   app.post('/api/auth/esqueci-senha', async (req, res) => {
-    const { email } = req.body;
-    if (!email) {
-      return res.status(400).json({ error: 'E-mail é obrigatório para recuperação' });
+    const email = String(req.body?.email || '').trim().toLowerCase();
+    if (!email || !email.includes('@')) {
+      return res.status(400).json({ error: 'Informe um e-mail válido para recuperação.' });
     }
 
     try {
       const supabase = getSupabase();
+      if (!supabase) {
+        return res.json({
+          sucesso: true,
+          mensagem: `Solicitação registrada para ${email}. Caso o serviço de e-mail não esteja ativo, peça ao administrador da sua empresa (ou Super Admin) para redefinir sua senha pelo painel de Acessos & Equipe.`,
+        });
+      }
+
+      const appUrl = process.env.APP_URL || `${req.protocol}://${req.get('host')}`;
       const { error } = await supabase.auth.resetPasswordForEmail(email, {
-        redirectTo: `${process.env.APP_URL}/auth/reset-password`, // Assumindo uma rota de reset
+        redirectTo: `${appUrl}/`,
       });
 
       if (error) {
-        return res.status(400).json({ error: error.message });
+        return res.json({
+          sucesso: true,
+          mensagem: `Solicitação recebida para ${email}. Se não receber o e-mail em instantes, solicite a redefinição direta ao administrador da sua empresa no módulo Acessos & Equipe.`,
+        });
       }
 
       res.json({
@@ -3481,14 +4911,14 @@ Se algum campo não for identificado no documento, retorne null para ele.`;
   });
 
   // 2. Bairros e Taxas de Entrega
-  app.get('/api/bairros', async (req, res) => {
+  app.get('/api/bairros', requireModule('delivery_rotas'), async (req, res) => {
     const bList = await getFreshBairros();
     const empId = getTargetEmpresaId(req);
     const resultado = empId ? bList.filter((b) => (b.empresaId || 'emp1') === empId) : bList;
     res.json(resultado);
   });
 
-  app.post('/api/bairros', async (req, res) => {
+  app.post('/api/bairros', requireModule('delivery_rotas'), requirePermission('acessarCadastros'), async (req, res) => {
     const empId = getTargetEmpresaId(req) || 'emp1';
     const { nome, taxaEntrega, tempoMedioMin, ativo = true } = req.body;
     if (!nome) return res.status(400).json({ error: 'Nome do bairro é obrigatório' });
@@ -3526,7 +4956,7 @@ Se algum campo não for identificado no documento, retorne null para ele.`;
     res.status(201).json(novoBairro);
   });
 
-  app.put('/api/bairros/:id', async (req, res) => {
+  app.put('/api/bairros/:id', requireModule('delivery_rotas'), requirePermission('acessarCadastros'), async (req, res) => {
     const { id } = req.params;
     const empId = getTargetEmpresaId(req);
     const bairro = bairros.find((b) => b.id === id);
@@ -3561,7 +4991,7 @@ Se algum campo não for identificado no documento, retorne null para ele.`;
     res.json(bairro);
   });
 
-  app.delete('/api/bairros/:id', async (req, res) => {
+  app.delete('/api/bairros/:id', requireModule('delivery_rotas'), requirePermission('acessarCadastros'), async (req, res) => {
     const { id } = req.params;
     const empId = getTargetEmpresaId(req);
     const index = bairros.findIndex((b) => b.id === id);
@@ -3588,7 +5018,7 @@ Se algum campo não for identificado no documento, retorne null para ele.`;
     res.json(resultado);
   });
 
-  app.post('/api/produtos', async (req, res) => {
+  app.post('/api/produtos', requirePermission('acessarCadastros', 'ajustarEstoque'), async (req, res) => {
     const dados = req.body;
     if (!dados.nome) {
       return res.status(400).json({ error: 'Nome do produto é obrigatório' });
@@ -3654,7 +5084,7 @@ Se algum campo não for identificado no documento, retorne null para ele.`;
     res.status(201).json(novoProduto);
   });
 
-  app.put('/api/produtos/:id', async (req, res) => {
+  app.put('/api/produtos/:id', requirePermission('acessarCadastros', 'ajustarEstoque'), async (req, res) => {
     const { id } = req.params;
     const empId = getTargetEmpresaId(req);
     const dados = req.body;
@@ -3818,10 +5248,10 @@ Se algum campo não for identificado no documento, retorne null para ele.`;
     });
   };
 
-  app.post('/api/produtos/importar', handleImportacaoProdutos);
-  app.post('/api/produtos/importar-erp', handleImportacaoProdutos);
+  app.post('/api/produtos/importar', requireModule('importador_erp'), requirePermission('importarErp'), handleImportacaoProdutos);
+  app.post('/api/produtos/importar-erp', requireModule('importador_erp'), requirePermission('importarErp'), handleImportacaoProdutos);
 
-  app.delete('/api/produtos/:id', async (req, res) => {
+  app.delete('/api/produtos/:id', requirePermission('acessarCadastros', 'ajustarEstoque'), async (req, res) => {
     const { id } = req.params;
     const empId = getTargetEmpresaId(req);
     const index = produtos.findIndex((p) => p.id === id);
@@ -3840,7 +5270,7 @@ Se algum campo não for identificado no documento, retorne null para ele.`;
     res.json({ sucesso: true });
   });
 
-  app.put('/api/produtos/:id/estoque', (req, res) => {
+  app.put('/api/produtos/:id/estoque', requireModule('estoque'), requirePermission('ajustarEstoque'), (req, res) => {
     const { id } = req.params;
     const empId = getTargetEmpresaId(req);
     const { estoqueCheio, estoqueVazio, motivo, usuarioResponsavel } = req.body;
@@ -3866,7 +5296,7 @@ Se algum campo não for identificado no documento, retorne null para ele.`;
   });
 
   // 3.1 Histórico & Ledger de Movimentações de Estoque e Vasilhames
-  app.get('/api/estoque/movimentacoes', (req, res) => {
+  app.get('/api/estoque/movimentacoes', requireModule('estoque'), (req, res) => {
     const empId = getTargetEmpresaId(req);
     const { produtoId, tipoVasilhame, tipoMovimentacao } = req.query as {
       produtoId?: string;
@@ -3883,7 +5313,7 @@ Se algum campo não for identificado no documento, retorne null para ele.`;
   });
 
   // 3.2 Ajuste Manual / Entrada de Carga de Vasilhames & Gás
-  app.post('/api/estoque/ajustar', (req, res) => {
+  app.post('/api/estoque/ajustar', requireModule('estoque'), requirePermission('ajustarEstoque'), (req, res) => {
     const { produtoId, tipoMovimentacao, quantidadeCheio, quantidadeVazio, motivo, usuarioResponsavel } = req.body;
     const empId = getTargetEmpresaId(req);
     const prod = produtos.find((p) => p.id === produtoId);
@@ -3911,7 +5341,7 @@ Se algum campo não for identificado no documento, retorne null para ele.`;
   });
 
   // 3.3 Ficha Técnica / Estrutura de Produtos (BOM)
-  app.get('/api/produtos/:id/estrutura', async (req, res) => {
+  app.get('/api/produtos/:id/estrutura', requireModule('producao'), async (req, res) => {
     const { id } = req.params;
     const empId = getTargetEmpresaId(req);
     const itens = produtosEstruturas.filter(
@@ -3927,17 +5357,27 @@ Se algum campo não for identificado no documento, retorne null para ele.`;
     res.json(itens);
   });
 
-  app.post('/api/produtos/:id/estrutura', async (req, res) => {
+  app.post('/api/produtos/:id/estrutura', requireModule('producao'), requirePermission('emitirPedidos', 'ajustarEstoque'), async (req, res) => {
     const { id } = req.params;
     const empId = getTargetEmpresaId(req) || 'emp1';
     const { itens } = req.body;
+
+    const prodPai = produtos.find((p) => p.id === id);
+    if (!prodPai) {
+      return res.status(404).json({ error: 'Produto não encontrado' });
+    }
+    if (!belongsToTenant(prodPai.empresaId, empId)) {
+      return res.status(403).json({ error: 'Acesso negado: este produto pertence a outra empresa.' });
+    }
 
     if (!Array.isArray(itens)) {
       return res.status(400).json({ error: 'Array de itens da estrutura é obrigatório' });
     }
 
     // Remove estrutura anterior do produto em memória
-    produtosEstruturas = produtosEstruturas.filter((e) => e.produtoPaiId !== id);
+    produtosEstruturas = produtosEstruturas.filter(
+      (e) => e.produtoPaiId !== id || !belongsToTenant(e.empresaId, empId)
+    );
 
     const novosItens: ItemEstruturaProduto[] = itens.map((it: any, idx: number) => ({
       id: it.id || `est_${id}_${Date.now()}_${idx}`,
@@ -3955,7 +5395,11 @@ Se algum campo não for identificado no documento, retorne null para ele.`;
     try {
       const supabase = getSupabase();
       if (supabase) {
-        await supabase.from('produtos_estruturas').delete().eq('produto_pai_id', id);
+        await supabase
+          .from('produtos_estruturas')
+          .delete()
+          .eq('produto_pai_id', id)
+          .eq('empresa_id', empId);
         if (novosItens.length > 0) {
           await supabase.from('produtos_estruturas').insert(novosItens.map((ni) => ({
             id: ni.id,
@@ -3977,17 +5421,34 @@ Se algum campo não for identificado no documento, retorne null para ele.`;
 
   // 3.4 Ordens de Produção (OP)
   let opCounter = 2000;
-  app.get('/api/producao/ordens', async (req, res) => {
+  app.get('/api/producao/ordens', requireModule('producao'), async (req, res) => {
     const empId = getTargetEmpresaId(req);
+    await Promise.all([getFreshRoles(), getFreshUserRoleAssignments(), getFreshUsuarios()]);
     const lista = empId ? ordensProducao.filter((op) => (op.empresaId || 'emp1') === empId) : [...ordensProducao];
-    const enriquecidas = lista.map((op) => ({
-      ...op,
-      insumos: ordensProducaoInsumos.filter((ins) => ins.ordemProducaoId === op.id)
-    }));
+    const enriquecidas = lista.map((op) => {
+      const role = op.roleId ? roles.find((r) => r.id === op.roleId) : undefined;
+      // Para OPs concluídas/canceladas, resolve o ocupante na data de conclusão/referência; para abertas, usa agora
+      const targetDate =
+        op.status === 'CONCLUIDA' || op.status === 'CANCELADA'
+          ? op.concluidoEm || op.dataPrevisaoEntrega || op.criadoEm
+          : new Date().toISOString();
+      const holder = op.roleId ? getRoleHolderAtDate(op.roleId, targetDate, op.empresaId) : null;
+      const executorUser = op.executedByUserId ? usuarios.find((u) => u.id === op.executedByUserId) : undefined;
+
+      return {
+        ...op,
+        roleName: role?.name || op.roleName,
+        responsibleUserId: holder?.userId || op.responsavelId,
+        responsibleUserName: holder?.userName || op.responsavelNome || (op.roleId ? 'Cargo vago' : undefined),
+        responsibleAssignmentType: holder?.assignmentType,
+        executedByUserName: executorUser?.nome,
+        insumos: ordensProducaoInsumos.filter((ins) => ins.ordemProducaoId === op.id),
+      };
+    });
     res.json(enriquecidas);
   });
 
-  app.post('/api/producao/ordens', async (req, res) => {
+  app.post('/api/producao/ordens', requireModule('producao'), requirePermission('emitirPedidos', 'ajustarEstoque'), async (req: any, res) => {
     try {
       const empId = getTargetEmpresaId(req) || 'emp1';
       const {
@@ -4000,13 +5461,17 @@ Se algum campo não for identificado no documento, retorne null para ele.`;
         clienteId,
         clienteNome,
         observacoes,
+        roleId,
         responsavelNome = 'Cozinha / Produção'
       } = req.body;
 
-      const prod = produtos.find((p) => p.id === produtoId);
+      const prod = produtos.find((p) => p.id === produtoId && belongsToTenant(p.empresaId, empId));
       if (!prod) {
         return res.status(404).json({ error: 'Produto acabado / a produzir não encontrado' });
       }
+
+      const selectedRole = roleId ? roles.find((r) => r.id === roleId && r.empresaId === empId) : undefined;
+      const holder = selectedRole ? getRoleHolderAtDate(selectedRole.id, new Date(), empId) : null;
 
       opCounter += 1;
       const numeroOp = `#OP-${opCounter}`;
@@ -4019,7 +5484,9 @@ Se algum campo não for identificado no documento, retorne null para ele.`;
         numeroOp,
         pedidoId: pedidoId || undefined,
         clienteId: clienteId || undefined,
-        clienteNome: clienteNome || (clienteId ? clientes.find((c) => c.id === clienteId)?.nome : undefined),
+        clienteNome:
+          clienteNome ||
+          (clienteId ? clientes.find((c) => c.id === clienteId && belongsToTenant(c.empresaId, empId))?.nome : undefined),
         produtoId: prod.id,
         produtoNome: prod.nome,
         quantidadePlanejada: qtdPlan,
@@ -4028,7 +5495,14 @@ Se algum campo não for identificado no documento, retorne null para ele.`;
         dataPrevisaoEntrega: dataPrevisaoEntrega || undefined,
         status: 'PLANEJADA',
         tipoOrigem,
-        responsavelNome,
+        roleId: selectedRole?.id,
+        roleName: selectedRole?.name,
+        responsibleUserId: holder?.userId,
+        responsibleUserName: holder?.userName || (selectedRole ? 'Cargo vago' : responsavelNome),
+        responsibleAssignmentType: holder?.assignmentType,
+        responsavelId: holder?.userId || req.user?.id,
+        responsavelNome: selectedRole ? `${selectedRole.name}${holder ? ` (${holder.userName})` : ''}` : responsavelNome,
+        createdByUserId: req.user?.id,
         observacoes: observacoes || '',
         criadoEm: new Date().toISOString()
       };
@@ -4070,7 +5544,10 @@ Se algum campo não for identificado no documento, retorne null para ele.`;
             data_previsao_entrega: novaOp.dataPrevisaoEntrega || null,
             status: novaOp.status,
             tipo_origem: novaOp.tipoOrigem,
+            role_id: novaOp.roleId || null,
+            responsavel_id: novaOp.responsavelId || null,
             responsavel_nome: novaOp.responsavelNome || null,
+            created_by_user_id: novaOp.createdByUserId || null,
             observacoes: novaOp.observacoes || '',
             criado_em: novaOp.criadoEm
           }]);
@@ -4099,7 +5576,7 @@ Se algum campo não for identificado no documento, retorne null para ele.`;
     }
   });
 
-  app.put('/api/producao/ordens/:id/status', async (req, res) => {
+  app.put('/api/producao/ordens/:id/status', requireModule('producao'), requirePermission('emitirPedidos', 'ajustarEstoque'), async (req, res) => {
     const { id } = req.params;
     const { status, quantidadeProduzida } = req.body;
     const empId = getTargetEmpresaId(req);
@@ -4108,6 +5585,7 @@ Se algum campo não for identificado no documento, retorne null para ele.`;
     if (!op) return res.status(404).json({ error: 'Ordem de Produção não encontrada' });
 
     op.status = status;
+    op.executedByUserId = (req as any).user?.id || op.executedByUserId;
     if (status === 'EM_PREPARO' && !op.iniciadoEm) {
       op.iniciadoEm = new Date().toISOString();
     }
@@ -4161,6 +5639,7 @@ Se algum campo não for identificado no documento, retorne null para ele.`;
         await supabase.from('ordens_producao').update({
           status: op.status,
           quantidade_produzida: op.quantidadeProduzida,
+          executed_by_user_id: op.executedByUserId || null,
           iniciado_em: op.iniciadoEm || null,
           concluido_em: op.concluidoEm || null
         }).eq('id', op.id);
@@ -4182,7 +5661,7 @@ Se algum campo não for identificado no documento, retorne null para ele.`;
     });
   });
 
-  app.delete('/api/producao/ordens/:id', async (req, res) => {
+  app.delete('/api/producao/ordens/:id', requireModule('producao'), requirePermission('emitirPedidos', 'ajustarEstoque'), async (req, res) => {
     const { id } = req.params;
     const empId = getTargetEmpresaId(req);
     const index = ordensProducao.findIndex((o) => o.id === id && (!empId || (o.empresaId || 'emp1') === empId));
@@ -4203,7 +5682,7 @@ Se algum campo não for identificado no documento, retorne null para ele.`;
   });
 
   // 3.5 Movimentação de Estoque Geral (Entrada/Saída/Perda/Ajuste)
-  app.post('/api/estoque/movimentar', async (req, res) => {
+  app.post('/api/estoque/movimentar', requireModule('estoque'), requirePermission('ajustarEstoque'), async (req, res) => {
     const { produtoId, tipoMovimentacao, quantidade, motivo, usuarioResponsavel } = req.body;
     const empId = getTargetEmpresaId(req);
     const prod = produtos.find((p) => p.id === produtoId && (!empId || (p.empresaId || 'emp1') === empId));
@@ -4263,7 +5742,7 @@ Se algum campo não for identificado no documento, retorne null para ele.`;
     res.json(filtrados);
   });
 
-  app.post('/api/clientes', async (req, res) => {
+  app.post('/api/clientes', requirePermission('acessarCadastros', 'emitirPedidos'), async (req, res) => {
     const dados = req.body;
     const empId = getTargetEmpresaId(req) || dados.empresaId || 'emp1';
     const bairro = bairros.find((b) => b.id === dados.bairroId) || bairros[0];
@@ -4286,8 +5765,15 @@ Se algum campo não for identificado no documento, retorne null para ele.`;
       lat: dados.lat || -23.55052,
       lng: dados.lng || -46.633308,
       saldoDevedor: 0,
+      limiteCredito:
+        dados.limiteCredito === null || dados.limiteCredito === undefined || dados.limiteCredito === ''
+          ? null
+          : Number(dados.limiteCredito) > 0
+            ? Number(dados.limiteCredito)
+            : null,
       totalPedidos: 0,
-      vasilhamesPendentes: { P13: 0, P20L: 0 },
+      vasilhamesPendentes: unificarSaldoCasco(dados.vasilhamesPendentes, null),
+      vasilhamesComCliente: unificarSaldoCasco(dados.vasilhamesPendentes, null),
     };
     clientes.push(novoCliente);
 
@@ -4312,6 +5798,9 @@ Se algum campo não for identificado no documento, retorne null para ele.`;
           referencia: novoCliente.referencia,
           lat: novoCliente.lat,
           lng: novoCliente.lng,
+          limite_credito: novoCliente.limiteCredito,
+          vasilhames_pendentes: novoCliente.vasilhamesPendentes,
+          vasilhames_com_cliente: novoCliente.vasilhamesComCliente,
         }]);
         if (upsertErr) console.error("[Supabase Sync] Erro no UPSERT Cliente:", upsertErr);
       }
@@ -4322,7 +5811,7 @@ Se algum campo não for identificado no documento, retorne null para ele.`;
     res.status(201).json(novoCliente);
   });
 
-  app.put('/api/clientes/:id', async (req, res) => {
+  app.put('/api/clientes/:id', requirePermission('acessarCadastros', 'emitirPedidos'), async (req, res) => {
     const { id } = req.params;
     const empId = getTargetEmpresaId(req);
     const cliente = clientes.find((c) => c.id === id);
@@ -4353,17 +5842,26 @@ Se algum campo não for identificado no documento, retorne null para ele.`;
     if (dados.lat !== undefined) cliente.lat = dados.lat;
     if (dados.lng !== undefined) cliente.lng = dados.lng;
     if (dados.saldoDevedor !== undefined) cliente.saldoDevedor = Number(dados.saldoDevedor);
-    if (dados.vasilhamesPendentes !== undefined) {
-      cliente.vasilhamesPendentes = {
-        P13: Number(dados.vasilhamesPendentes.P13 || 0),
-        P20L: Number(dados.vasilhamesPendentes.P20L || 0),
-      };
+    if (dados.limiteCredito !== undefined) {
+      const limite = dados.limiteCredito === null || dados.limiteCredito === '' ? null : Number(dados.limiteCredito);
+      cliente.limiteCredito = limite != null && Number.isFinite(limite) && limite > 0 ? limite : null;
+    }
+    if (dados.pedidoRecorrente !== undefined) {
+      cliente.pedidoRecorrente = dados.pedidoRecorrente ? normalizarPedidoRecorrente(dados.pedidoRecorrente) : null;
+    }
+    if (dados.vasilhamesPendentes !== undefined || dados.vasilhamesComCliente !== undefined) {
+      const saldo = unificarSaldoCasco(
+        dados.vasilhamesComCliente || dados.vasilhamesPendentes,
+        dados.vasilhamesPendentes || dados.vasilhamesComCliente
+      );
+      cliente.vasilhamesPendentes = saldo;
+      cliente.vasilhamesComCliente = saldo;
     }
 
     try {
       const supabase = getSupabase();
       if (supabase) {
-        await supabase.from('clientes').update({
+        const patchCliente: Record<string, unknown> = {
           nome: cliente.nome,
           telefone: cliente.telefone,
           cpf_cnpj: cliente.cpfCnpj,
@@ -4379,7 +5877,19 @@ Se algum campo não for identificado no documento, retorne null para ele.`;
           referencia: cliente.referencia,
           lat: cliente.lat,
           lng: cliente.lng,
-        }).eq('id', id);
+          saldo_devedor: cliente.saldoDevedor,
+          saldo_cashback: cliente.saldoCashback || 0,
+          vasilhames_pendentes: espelharSaldoCasco(cliente),
+          vasilhames_com_cliente: espelharSaldoCasco(cliente),
+          ...(cliente.limiteCredito !== undefined ? { limite_credito: cliente.limiteCredito } : {}),
+          pedido_recorrente: cliente.pedidoRecorrente || null,
+        };
+        const { error: erroCliente } = await supabase.from('clientes').update(patchCliente).eq('id', id);
+        if (erroCliente && /pedido_recorrente|limite_credito/i.test(erroCliente.message || '')) {
+          delete patchCliente.pedido_recorrente;
+          delete patchCliente.limite_credito;
+          await supabase.from('clientes').update(patchCliente).eq('id', id);
+        }
       }
     } catch (err: any) {}
 
@@ -4461,7 +5971,7 @@ Se algum campo não for identificado no documento, retorne null para ele.`;
     res.json(lista);
   });
 
-  app.delete('/api/clientes/:id', async (req, res) => {
+  app.delete('/api/clientes/:id', requirePermission('acessarCadastros', 'emitirPedidos'), async (req, res) => {
     const { id } = req.params;
     const empId = getTargetEmpresaId(req);
     const index = clientes.findIndex((c) => c.id === id);
@@ -4481,9 +5991,55 @@ Se algum campo não for identificado no documento, retorne null para ele.`;
   });
 
   // 5. Entregadores / Colaboradores
-  app.get('/api/entregadores', async (req, res) => {
+  async function vincularEntregadoresAoRh(empId?: string | null): Promise<void> {
+    await Promise.all([getFreshEntregadores(), getFreshColaboradores(), getFreshUsuarios()]);
+    const sb = getSupabase();
+    const lista = entregadores.filter((e) => !empId || (e.empresaId || 'emp1') === empId);
+
+    for (const ent of lista) {
+      const colab = encontrarColaboradorDoEntregador(ent, colaboradores, usuarios);
+      if (!colab) continue;
+
+      let mudou = false;
+      if (ent.colaboradorId !== colab.id) {
+        ent.colaboradorId = colab.id;
+        mudou = true;
+      }
+      if (colab.usuarioIdVinculado && ent.usuarioIdVinculado !== colab.usuarioIdVinculado) {
+        ent.usuarioIdVinculado = colab.usuarioIdVinculado;
+        mudou = true;
+      }
+      if (!ent.cpf && colab.cpf) {
+        ent.cpf = colab.cpf;
+        mudou = true;
+      }
+      if (!ent.rg && colab.rg) {
+        ent.rg = colab.rg;
+        mudou = true;
+      }
+      if (!ent.cnh && colab.cnh) {
+        ent.cnh = colab.cnh;
+        mudou = true;
+      }
+      if (!ent.categoriaCnh && colab.categoriaCnh) {
+        ent.categoriaCnh = colab.categoriaCnh;
+        mudou = true;
+      }
+      if (!ent.validadeCnh && colab.validadeCnh) {
+        ent.validadeCnh = colab.validadeCnh;
+        mudou = true;
+      }
+
+      if (mudou && sb) {
+        await sb.from('entregadores').update(mapEntregadorToDb(ent)).eq('id', ent.id).then(() => {}, () => {});
+      }
+    }
+  }
+
+  app.get('/api/entregadores', requireModule('delivery_rotas'), async (req, res) => {
     const [eList, pList] = await Promise.all([getFreshEntregadores(), getFreshPedidos()]);
     const empId = getTargetEmpresaId(req);
+    await vincularEntregadoresAoRh(empId);
     const lista = empId ? eList.filter((e) => (e.empresaId || 'emp1') === empId) : eList;
     // Recalcular contador de pedidos ativos
     lista.forEach((ent) => {
@@ -4494,7 +6050,7 @@ Se algum campo não for identificado no documento, retorne null para ele.`;
     res.json(lista);
   });
 
-  app.post('/api/entregadores', async (req, res) => {
+  app.post('/api/entregadores', requireModule('delivery_rotas'), requirePermission('acessarCadastros'), async (req, res) => {
     const dados = req.body;
     if (!dados.nome) return res.status(400).json({ error: 'Nome do entregador é obrigatório' });
     const empId = getTargetEmpresaId(req) || dados.empresaId || 'emp1';
@@ -4506,6 +6062,8 @@ Se algum campo não for identificado no documento, retorne null para ele.`;
       telefone: dados.telefone || '(11) 90000-0000',
       veiculo: dados.veiculo || 'Moto (Padrão)',
       placa: (dados.placa || 'ABC-1234').toUpperCase(),
+      capacidadeP13: Number(dados.capacidadeP13) > 0 ? Number(dados.capacidadeP13) : undefined,
+      capacidadeP20l: Number(dados.capacidadeP20l) > 0 ? Number(dados.capacidadeP20l) : undefined,
       status: dados.status || 'DISPONIVEL',
       pedidosAtivosCount: 0,
       bateriaNivel: Number(dados.bateriaNivel) || 100,
@@ -4525,6 +6083,8 @@ Se algum campo não for identificado no documento, retorne null para ele.`;
           telefone: novoEntregador.telefone,
           veiculo: novoEntregador.veiculo,
           placa: novoEntregador.placa,
+          capacidade_p13: novoEntregador.capacidadeP13 ?? 10,
+          capacidade_p20l: novoEntregador.capacidadeP20l ?? 10,
           ativo: true
         }]);
         
@@ -4536,7 +6096,7 @@ Se algum campo não for identificado no documento, retorne null para ele.`;
     res.status(201).json(novoEntregador);
   });
 
-  app.put('/api/entregadores/:id', async (req, res) => {
+  app.put('/api/entregadores/:id', requireModule('delivery_rotas'), requirePermission('acessarCadastros'), async (req, res) => {
     const { id } = req.params;
     const empId = getTargetEmpresaId(req);
     const ent = entregadores.find((e) => e.id === id);
@@ -4550,6 +6110,8 @@ Se algum campo não for identificado no documento, retorne null para ele.`;
     if (dados.telefone !== undefined) ent.telefone = dados.telefone;
     if (dados.veiculo !== undefined) ent.veiculo = dados.veiculo;
     if (dados.placa !== undefined) ent.placa = dados.placa.toUpperCase();
+    if (dados.capacidadeP13 !== undefined) ent.capacidadeP13 = Number(dados.capacidadeP13) > 0 ? Number(dados.capacidadeP13) : undefined;
+    if (dados.capacidadeP20l !== undefined) ent.capacidadeP20l = Number(dados.capacidadeP20l) > 0 ? Number(dados.capacidadeP20l) : undefined;
     if (dados.status !== undefined) ent.status = dados.status;
     if (dados.bateriaNivel !== undefined) ent.bateriaNivel = Number(dados.bateriaNivel);
     if (dados.cpf !== undefined) ent.cpf = dados.cpf;
@@ -4575,8 +6137,9 @@ Se algum campo não for identificado no documento, retorne null para ele.`;
   // ==========================================
   // 5.0 RASTREAMENTO GPS EM TEMPO REAL E HISTÓRICO DE LOCALIZAÇÕES
   // ==========================================
-  app.post('/api/entregadores/:id/localizacao', async (req, res) => {
+  app.post('/api/entregadores/:id/localizacao', requireModule('app_entregador_gps'), async (req, res) => {
     const { id } = req.params;
+    const empId = getTargetEmpresaId(req);
     const {
       lat,
       lng,
@@ -4589,6 +6152,9 @@ Se algum campo não for identificado no documento, retorne null para ele.`;
 
     const ent = entregadores.find((e) => e.id === id);
     if (!ent) return res.status(404).json({ error: 'Entregador não encontrado' });
+    if (!belongsToTenant(ent.empresaId, empId)) {
+      return res.status(403).json({ error: 'Acesso negado: este entregador pertence a outra empresa.' });
+    }
 
     const agoraIso = new Date().toISOString();
     ent.latAtual = Number(lat);
@@ -4672,14 +6238,20 @@ Se algum campo não for identificado no documento, retorne null para ele.`;
   });
 
   // Obter Histórico de Trajeto de um Entregador (com filtro de data)
-  app.get('/api/entregadores/:id/historico-localizacao', async (req, res) => {
+  app.get('/api/entregadores/:id/historico-localizacao', requireModule('app_entregador_gps'), async (req, res) => {
     const { id } = req.params;
+    const empId = getTargetEmpresaId(req);
     const { data: filtroData, limite } = req.query;
     const limitNum = limite ? Math.min(1000, Number(limite)) : 500;
 
     const ent = entregadores.find((e) => e.id === id);
+    if (ent && !belongsToTenant(ent.empresaId, empId)) {
+      return res.status(403).json({ error: 'Acesso negado: este entregador pertence a outra empresa.' });
+    }
 
-    let pontos = historicoLocalizacoes.filter((p) => p.entregadorId === id);
+    let pontos = historicoLocalizacoes.filter(
+      (p) => p.entregadorId === id && belongsToTenant(p.empresaId, empId)
+    );
 
     if (filtroData && typeof filtroData === 'string') {
       pontos = pontos.filter((p) => p.timestamp.startsWith(filtroData));
@@ -4695,6 +6267,10 @@ Se algum campo não for identificado no documento, retorne null para ele.`;
           .eq('entregador_id', id)
           .order('timestamp', { ascending: true })
           .limit(limitNum);
+
+        if (empId) {
+          query = query.eq('empresa_id', empId);
+        }
 
         if (filtroData && typeof filtroData === 'string') {
           query = query.gte('timestamp', `${filtroData}T00:00:00.000Z`).lte('timestamp', `${filtroData}T23:59:59.999Z`);
@@ -4745,7 +6321,7 @@ Se algum campo não for identificado no documento, retorne null para ele.`;
   });
 
   // Snapshot em Tempo Real de Toda a Frota de Entregadores
-  app.get('/api/rastreamento/frota', (req, res) => {
+  app.get('/api/rastreamento/frota', requireModule('app_entregador_gps'), (req, res) => {
     const empId = getTargetEmpresaId(req);
     const lista = empId ? entregadores.filter((e) => (e.empresaId || 'emp1') === empId) : entregadores;
 
@@ -4798,13 +6374,21 @@ Se algum campo não for identificado no documento, retorne null para ele.`;
   });
 
   // Limpar histórico de posições de um entregador (útil para reiniciar testes)
-  app.delete('/api/entregadores/:id/historico-localizacao', (req, res) => {
+  app.delete('/api/entregadores/:id/historico-localizacao', requireModule('app_entregador_gps'), (req, res) => {
     const { id } = req.params;
-    historicoLocalizacoes = historicoLocalizacoes.filter((p) => p.entregadorId !== id);
+    const empId = getTargetEmpresaId(req);
+    const ent = entregadores.find((e) => e.id === id);
+    if (!ent) return res.status(404).json({ error: 'Entregador não encontrado' });
+    if (!belongsToTenant(ent.empresaId, empId)) {
+      return res.status(403).json({ error: 'Acesso negado: este entregador pertence a outra empresa.' });
+    }
+    historicoLocalizacoes = historicoLocalizacoes.filter(
+      (p) => !(p.entregadorId === id && belongsToTenant(p.empresaId, empId))
+    );
     res.json({ sucesso: true, mensagem: 'Histórico de localizações limpo com sucesso' });
   });
 
-  app.delete('/api/entregadores/:id', async (req, res) => {
+  app.delete('/api/entregadores/:id', requireModule('delivery_rotas'), requirePermission('acessarCadastros'), async (req, res) => {
     const { id } = req.params;
     const empId = getTargetEmpresaId(req);
     const index = entregadores.findIndex((e) => e.id === id);
@@ -4826,14 +6410,14 @@ Se algum campo não for identificado no documento, retorne null para ele.`;
   // ==========================================
   // 5.1 CADASTRO DE VEÍCULOS
   // ==========================================
-  app.get('/api/veiculos', async (req, res) => {
+  app.get('/api/veiculos', requireModule('frota_jornadas'), async (req, res) => {
     await getFreshVeiculos();
     const empId = getTargetEmpresaId(req);
     const lista = empId ? veiculos.filter((v) => (v.empresaId || 'emp1') === empId) : veiculos;
     res.json(lista);
   });
 
-  app.post('/api/veiculos', async (req, res) => {
+  app.post('/api/veiculos', requireModule('frota_jornadas'), requirePermission('acessarCadastros'), async (req, res) => {
     const dados = req.body;
     if (!dados.placa || !dados.modelo) {
       return res.status(400).json({ error: 'Placa e Modelo são obrigatórios' });
@@ -4867,7 +6451,7 @@ Se algum campo não for identificado no documento, retorne null para ele.`;
     res.status(201).json(novoVeiculo);
   });
 
-  app.put('/api/veiculos/:id', async (req, res) => {
+  app.put('/api/veiculos/:id', requireModule('frota_jornadas'), requirePermission('acessarCadastros'), async (req, res) => {
     const { id } = req.params;
     const empId = getTargetEmpresaId(req);
     const vec = veiculos.find((v) => v.id === id);
@@ -4899,7 +6483,7 @@ Se algum campo não for identificado no documento, retorne null para ele.`;
     res.json(vec);
   });
 
-  app.delete('/api/veiculos/:id', async (req, res) => {
+  app.delete('/api/veiculos/:id', requireModule('frota_jornadas'), requirePermission('acessarCadastros'), async (req, res) => {
     const { id } = req.params;
     const empId = getTargetEmpresaId(req);
     const index = veiculos.findIndex((v) => v.id === id);
@@ -4923,14 +6507,192 @@ Se algum campo não for identificado no documento, retorne null para ele.`;
   // ==========================================
   // 5.2 CADASTRO DE COLABORADORES
   // ==========================================
-  app.get('/api/colaboradores', async (req, res) => {
+  const funcoesEmSincronizacao = new Map<string, Promise<void>>();
+
+  async function sincronizarFuncaoColaboradorNoUsuario(colab: Colaborador): Promise<void> {
+    const cargo = (colab.cargo || '').trim();
+    if (!cargo || !colab.usuarioIdVinculado) return;
+
+    const emAndamento = funcoesEmSincronizacao.get(colab.usuarioIdVinculado);
+    if (emAndamento) {
+      await emAndamento;
+      return;
+    }
+
+    let liberar: () => void = () => {};
+    const trava = new Promise<void>((resolve) => {
+      liberar = resolve;
+    });
+    funcoesEmSincronizacao.set(colab.usuarioIdVinculado, trava);
+    try {
+      await aplicarFuncaoColaboradorNoUsuario(colab, cargo);
+    } finally {
+      liberar();
+      funcoesEmSincronizacao.delete(colab.usuarioIdVinculado);
+    }
+  }
+
+  async function aplicarFuncaoColaboradorNoUsuario(colab: Colaborador, cargo: string): Promise<void> {
+    const user = usuarios.find((u) => u.id === colab.usuarioIdVinculado);
+    if (!user) return;
+
+    const empId = colab.empresaId || user.empresaId || 'emp1';
+    const sb = getSupabase();
+
+    if ((user.cargo || '').trim() !== cargo) {
+      user.cargo = cargo;
+      if (sb) {
+        await sb.from('usuarios').update({ cargo }).eq('id', user.id).then(() => {}, () => {});
+      }
+    }
+
+    const role = await ensureRoleExists(
+      empId,
+      cargo,
+      inferirDepartamentoPorPerfil(user.perfil),
+      user.permissoes || {},
+      1
+    );
+
+    const nowIso = new Date().toISOString();
+    const encerrados = userRoleAssignments.filter(
+      (a) => a.userId === user.id && !a.endDate && a.roleId !== role.id
+    );
+    for (const a of encerrados) {
+      a.endDate = nowIso;
+      a.notes = a.notes ? `${a.notes} | Função unificada para ${cargo}` : `Função unificada para ${cargo}`;
+      if (sb) {
+        await sb
+          .from('user_role_assignments')
+          .update({ end_date: nowIso, notes: a.notes })
+          .eq('id', a.id)
+          .then(() => {}, () => {});
+      }
+    }
+
+    const jaOcupa = userRoleAssignments.some(
+      (a) => a.userId === user.id && a.roleId === role.id && !a.endDate
+    );
+    if (jaOcupa) return;
+
+    const ocupadas = getActiveTitularAssignmentsForRole(role.id).length;
+    if (ocupadas >= role.quantidadeVagas) {
+      role.quantidadeVagas = ocupadas + 1;
+      if (sb) {
+        await sb.from('roles').update({ quantidade_vagas: role.quantidadeVagas }).eq('id', role.id).then(() => {}, () => {});
+      }
+    }
+
+    const novoVinculo: UserRoleAssignment = {
+      id: `ura_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+      empresaId: empId,
+      roleId: role.id,
+      userId: user.id,
+      startDate: nowIso,
+      endDate: null,
+      assignmentType: 'titular',
+      notes: 'Função alinhada ao cadastro de Colaboradores (RH)',
+      createdAt: nowIso,
+    };
+    userRoleAssignments.push(novoVinculo);
+    if (sb) {
+      await sb.from('user_role_assignments').insert([{
+        id: novoVinculo.id,
+        empresa_id: novoVinculo.empresaId,
+        role_id: novoVinculo.roleId,
+        user_id: novoVinculo.userId,
+        start_date: novoVinculo.startDate,
+        end_date: null,
+        assignment_type: novoVinculo.assignmentType,
+        notes: novoVinculo.notes,
+        created_at: novoVinculo.createdAt,
+      }]).then(() => {}, () => {});
+    }
+  }
+
+  async function sincronizarUsuariosParaColaboradores(empId?: string) {
+    await Promise.all([getFreshUsuarios(), getFreshRoles(), getFreshUserRoleAssignments()]);
+    const listaUsuarios = usuarios.filter(
+      (u) => u.perfil !== 'SUPER_ADMIN' && (!empId || (u.empresaId || 'emp1') === empId)
+    );
+    const novosParaPersistir: Colaborador[] = [];
+
+    for (const u of listaUsuarios) {
+      const targetEmpId = u.empresaId || empId || 'emp1';
+      const uNomeLower = (u.nome || '').trim().toLowerCase();
+      const uEmailLower = (u.email || '').trim().toLowerCase();
+
+      const existente = colaboradores.find(
+        (c) =>
+          (c.empresaId || 'emp1') === targetEmpId &&
+          (c.usuarioIdVinculado === u.id ||
+            (uNomeLower && c.nome.trim().toLowerCase() === uNomeLower) ||
+            (uEmailLower && c.email && c.email.trim().toLowerCase() === uEmailLower))
+      );
+
+      if (existente) {
+        if (!existente.usuarioIdVinculado) {
+          existente.usuarioIdVinculado = u.id;
+          novosParaPersistir.push(existente);
+        }
+        await sincronizarFuncaoColaboradorNoUsuario(existente);
+      } else {
+        const novoColab: Colaborador = {
+          id: `colab_${u.id}`,
+          empresaId: targetEmpId,
+          nome: u.nome,
+          cpf: '',
+          rg: '',
+          cnh: '',
+          categoriaCnh: '',
+          validadeCnh: '',
+          telefone: u.telefone || '',
+          email: u.email || '',
+          endereco: '',
+          bairro: '',
+          cidade: '',
+          dataNascimento: '',
+          dataAdmissao: (u.criadoEm || new Date().toISOString()).split('T')[0],
+          cargo:
+            u.cargo ||
+            (u.perfil === 'ADMIN'
+              ? 'Administrador'
+              : u.perfil === 'GERENTE'
+              ? 'Gerente'
+              : u.perfil === 'ENTREGADOR'
+              ? 'Entregador de Rota'
+              : 'Atendente PDV'),
+          usuarioIdVinculado: u.id,
+          status: u.ativo ? 'ATIVO' : 'INATIVO',
+          observacoes: 'Sincronizado automaticamente com Usuários & Acessos',
+          criadoEm: u.criadoEm || new Date().toISOString(),
+        };
+        colaboradores.push(novoColab);
+        novosParaPersistir.push(novoColab);
+      }
+    }
+
+    if (novosParaPersistir.length > 0) {
+      try {
+        const supabase = getSupabase();
+        if (supabase) {
+          await supabase.from('colaboradores').upsert(novosParaPersistir.map(mapColaboradorToDb));
+        }
+      } catch (err: any) {
+        console.warn('[Supabase] Erro ao sincronizar colaboradores a partir de usuários:', err?.message || err);
+      }
+    }
+  }
+
+  app.get('/api/colaboradores', requireModule('frota_jornadas'), async (req, res) => {
     await getFreshColaboradores();
     const empId = getTargetEmpresaId(req);
+    await sincronizarUsuariosParaColaboradores(empId);
     const lista = empId ? colaboradores.filter((c) => (c.empresaId || 'emp1') === empId) : colaboradores;
     res.json(lista);
   });
 
-  app.post('/api/colaboradores', async (req, res) => {
+  app.post('/api/colaboradores', requireModule('frota_jornadas'), requirePermission('acessarCadastros'), async (req, res) => {
     const dados = req.body;
     if (!dados.nome) {
       return res.status(400).json({ error: 'Nome do colaborador é obrigatório' });
@@ -4953,6 +6715,7 @@ Se algum campo não for identificado no documento, retorne null para ele.`;
       cidade: dados.cidade || '',
       dataNascimento: dados.dataNascimento || '',
       dataAdmissao: dados.dataAdmissao || new Date().toISOString().split('T')[0],
+      dataDemissao: dados.dataDemissao || '',
       cargo: dados.cargo || 'Entregador de Rota',
       usuarioIdVinculado: dados.usuarioIdVinculado || '',
       status: dados.status || 'ATIVO',
@@ -5008,10 +6771,15 @@ Se algum campo não for identificado no documento, retorne null para ele.`;
       }
     }
 
+    if (novoColab.cargo && novoColab.cargo.trim()) {
+      await Promise.all([getFreshRoles(), getFreshUserRoleAssignments()]);
+      await sincronizarFuncaoColaboradorNoUsuario(novoColab);
+    }
+
     res.status(201).json(novoColab);
   });
 
-  app.put('/api/colaboradores/:id', async (req, res) => {
+  app.put('/api/colaboradores/:id', requireModule('frota_jornadas'), requirePermission('acessarCadastros'), async (req, res) => {
     const { id } = req.params;
     const empId = getTargetEmpresaId(req);
     const colab = colaboradores.find((c) => c.id === id);
@@ -5034,6 +6802,7 @@ Se algum campo não for identificado no documento, retorne null para ele.`;
     if (dados.cidade !== undefined) colab.cidade = dados.cidade;
     if (dados.dataNascimento !== undefined) colab.dataNascimento = dados.dataNascimento;
     if (dados.dataAdmissao !== undefined) colab.dataAdmissao = dados.dataAdmissao;
+    if (dados.dataDemissao !== undefined) colab.dataDemissao = dados.dataDemissao;
     if (dados.cargo !== undefined) colab.cargo = dados.cargo;
     if (dados.usuarioIdVinculado !== undefined) colab.usuarioIdVinculado = dados.usuarioIdVinculado;
     if (dados.status !== undefined) colab.status = dados.status;
@@ -5046,6 +6815,11 @@ Se algum campo não for identificado no documento, retorne null para ele.`;
       }
     } catch (err: any) {
       console.warn('[Supabase] Erro ao atualizar colaborador:', err.message);
+    }
+
+    if (colab.cargo && colab.cargo.trim()) {
+      await Promise.all([getFreshRoles(), getFreshUserRoleAssignments()]);
+      await sincronizarFuncaoColaboradorNoUsuario(colab);
     }
 
     // Atualiza também no perfil do entregador vinculado se existir
@@ -5069,9 +6843,14 @@ Se algum campo não for identificado no documento, retorne null para ele.`;
     res.json(colab);
   });
 
-  app.delete('/api/colaboradores/:id', async (req, res) => {
+  app.delete('/api/colaboradores/:id', requireModule('frota_jornadas'), requirePermission('acessarCadastros'), async (req: any, res) => {
     const { id } = req.params;
     const empId = getTargetEmpresaId(req);
+    const excluirUsuario =
+      String(req.query?.excluirUsuario || '').toLowerCase() === 'true' ||
+      Boolean(req.body?.excluirUsuario);
+
+    await getFreshColaboradores();
     const index = colaboradores.findIndex((c) => c.id === id);
     if (index === -1) return res.status(404).json({ error: 'Colaborador não encontrado' });
     if (empId && colaboradores[index].empresaId && colaboradores[index].empresaId !== empId) {
@@ -5079,28 +6858,226 @@ Se algum campo não for identificado no documento, retorne null para ele.`;
     }
 
     const [removido] = colaboradores.splice(index, 1);
+
+    // Desvincula entregador associado, se houver
+    for (const ent of entregadores) {
+      if (ent.colaboradorId === id) {
+        ent.colaboradorId = undefined;
+      }
+    }
+
+    const sb = getSupabase();
     try {
-      const supabase = getSupabase();
-      if (supabase) {
-        await supabase.from('colaboradores').delete().eq('id', id);
+      if (sb) {
+        const { error: delErr } = await sb.from('colaboradores').delete().eq('id', id);
+        if (delErr) {
+          console.warn('[Supabase] Erro ao deletar colaborador:', delErr.message);
+        }
       }
     } catch (err: any) {
       console.warn('[Supabase] Erro ao deletar colaborador:', err.message);
     }
-    res.json({ sucesso: true, colaborador: removido });
+
+    let usuarioExcluido = false;
+    let avisoUsuario: string | undefined;
+
+    if (excluirUsuario && removido.usuarioIdVinculado) {
+      await getFreshUsuarios();
+      const userIdx = usuarios.findIndex((u) => u.id === removido.usuarioIdVinculado);
+      if (userIdx !== -1) {
+        const targetUser = usuarios[userIdx];
+        if (targetUser.perfil === 'SUPER_ADMIN') {
+          avisoUsuario = 'Usuário Super Admin não pode ser excluído.';
+        } else if (targetUser.id === req.user?.id) {
+          avisoUsuario = 'Não é possível excluir o próprio usuário logado.';
+        } else if (
+          targetUser.perfil === 'ADMIN' &&
+          targetUser.empresaId &&
+          usuarios.filter(
+            (u) => u.id !== targetUser.id && u.empresaId === targetUser.empresaId && u.perfil === 'ADMIN' && u.ativo
+          ).length === 0
+        ) {
+          avisoUsuario = 'Não é possível excluir o único Administrador ativo da empresa.';
+        } else {
+          usuarios.splice(userIdx, 1);
+          // Libera vagas ocupadas pelo usuário excluído
+          const nowIso = new Date().toISOString();
+          for (const a of userRoleAssignments) {
+            if (a.userId === targetUser.id && a.endDate == null) {
+              a.endDate = nowIso;
+              a.notes = a.notes ? `${a.notes} | Usuário excluído` : 'Usuário excluído';
+              if (sb) {
+                await sb
+                  .from('user_role_assignments')
+                  .update({ end_date: a.endDate, notes: a.notes })
+                  .eq('id', a.id)
+                  .then(() => {}, () => {});
+              }
+            }
+          }
+          if (sb) {
+            await sb.from('usuarios').delete().eq('id', targetUser.id).then(() => {}, () => {});
+          }
+          usuarioExcluido = true;
+        }
+      }
+    }
+
+    res.json({ sucesso: true, colaborador: removido, usuarioExcluido, avisoUsuario });
   });
 
   // ==========================================
   // 5.3 ROTINA DE ABERTURA E FECHAMENTO DE TURNO / TROCO / KM DE ENTREGADOR
   // ==========================================
-  app.get(['/api/turnos', '/api/turnos/historico'], async (req, res) => {
+  function validarAptidaoEntregadorParaTurno(
+    ent: Entregador,
+    vec?: Veiculo,
+    empId?: string
+  ): { valido: boolean; motivo?: string } {
+    // 1. Localiza colaborador associado no cadastro de RH (id, usuário, CPF, telefone ou nome operacional)
+    const colab = encontrarColaboradorDoEntregador(
+      ent,
+      empId ? colaboradores.filter((c) => (c.empresaId || 'emp1') === empId) : colaboradores,
+      usuarios
+    );
+
+    if (!colab) {
+      return {
+        valido: false,
+        motivo: `O entregador "${ent.nome}" não possui cadastro de colaborador ativo associado no módulo de RH. Cadastre o colaborador antes de iniciar turno.`,
+      };
+    }
+
+    // 2. O colaborador TEM que ser ATIVO
+    if (colab.status !== 'ATIVO') {
+      return {
+        valido: false,
+        motivo: `O colaborador "${colab.nome}" não está ativo (Status: "${colab.status}"). Somente colaboradores com status ATIVO podem abrir ou operar turno de entregas.`,
+      };
+    }
+
+    // 3. Checar data de demissão
+    if (colab.dataDemissao) {
+      const hoje = new Date().toISOString().slice(0, 10);
+      if (colab.dataDemissao <= hoje) {
+        return {
+          valido: false,
+          motivo: `O colaborador "${colab.nome}" possui data de demissão/desligamento registrada (${colab.dataDemissao}). Não é permitido operar turno.`,
+        };
+      }
+    }
+
+    // 4. Habilitado de acordo com o Cargo
+    const cargoNome = (colab.cargo || '').trim().toLowerCase();
+    const cargosEntrega = ['entregador', 'motorista', 'motoboy', 'freteiro', 'condutor', 'piloto', 'transporte'];
+    const ehCargoEntrega = cargosEntrega.some((ce) => cargoNome.includes(ce));
+
+    // Se houver registro do cargo na tabela de cargos, valida se o cargo está ativo
+    const roleColab = roles.find(
+      (r) =>
+        (r.name.trim().toLowerCase() === cargoNome || r.id === (colab as any).roleId) &&
+        (!empId || r.empresaId === empId)
+    );
+    if (roleColab && roleColab.isActive === false) {
+      return {
+        valido: false,
+        motivo: `O cargo "${roleColab.name}" associado ao colaborador está inativo no sistema.`,
+      };
+    }
+
+    if (!ehCargoEntrega && cargoNome) {
+      // Se não for nominalmente cargo de transporte, verifica permissões de entregas
+      const temPermissaoEntrega = roleColab?.permissions?.despacharPedidos || roleColab?.permissions?.realizarAcertoCaixa;
+      if (!temPermissaoEntrega) {
+        return {
+          valido: false,
+          motivo: `O cargo do colaborador "${colab.nome}" (${colab.cargo}) não está habilitado para operações de entregas e transporte.`,
+        };
+      }
+    }
+
+    // 5. CNH e Habilitação de acordo com o Veículo
+    if (vec) {
+      const tipoVec = (vec.tipo || '').toUpperCase();
+      const modeloVec = (vec.modelo || '').toLowerCase();
+      const isBicicleta = tipoVec === 'BICICLETA' || modeloVec.includes('bike') || modeloVec.includes('bicicleta');
+
+      // Veículos motorizados exigem CNH válida
+      if (!isBicicleta) {
+        const cnhNum = (colab.cnh || ent.cnh || '').trim();
+        if (!cnhNum) {
+          return {
+            valido: false,
+            motivo: `O colaborador "${colab.nome}" não possui número de CNH cadastrado. É obrigatório apresentar CNH válida para conduzir o veículo ${vec.modelo} (${vec.placa}).`,
+          };
+        }
+
+        const validadeCnh = (colab.validadeCnh || ent.validadeCnh || '').trim();
+        if (!validadeCnh) {
+          return {
+            valido: false,
+            motivo: `O colaborador "${colab.nome}" não possui data de validade da CNH informada no cadastro de RH.`,
+          };
+        }
+
+        const hojeStr = new Date().toISOString().slice(0, 10);
+        if (validadeCnh < hojeStr) {
+          const [ano, mes, dia] = validadeCnh.split('-');
+          const validadeFmt = dia && mes && ano ? `${dia}/${mes}/${ano}` : validadeCnh;
+          return {
+            valido: false,
+            motivo: `A CNH do colaborador "${colab.nome}" está vencida desde ${validadeFmt}. Não é permitido operar turno com habilitação vencida.`,
+          };
+        }
+
+        // Categoria da CNH
+        const cat = (colab.categoriaCnh || ent.categoriaCnh || '').toUpperCase().trim();
+        const isMoto =
+          tipoVec === 'MOTO' ||
+          modeloVec.includes('moto') ||
+          modeloVec.includes('fan') ||
+          modeloVec.includes('titan') ||
+          modeloVec.includes('cg') ||
+          modeloVec.includes('fazer') ||
+          modeloVec.includes('bros') ||
+          modeloVec.includes('factor') ||
+          modeloVec.includes('pcx') ||
+          modeloVec.includes('nmax') ||
+          modeloVec.includes('pop') ||
+          modeloVec.includes('biz');
+
+        if (isMoto) {
+          if (!cat.includes('A')) {
+            return {
+              valido: false,
+              motivo: `A CNH do colaborador "${colab.nome}" (Categoria "${cat || 'Não informada'}") não possui habilitação Categoria A exigida para pilotar motocicleta.`,
+            };
+          }
+        } else {
+          // Veículo de 4 rodas (carro, utilitário, caminhão)
+          const categoriasQuatroRodas = ['B', 'C', 'D', 'E'];
+          const temCategoriaQuatroRodas = categoriasQuatroRodas.some((c) => cat.includes(c));
+          if (!temCategoriaQuatroRodas) {
+            return {
+              valido: false,
+              motivo: `A CNH do colaborador "${colab.nome}" (Categoria "${cat || 'Não informada'}") não possui habilitação para veículos de 4 rodas (exige Categoria B ou superior).`,
+            };
+          }
+        }
+      }
+    }
+
+    return { valido: true };
+  }
+
+  app.get(['/api/turnos', '/api/turnos/historico'], requireModule('frota_jornadas'), async (req, res) => {
     await getFreshTurnos();
     const empId = getTargetEmpresaId(req);
     const lista = empId ? turnos.filter((t) => (t.empresaId || 'emp1') === empId) : turnos;
     res.json(lista.sort((a, b) => new Date(b.dataHoraAbertura).getTime() - new Date(a.dataHoraAbertura).getTime()));
   });
 
-  app.get('/api/turnos/ativo', async (req, res) => {
+  app.get('/api/turnos/ativo', requireModule('frota_jornadas'), async (req, res) => {
     await getFreshTurnos();
     const empId = getTargetEmpresaId(req);
     const { entregadorId } = req.query;
@@ -5116,7 +7093,7 @@ Se algum campo não for identificado no documento, retorne null para ele.`;
     res.json(turnoAtivo || null);
   });
 
-  app.post('/api/turnos/abrir', async (req, res) => {
+  app.post('/api/turnos/abrir', requireModule('frota_jornadas'), requirePermission('realizarAcertoCaixa', 'despacharPedidos', 'acessarCadastros'), async (req, res) => {
     const { entregadorId, veiculoId, trocoInicial, kmInicial, observacoes } = req.body;
     const empId = getTargetEmpresaId(req) || 'emp1';
 
@@ -5124,19 +7101,46 @@ Se algum campo não for identificado no documento, retorne null para ele.`;
       return res.status(400).json({ error: 'Entregador e Veículo são obrigatórios para iniciar o turno' });
     }
 
+    await Promise.all([getFreshEntregadores(), getFreshColaboradores(), getFreshUsuarios(), getFreshVeiculos(), getFreshTurnos(), getFreshRoles()]);
+    await vincularEntregadoresAoRh(empId);
+
     const ent = entregadores.find((e) => e.id === entregadorId);
     if (!ent) return res.status(404).json({ error: 'Entregador não encontrado' });
+    if (!belongsToTenant(ent.empresaId, empId)) {
+      return res.status(403).json({ error: 'Acesso negado: este entregador pertence a outra empresa.' });
+    }
 
     const vec = veiculos.find((v) => v.id === veiculoId);
     if (!vec) return res.status(404).json({ error: 'Veículo não encontrado' });
+    if (!belongsToTenant(vec.empresaId, empId)) {
+      return res.status(403).json({ error: 'Acesso negado: este veículo pertence a outra empresa.' });
+    }
 
-    // Verifica se já existe um turno em aberto para esse entregador
-    const turnoExistente = turnos.find((t) => t.entregadorId === entregadorId && t.status === 'EM_ANDAMENTO');
+    // Regra 1: Um turno de entregador só pode ser iniciado se ele não estiver com um turno aberto
+    const turnoExistente = turnos.find(
+      (t) =>
+        (t.entregadorId === entregadorId || (ent.colaboradorId && t.colaboradorId === ent.colaboradorId)) &&
+        t.status === 'EM_ANDAMENTO'
+    );
     if (turnoExistente) {
       return res.status(400).json({
-        error: 'Este entregador já possui um turno ativo em andamento. Faça o fechamento primeiro.',
+        error: `O entregador "${ent.nome}" já possui um turno ativo em andamento (Veículo: ${turnoExistente.veiculoModelo} - ${turnoExistente.veiculoPlaca}). Finalize o turno atual ou transfira-o antes de iniciar um novo.`,
         turnoAtivo: turnoExistente,
       });
+    }
+
+    // Regra 2: O veículo não pode estar em uso por outro turno ativo
+    const veiculoEmUso = turnos.find((t) => t.veiculoId === vec.id && t.status === 'EM_ANDAMENTO');
+    if (veiculoEmUso && veiculoEmUso.entregadorId !== ent.id) {
+      return res.status(400).json({
+        error: `O veículo ${vec.modelo} (${vec.placa}) já está em uso no turno em andamento de ${veiculoEmUso.entregadorNome}.`,
+      });
+    }
+
+    // Regra 3: O colaborador tem que ser ativo e habilitado de acordo com o cargo
+    const checagemAptidao = validarAptidaoEntregadorParaTurno(ent, vec, empId);
+    if (!checagemAptidao.valido) {
+      return res.status(400).json({ error: checagemAptidao.motivo });
     }
 
     const kmInicialNum = kmInicial !== undefined && kmInicial !== null ? Number(kmInicial) : vec.kmAtual;
@@ -5193,17 +7197,22 @@ Se algum campo não for identificado no documento, retorne null para ele.`;
     });
   });
 
-  app.post('/api/turnos/fechar', async (req, res) => {
+  app.post('/api/turnos/fechar', requireModule('frota_jornadas'), requirePermission('realizarAcertoCaixa', 'despacharPedidos', 'acessarCadastros'), async (req, res) => {
     const { turnoId, entregadorId, kmFinal, totalDinheiroInformado, cascosP13Recolhidos, cascosP20LRecolhidos, observacoes } = req.body;
     const empId = getTargetEmpresaId(req) || 'emp1';
 
     let turno = turnos.find((t) => t.id === turnoId);
     if (!turno && entregadorId) {
-      turno = turnos.find((t) => t.entregadorId === entregadorId && t.status === 'EM_ANDAMENTO');
+      turno = turnos.find(
+        (t) => t.entregadorId === entregadorId && t.status === 'EM_ANDAMENTO' && belongsToTenant(t.empresaId, empId)
+      );
     }
 
     if (!turno) {
       return res.status(404).json({ error: 'Nenhum turno ativo em aberto foi encontrado para encerramento' });
+    }
+    if (!belongsToTenant(turno.empresaId, empId)) {
+      return res.status(403).json({ error: 'Acesso negado: este turno pertence a outra empresa.' });
     }
 
     const ent = entregadores.find((e) => e.id === turno.entregadorId);
@@ -5215,6 +7224,7 @@ Se algum campo não for identificado no documento, retorne null para ele.`;
     // Calcular entregas realizadas no turno
     const pedidosDoTurno = pedidos.filter(
       (p) =>
+        belongsToTenant(p.empresaId, turno!.empresaId || empId) &&
         p.entregadorId === turno!.entregadorId &&
         (p.status === 'ENTREGUE' || p.status === 'CONCLUIDO') &&
         new Date(p.criadoEm || p.despachadoEm || Date.now()).getTime() >= new Date(turno!.dataHoraAbertura).getTime()
@@ -5301,16 +7311,26 @@ Se algum campo não for identificado no documento, retorne null para ele.`;
     });
   });
 
-  // 5.3.1 Transferência Rápida de Caixa / Troco / Rota Sem Conferência Prévia
-  app.post('/api/turnos/transferir', async (req, res) => {
-    const { entregadorOrigemId, entregadorDestinoId, motivo, observacoes } = req.body;
+  // 5.3.1 Transferência e Assunção de Turno / Caixa / Rota Sem Conferência Prévia
+  app.post(['/api/turnos/transferir', '/api/turnos/assumir'], requireModule('frota_jornadas'), requirePermission('realizarAcertoCaixa', 'despacharPedidos', 'acessarCadastros'), async (req, res) => {
+    let { entregadorOrigemId, entregadorDestinoId, turnoId, motivo, observacoes } = req.body;
     const empId = getTargetEmpresaId(req);
 
+    await Promise.all([getFreshEntregadores(), getFreshColaboradores(), getFreshUsuarios(), getFreshVeiculos(), getFreshTurnos(), getFreshRoles()]);
+    await vincularEntregadoresAoRh(empId);
+
+    if (!entregadorOrigemId && turnoId) {
+      const turnoRef = turnos.find((t) => t.id === turnoId && (!empId || (t.empresaId || 'emp1') === empId));
+      if (turnoRef) {
+        entregadorOrigemId = turnoRef.entregadorId;
+      }
+    }
+
     if (!entregadorOrigemId || !entregadorDestinoId) {
-      return res.status(400).json({ error: 'Informe o entregador de origem e o entregador de destino.' });
+      return res.status(400).json({ error: 'Informe o entregador do turno atual e o entregador que assumirá o turno.' });
     }
     if (entregadorOrigemId === entregadorDestinoId) {
-      return res.status(400).json({ error: 'O entregador de destino deve ser diferente do entregador de origem.' });
+      return res.status(400).json({ error: 'O entregador que vai assumir deve ser diferente do entregador de origem.' });
     }
 
     const origem = entregadores.find(
@@ -5335,6 +7355,22 @@ Se algum campo não for identificado no documento, retorne null para ele.`;
         t.status === 'EM_ANDAMENTO' &&
         (!empId || (t.empresaId || 'emp1') === empId)
     );
+
+    // Validação de Aptidão do Entregador que está assumindo o turno
+    const vecOrigem = turnoOrigem?.veiculoId ? veiculos.find((v) => v.id === turnoOrigem.veiculoId) : undefined;
+    const checagemDestino = validarAptidaoEntregadorParaTurno(destino, vecOrigem, empId);
+    if (!checagemDestino.valido) {
+      return res.status(400).json({
+        error: `O entregador "${destino.nome}" não está apto para assumir o turno: ${checagemDestino.motivo}`,
+      });
+    }
+
+    // Se o entregador destino já tiver um turno aberto com outro veículo
+    if (turnoDestinoExistente && turnoOrigem && turnoDestinoExistente.veiculoId !== turnoOrigem.veiculoId) {
+      return res.status(400).json({
+        error: `O entregador "${destino.nome}" já possui outro turno aberto em andamento com o veículo ${turnoDestinoExistente.veiculoModelo} (${turnoDestinoExistente.veiculoPlaca}). Finalize o turno atual dele antes de assumir outro veículo.`,
+      });
+    }
 
     const pedidosEmRotaOrigem = pedidos.filter(
       (p) =>
@@ -5513,70 +7549,146 @@ Se algum campo não for identificado no documento, retorne null para ele.`;
     });
   });
 
-  // 5.1 Usuários e Gestão de Permissões (Higienizado contra vazamento de credenciais)
-  app.get('/api/usuarios', async (req, res) => {
+  // 5.1 Usuários e Gestão de Permissões (Higienizado e Blindado com RBAC Multi-Tenant)
+  app.get('/api/usuarios', async (req: any, res) => {
     const uList = await getFreshUsuarios();
     const empId = getTargetEmpresaId(req);
-    const lista = empId
-      ? uList.filter((u) => u.perfil === 'SUPER_ADMIN' || (u.empresaId || 'emp1') === empId)
-      : uList;
+    await Promise.all([getFreshColaboradores(), getFreshRoles(), getFreshUserRoleAssignments()]);
+    const colabsDaEmpresa = colaboradores.filter(
+      (c) => c.usuarioIdVinculado && (!empId || (c.empresaId || 'emp1') === empId)
+    );
+    for (const colab of colabsDaEmpresa) {
+      await sincronizarFuncaoColaboradorNoUsuario(colab);
+    }
+
+    let lista: Usuario[];
+    if (req.isSuperAdmin) {
+      lista = empId
+        ? uList.filter((u) => (u.empresaId || 'emp1') === empId && u.perfil !== 'SUPER_ADMIN')
+        : uList;
+    } else {
+      lista = uList.filter(
+        (u) => u.perfil !== 'SUPER_ADMIN' && (u.empresaId || 'emp1') === empId
+      );
+    }
 
     res.json(lista.map(sanitizeUsuarioParaListagem));
   });
 
-  app.post('/api/usuarios', async (req, res) => {
+  app.post('/api/usuarios', async (req: any, res) => {
+    if (!canManageUsers(req)) {
+      return res.status(403).json({ error: 'Você não possui permissão para criar usuários.' });
+    }
+
     const dados = req.body;
     if (!dados.nome || !dados.login) {
       return res.status(400).json({ error: 'Nome e login são obrigatórios' });
     }
     const empId = getTargetEmpresaId(req);
+    const perfil = (dados.perfil || 'ATENDENTE_PDV') as Usuario['perfil'];
 
-    const perfil = dados.perfil || 'ATENDENTE_PDV';
-    const permissoesBase = defaultPermissoes[perfil as keyof typeof defaultPermissoes] || defaultPermissoes.ATENDENTE_PDV;
+    if (!req.isSuperAdmin && perfil === 'SUPER_ADMIN') {
+      return res.status(403).json({ error: 'Acesso negado: apenas o Super Admin pode criar contas Super Admin.' });
+    }
+    if (!req.isSuperAdmin && req.user?.perfil !== 'ADMIN' && perfil === 'ADMIN') {
+      return res.status(403).json({ error: 'Apenas um Administrador pode conceder perfil de Administrador.' });
+    }
 
-    const credencialInformada = String(dados.senha || dados.pinAcesso || '').trim();
-    const senhaFinal = credencialInformada && credencialInformada !== '••••' ? credencialInformada : '123456';
+    const targetEmpresaId = perfil === 'SUPER_ADMIN' ? undefined : (empId || dados.empresaId || 'emp1');
+
+    await getFreshUsuarios();
+
+    // Validação de unicidade de login/e-mail
+    const loginClean = String(dados.login).toLowerCase().trim();
+    const emailClean = String(dados.email || '').toLowerCase().trim();
+    const duplicado = usuarios.find(
+      (u) =>
+        (u.login && u.login.toLowerCase().trim() === loginClean) ||
+        (emailClean && u.email && u.email.toLowerCase().trim() === emailClean)
+    );
+    if (duplicado) {
+      return res.status(400).json({ error: 'Já existe um usuário cadastrado com este login ou e-mail.' });
+    }
+
+    // Validação de limite de usuários ativos do plano da empresa
+    if (targetEmpresaId && (dados.ativo ?? true)) {
+      const erroLimite = validarLimiteUsuariosAtivos(targetEmpresaId);
+      if (erroLimite) {
+        return res.status(400).json({ error: erroLimite });
+      }
+    }
+
+    const permissoesBase =
+      defaultPermissoes[perfil as keyof typeof defaultPermissoes] || defaultPermissoes.ATENDENTE_PDV;
+
+    const rawSenha = String(dados.senha || '').trim();
+    const rawPin = String(dados.pinAcesso || '').trim();
+    const senhaPlana =
+      rawSenha && rawSenha !== '••••'
+        ? rawSenha
+        : rawPin && rawPin !== '••••'
+        ? rawPin
+        : '123456';
+    const pinFinal = normalizarPinAcesso(
+      rawPin && rawPin !== '••••' ? rawPin : rawSenha.length <= 6 ? rawSenha : ''
+    );
 
     const novoUsuario: Usuario = {
       id: dados.id || `u_${Date.now()}`,
-      empresaId: perfil === 'SUPER_ADMIN' ? undefined : (empId || dados.empresaId || 'emp1'),
-      nome: dados.nome,
-      login: dados.login.toLowerCase().trim(),
-      email: dados.email || '',
-      telefone: dados.telefone || '',
+      empresaId: targetEmpresaId,
+      nome: String(dados.nome).trim(),
+      login: loginClean,
+      email: emailClean || (loginClean.includes('@') ? loginClean : ''),
+      telefone: String(dados.telefone || '').trim(),
       perfil,
-      cargo: dados.cargo || (perfil === 'ADMIN' ? 'Administrador' : perfil === 'GERENTE' ? 'Gerente' : perfil === 'ENTREGADOR' ? 'Entregador' : 'Atendente'),
+      cargo:
+        dados.cargo ||
+        (perfil === 'ADMIN'
+          ? 'Administrador'
+          : perfil === 'GERENTE'
+          ? 'Gerente'
+          : perfil === 'ENTREGADOR'
+          ? 'Entregador'
+          : 'Atendente'),
       ativo: dados.ativo ?? true,
-      senha: senhaFinal,
-      pinAcesso: senhaFinal,
+      senha: hashSenha(senhaPlana),
+      pinAcesso: pinFinal,
       entregadorIdVinculado: dados.entregadorIdVinculado,
-      permissoes: dados.permissoes ? { ...permissoesBase, ...dados.permissoes } : permissoesBase,
+      permissoes: dados.permissoes ? { ...permissoesBase, ...dados.permissoes } : { ...permissoesBase },
       criadoEm: new Date().toISOString(),
       ultimoAcesso: new Date().toISOString(),
     };
 
     usuarios.push(novoUsuario);
+    await sincronizarUsuariosParaColaboradores(targetEmpresaId || undefined);
 
     try {
       const supabase = getSupabase();
       if (supabase) {
-        await supabase.from('usuarios').upsert([{
-          id: novoUsuario.id,
-          empresa_id: novoUsuario.empresaId,
-          nome: novoUsuario.nome,
-          login: novoUsuario.login,
-          email: novoUsuario.email,
-          telefone: novoUsuario.telefone,
-          perfil: novoUsuario.perfil,
-          cargo: novoUsuario.cargo,
-          ativo: novoUsuario.ativo,
-          senha: novoUsuario.senha,
-          pin_acesso: novoUsuario.pinAcesso,
-          entregador_id_vinculado: novoUsuario.entregadorIdVinculado || null,
-          permissoes: novoUsuario.permissoes,
-        }]);
-        
+        await supabase.from('usuarios').upsert([
+          {
+            id: novoUsuario.id,
+            empresa_id: novoUsuario.empresaId || null,
+            nome: novoUsuario.nome,
+            login: novoUsuario.login,
+            email: novoUsuario.email,
+            telefone: novoUsuario.telefone,
+            perfil: novoUsuario.perfil,
+            cargo: novoUsuario.cargo,
+            ativo: novoUsuario.ativo,
+            senha: novoUsuario.senha,
+            pin_acesso: novoUsuario.pinAcesso,
+            entregador_id_vinculado: novoUsuario.entregadorIdVinculado || null,
+            permissoes: novoUsuario.permissoes,
+          },
+        ]);
       }
+      await syncSupabaseAuthUser(novoUsuario.email || novoUsuario.login, senhaPlana, {
+        nome: novoUsuario.nome,
+        empresaId: novoUsuario.empresaId,
+        perfil: novoUsuario.perfil,
+        cargo: novoUsuario.cargo,
+      });
     } catch (err: any) {
       console.warn('[Supabase Sync] Erro usuario:', err?.message || err);
     }
@@ -5584,33 +7696,73 @@ Se algum campo não for identificado no documento, retorne null para ele.`;
     res.status(201).json(sanitizeUsuario(novoUsuario));
   });
 
-  app.put('/api/usuarios/:id', async (req, res) => {
+  app.put('/api/usuarios/:id', async (req: any, res) => {
+    if (!canManageUsers(req)) {
+      return res.status(403).json({ error: 'Você não possui permissão para editar usuários.' });
+    }
+
     const { id } = req.params;
     const empId = getTargetEmpresaId(req);
     const user = usuarios.find((u) => u.id === id);
     if (!user) return res.status(404).json({ error: 'Usuário não encontrado' });
-    if (empId && user.empresaId && user.empresaId !== empId && user.perfil !== 'SUPER_ADMIN') {
+
+    if (user.perfil === 'SUPER_ADMIN' && !req.isSuperAdmin) {
+      return res.status(403).json({ error: 'Acesso negado: você não pode modificar o Super Admin.' });
+    }
+    if (!req.isSuperAdmin && (user.empresaId || 'emp1') !== empId) {
       return res.status(403).json({ error: 'Acesso negado: este usuário pertence a outra empresa.' });
     }
 
     const dados = req.body;
-    if (dados.nome !== undefined) user.nome = dados.nome;
-    if (dados.login !== undefined) user.login = dados.login.toLowerCase().trim();
-    if (dados.email !== undefined) user.email = dados.email;
-    if (dados.telefone !== undefined) user.telefone = dados.telefone;
+    if (!req.isSuperAdmin && dados.perfil === 'SUPER_ADMIN') {
+      return res.status(403).json({ error: 'Acesso negado: apenas o Super Admin pode atribuir este perfil.' });
+    }
+    if (!req.isSuperAdmin && req.user?.perfil !== 'ADMIN' && dados.perfil === 'ADMIN' && user.perfil !== 'ADMIN') {
+      return res.status(403).json({ error: 'Apenas um Administrador pode promover outro usuário a Administrador.' });
+    }
+    if (user.id === req.user?.id && (dados.ativo === false || (dados.perfil && dados.perfil !== user.perfil))) {
+      return res.status(400).json({ error: 'Você não pode desativar ou rebaixar sua própria conta logada.' });
+    }
+
+    if (dados.login !== undefined || dados.email !== undefined) {
+      const nextLogin = (dados.login !== undefined ? String(dados.login) : user.login).toLowerCase().trim();
+      const nextEmail = (dados.email !== undefined ? String(dados.email) : user.email || '').toLowerCase().trim();
+      const conflito = usuarios.find(
+        (u) =>
+          u.id !== id &&
+          ((nextLogin && u.login && u.login.toLowerCase().trim() === nextLogin) ||
+            (nextEmail && u.email && u.email.toLowerCase().trim() === nextEmail))
+      );
+      if (conflito) {
+        return res.status(400).json({ error: 'Já existe outro usuário utilizando este login ou e-mail.' });
+      }
+    }
+
+    if (dados.ativo !== undefined && Boolean(dados.ativo) && !user.ativo && user.perfil !== 'SUPER_ADMIN') {
+      const erroLimite = validarLimiteUsuariosAtivos(user.empresaId || empId);
+      if (erroLimite) {
+        return res.status(400).json({ error: erroLimite });
+      }
+    }
+
+    if (dados.nome !== undefined) user.nome = String(dados.nome).trim();
+    if (dados.login !== undefined) user.login = String(dados.login).toLowerCase().trim();
+    if (dados.email !== undefined) user.email = String(dados.email).toLowerCase().trim();
+    if (dados.telefone !== undefined) user.telefone = String(dados.telefone).trim();
     if (dados.cargo !== undefined) user.cargo = dados.cargo;
     if (dados.perfil !== undefined) user.perfil = dados.perfil;
     if (dados.ativo !== undefined) user.ativo = Boolean(dados.ativo);
-    const novaCredencial =
-      dados.senha !== undefined
-        ? String(dados.senha).trim()
-        : dados.pinAcesso !== undefined
-        ? String(dados.pinAcesso).trim()
-        : '';
-    if (novaCredencial !== '' && novaCredencial !== '••••') {
-      user.senha = novaCredencial;
-      user.pinAcesso = novaCredencial;
+
+    const novaSenha = dados.senha !== undefined ? String(dados.senha).trim() : '';
+    const novoPin = dados.pinAcesso !== undefined ? String(dados.pinAcesso).trim() : '';
+
+    if (novaSenha !== '' && novaSenha !== '••••') {
+      user.senha = hashSenha(novaSenha);
     }
+    if (novoPin !== '' && novoPin !== '••••') {
+      user.pinAcesso = normalizarPinAcesso(novoPin);
+    }
+
     if (dados.entregadorIdVinculado !== undefined) user.entregadorIdVinculado = dados.entregadorIdVinculado;
     if (dados.permissoes !== undefined) {
       user.permissoes = { ...user.permissoes, ...dados.permissoes };
@@ -5619,24 +7771,29 @@ Se algum campo não for identificado no documento, retorne null para ele.`;
     try {
       const supabase = getSupabase();
       if (supabase) {
-        await supabase.from('usuarios').update({
-          nome: user.nome,
-          login: user.login,
-          email: user.email,
-          telefone: user.telefone,
-          cargo: user.cargo,
-          perfil: user.perfil,
-          ativo: user.ativo,
-          senha: user.senha,
-          pin_acesso: user.pinAcesso,
-          entregador_id_vinculado: user.entregadorIdVinculado || null,
-          permissoes: user.permissoes,
-        }).eq('id', id);
+        await supabase
+          .from('usuarios')
+          .update({
+            nome: user.nome,
+            login: user.login,
+            email: user.email,
+            telefone: user.telefone,
+            cargo: user.cargo,
+            perfil: user.perfil,
+            ativo: user.ativo,
+            senha: user.senha,
+            pin_acesso: user.pinAcesso,
+            entregador_id_vinculado: user.entregadorIdVinculado || null,
+            permissoes: user.permissoes,
+          })
+          .eq('id', id);
 
-        if (novaCredencial !== '' && novaCredencial !== '••••' && novaCredencial.length >= 6) {
-          try {
-            await (supabase.auth as any)?.admin?.updateUserById?.(user.id, { password: novaCredencial });
-          } catch {}
+        if (novaSenha !== '' && novaSenha !== '••••' && novaSenha.length >= 6) {
+          await syncSupabaseAuthUser(user.email || user.login, novaSenha, {
+            nome: user.nome,
+            empresaId: user.empresaId,
+            perfil: user.perfil,
+          });
         }
       }
     } catch (err: any) {
@@ -5646,12 +7803,19 @@ Se algum campo não for identificado no documento, retorne null para ele.`;
     res.json(sanitizeUsuario(user));
   });
 
-  app.put('/api/usuarios/:id/alterar-senha', async (req, res) => {
+  app.put('/api/usuarios/:id/alterar-senha', async (req: any, res) => {
     const { id } = req.params;
     const empId = getTargetEmpresaId(req);
     const user = usuarios.find((u) => u.id === id);
     if (!user) return res.status(404).json({ error: 'Usuário não encontrado' });
-    if (empId && user.empresaId && user.empresaId !== empId && user.perfil !== 'SUPER_ADMIN') {
+
+    if (!canManageUsers(req) && req.user?.id !== id) {
+      return res.status(403).json({ error: 'Você não possui permissão para alterar a senha de outro usuário.' });
+    }
+    if (user.perfil === 'SUPER_ADMIN' && !req.isSuperAdmin) {
+      return res.status(403).json({ error: 'Acesso negado: você não pode alterar a senha do Super Admin.' });
+    }
+    if (!req.isSuperAdmin && (user.empresaId || 'emp1') !== empId) {
       return res.status(403).json({ error: 'Acesso negado: este usuário pertence a outra empresa.' });
     }
 
@@ -5660,8 +7824,10 @@ Se algum campo não for identificado no documento, retorne null para ele.`;
       return res.status(400).json({ error: 'A nova senha deve conter pelo menos 4 caracteres.' });
     }
 
-    user.senha = novaSenha;
-    user.pinAcesso = novaSenha;
+    user.senha = hashSenha(novaSenha);
+    if (req.body?.pinAcesso !== undefined) {
+      user.pinAcesso = normalizarPinAcesso(req.body.pinAcesso, user.pinAcesso || '');
+    }
 
     try {
       const supabase = getSupabase();
@@ -5675,9 +7841,11 @@ Se algum campo não for identificado no documento, retorne null para ele.`;
           .eq('id', id);
 
         if (novaSenha.length >= 6) {
-          try {
-            await (supabase.auth as any)?.admin?.updateUserById?.(user.id, { password: novaSenha });
-          } catch {}
+          await syncSupabaseAuthUser(user.email || user.login, novaSenha, {
+            nome: user.nome,
+            empresaId: user.empresaId,
+            perfil: user.perfil,
+          });
         }
       }
     } catch (err: any) {
@@ -5687,21 +7855,68 @@ Se algum campo não for identificado no documento, retorne null para ele.`;
     res.json({ sucesso: true, mensagem: `Senha de ${user.nome} atualizada com sucesso!` });
   });
 
-  app.put('/api/usuarios/:id/toggle-ativo', async (req, res) => {
+  app.put('/api/usuarios/:id/toggle-ativo', async (req: any, res) => {
+    if (!canManageUsers(req)) {
+      return res.status(403).json({ error: 'Você não possui permissão para gerenciar usuários.' });
+    }
+
     const { id } = req.params;
     const empId = getTargetEmpresaId(req);
     const user = usuarios.find((u) => u.id === id);
     if (!user) return res.status(404).json({ error: 'Usuário não encontrado' });
-    if (empId && user.empresaId && user.empresaId !== empId && user.perfil !== 'SUPER_ADMIN') {
+
+    if (user.perfil === 'SUPER_ADMIN' && !req.isSuperAdmin) {
+      return res.status(403).json({ error: 'Acesso negado: você não pode alterar o status do Super Admin.' });
+    }
+    if (!req.isSuperAdmin && (user.empresaId || 'emp1') !== empId) {
       return res.status(403).json({ error: 'Acesso negado: este usuário pertence a outra empresa.' });
+    }
+    if (user.id === req.user?.id) {
+      return res.status(400).json({ error: 'Você não pode desativar sua própria conta logada.' });
+    }
+    if (user.ativo && user.perfil === 'ADMIN' && user.empresaId) {
+      const outrosAdmins = usuarios.filter(
+        (u) => u.id !== user.id && u.empresaId === user.empresaId && u.perfil === 'ADMIN' && u.ativo
+      );
+      if (outrosAdmins.length === 0) {
+        return res.status(400).json({ error: 'Não é possível desativar o único Administrador ativo da empresa.' });
+      }
+    }
+
+    if (!user.ativo && user.perfil !== 'SUPER_ADMIN') {
+      const erroLimite = validarLimiteUsuariosAtivos(user.empresaId || empId);
+      if (erroLimite) {
+        return res.status(400).json({ error: erroLimite });
+      }
     }
 
     user.ativo = !user.ativo;
+
+    // Ao inativar um colaborador, libera automaticamente suas vagas ocupadas nos cargos
+    const encerradosPorInativacao: UserRoleAssignment[] = [];
+    if (!user.ativo) {
+      const nowIso = new Date().toISOString();
+      for (const a of userRoleAssignments) {
+        if (a.userId === user.id && a.endDate == null) {
+          a.endDate = nowIso;
+          a.notes = a.notes
+            ? `${a.notes} | Vaga liberada por inativação do colaborador`
+            : 'Vaga liberada por inativação do colaborador';
+          encerradosPorInativacao.push(a);
+        }
+      }
+    }
 
     try {
       const supabase = getSupabase();
       if (supabase) {
         await supabase.from('usuarios').update({ ativo: user.ativo }).eq('id', id);
+        for (const enc of encerradosPorInativacao) {
+          await supabase
+            .from('user_role_assignments')
+            .update({ end_date: enc.endDate, notes: enc.notes || null })
+            .eq('id', enc.id);
+        }
       }
     } catch (err: any) {
       console.warn('[Supabase Sync] Erro ao alternar status do usuario:', err?.message || err);
@@ -5710,13 +7925,33 @@ Se algum campo não for identificado no documento, retorne null para ele.`;
     res.json(sanitizeUsuario(user));
   });
 
-  app.delete('/api/usuarios/:id', async (req, res) => {
+  app.delete('/api/usuarios/:id', async (req: any, res) => {
+    if (!canManageUsers(req)) {
+      return res.status(403).json({ error: 'Você não possui permissão para excluir usuários.' });
+    }
+
     const { id } = req.params;
     const empId = getTargetEmpresaId(req);
     const index = usuarios.findIndex((u) => u.id === id);
     if (index === -1) return res.status(404).json({ error: 'Usuário não encontrado' });
-    if (empId && usuarios[index].empresaId && usuarios[index].empresaId !== empId && usuarios[index].perfil !== 'SUPER_ADMIN') {
+
+    const target = usuarios[index];
+    if (target.perfil === 'SUPER_ADMIN' && !req.isSuperAdmin) {
+      return res.status(403).json({ error: 'Acesso negado: você não pode excluir o Super Admin.' });
+    }
+    if (!req.isSuperAdmin && (target.empresaId || 'emp1') !== empId) {
       return res.status(403).json({ error: 'Acesso negado: este usuário pertence a outra empresa.' });
+    }
+    if (target.id === req.user?.id) {
+      return res.status(400).json({ error: 'Você não pode excluir sua própria conta logada.' });
+    }
+    if (target.perfil === 'ADMIN' && target.empresaId) {
+      const outrosAdmins = usuarios.filter(
+        (u) => u.id !== target.id && u.empresaId === target.empresaId && u.perfil === 'ADMIN' && u.ativo
+      );
+      if (outrosAdmins.length === 0) {
+        return res.status(400).json({ error: 'Não é possível excluir o único Administrador ativo da empresa.' });
+      }
     }
 
     const [removido] = usuarios.splice(index, 1);
@@ -5729,13 +7964,22 @@ Se algum campo não for identificado no documento, retorne null para ele.`;
     res.json({ sucesso: true, usuario: sanitizeUsuario(removido) });
   });
 
-  app.post('/api/usuarios/login-pin', (req, res) => {
+  app.post('/api/usuarios/login-pin', async (req: any, res) => {
     const { pin } = req.body;
+    const empId = getTargetEmpresaId(req);
     if (!pin) return res.status(400).json({ error: 'PIN não informado' });
+    if (!empId) return res.status(400).json({ error: 'Contexto de empresa não informado para login por PIN.' });
 
-    const user = usuarios.find((u) => u.ativo && u.pinAcesso === String(pin).trim());
+    await getFreshUsuarios();
+    const user = usuarios.find(
+      (u) =>
+        u.ativo &&
+        u.perfil !== 'SUPER_ADMIN' &&
+        (u.empresaId || 'emp1') === empId &&
+        u.pinAcesso === String(pin).trim()
+    );
     if (!user) {
-      return res.status(401).json({ error: 'PIN inválido ou usuário inativo' });
+      return res.status(401).json({ error: 'PIN inválido ou usuário inativo nesta empresa.' });
     }
 
     user.ultimoAcesso = new Date().toISOString();
@@ -5745,7 +7989,653 @@ Se algum campo não for identificado no documento, retorne null para ele.`;
       perfil: user.perfil,
       login: user.login,
     });
-    res.json({ sucesso: true, usuario: sanitizeUsuario(user), token: tokenJwt });
+    res.json({ sucesso: true, usuario: enrichUsuarioWithRoles(sanitizeUsuario(user)), token: tokenJwt });
+  });
+
+  // 5.1 Cargos (Roles) & Ocupação Temporal (User Role Assignments / Handover)
+  const cargosInicializadosPorEmpresa = new Set<string>();
+
+  function getActiveTitularAssignmentsForRole(roleId: string): UserRoleAssignment[] {
+    const nowMs = Date.now();
+    return userRoleAssignments.filter((a) => {
+      if (a.roleId !== roleId || a.assignmentType !== 'titular') return false;
+      const startMs = new Date(a.startDate).getTime();
+      const endMs = a.endDate ? new Date(a.endDate).getTime() : Infinity;
+      if (!(startMs <= nowMs && nowMs <= endMs)) return false;
+      const usr = usuarios.find((u) => u.id === a.userId);
+      return Boolean(usr && usr.ativo);
+    });
+  }
+
+  async function ensureRoleExists(
+    empresaId: string,
+    rawName: string,
+    department = 'Geral',
+    permissions: Partial<PermissoesUsuario> = {},
+    minVagas = 1
+  ): Promise<Role> {
+    const cleanName = rawName.trim();
+    let role = roles.find(
+      (r) => r.empresaId === empresaId && r.name.toLowerCase() === cleanName.toLowerCase()
+    );
+    const sb = getSupabase();
+    if (!role) {
+      role = {
+        id: `role_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+        empresaId,
+        name: cleanName,
+        department,
+        quantidadeVagas: Math.max(1, minVagas),
+        permissions: { ...permissions },
+        isActive: true,
+        createdAt: new Date().toISOString(),
+      };
+      roles.push(role);
+      if (sb) {
+        await sb.from('roles').insert([{
+          id: role.id,
+          empresa_id: role.empresaId,
+          name: role.name,
+          department: role.department,
+          quantidade_vagas: role.quantidadeVagas,
+          permissions: role.permissions,
+          is_active: role.isActive,
+          created_at: role.createdAt,
+        }]).then(() => {}, () => {});
+      }
+    } else if (role.quantidadeVagas < minVagas) {
+      role.quantidadeVagas = minVagas;
+      if (sb) {
+        await sb.from('roles').update({ quantidade_vagas: role.quantidadeVagas }).eq('id', role.id).then(() => {}, () => {});
+      }
+    }
+    return role;
+  }
+
+  app.get('/api/roles', async (req: any, res) => {
+    const empId = getTargetEmpresaId(req);
+    await Promise.all([
+      getFreshUsuarios(),
+      getFreshColaboradores(),
+      getFreshRoles(),
+      getFreshUserRoleAssignments(),
+    ]);
+
+    const sb = getSupabase();
+    const syncKey = empId || '__ALL__';
+
+    if (!cargosInicializadosPorEmpresa.has(syncKey)) {
+      cargosInicializadosPorEmpresa.add(syncKey);
+
+      // 1. Garante que todo cargo atribuído em Colaboradores (RH) ativos exista na tabela de Cargos (roles)
+      const targetColabs = colaboradores.filter(
+        (c) => (!empId || (c.empresaId || 'emp1') === empId) && c.status === 'ATIVO' && Boolean(c.cargo && c.cargo.trim())
+      );
+      for (const c of targetColabs) {
+        const colabEmp = c.empresaId || empId || 'emp1';
+        const cleanCargo = c.cargo.trim();
+        const ativosMesmoCargo = targetColabs.filter(
+          (x) => (x.empresaId || empId || 'emp1') === colabEmp && x.cargo.trim().toLowerCase() === cleanCargo.toLowerCase()
+        ).length;
+        const linkedUser = c.usuarioIdVinculado ? usuarios.find((u) => u.id === c.usuarioIdVinculado) : undefined;
+        await ensureRoleExists(
+          colabEmp,
+          cleanCargo,
+          linkedUser ? inferirDepartamentoPorPerfil(linkedUser.perfil) : 'Operações',
+          linkedUser?.permissoes || {},
+          Math.max(1, ativosMesmoCargo)
+        );
+      }
+
+      // 2. Garante que todos os usuários ativos da empresa possuam cargo/ocupação inicial (backfill incremental)
+      const targetUsers = usuarios.filter((u) => u.ativo && u.empresaId && (!empId || u.empresaId === empId));
+      for (const u of targetUsers) {
+        const jaTemVinculo = userRoleAssignments.some(
+          (a) => a.userId === u.id && a.endDate == null
+        );
+        if (jaTemVinculo) continue;
+
+        const roleName = (u.cargo || '').trim() || u.perfil;
+        const role = await ensureRoleExists(
+          u.empresaId!,
+          roleName,
+          inferirDepartamentoPorPerfil(u.perfil),
+          u.permissoes || {},
+          1
+        );
+        const ocupadasAtuais = getActiveTitularAssignmentsForRole(role.id).length;
+        if (ocupadasAtuais >= role.quantidadeVagas) {
+          role.quantidadeVagas = ocupadasAtuais + 1;
+          if (sb) {
+            await sb.from('roles').update({ quantidade_vagas: role.quantidadeVagas }).eq('id', role.id).then(() => {}, () => {});
+          }
+        }
+
+        const novoVinculo: UserRoleAssignment = {
+          id: `ura_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+          empresaId: u.empresaId!,
+          roleId: role.id,
+          userId: u.id,
+          startDate: u.criadoEm || new Date().toISOString(),
+          endDate: null,
+          assignmentType: 'titular',
+          notes: 'Vínculo automático de colaborador ativo',
+          createdAt: new Date().toISOString(),
+        };
+        userRoleAssignments.push(novoVinculo);
+        if (sb) {
+          await sb.from('user_role_assignments').insert([{
+            id: novoVinculo.id,
+            empresa_id: novoVinculo.empresaId,
+            role_id: novoVinculo.roleId,
+            user_id: novoVinculo.userId,
+            start_date: novoVinculo.startDate,
+            end_date: null,
+            assignment_type: novoVinculo.assignmentType,
+            notes: novoVinculo.notes,
+            created_at: novoVinculo.createdAt,
+          }]).then(() => {}, () => {});
+        }
+      }
+    }
+
+    const now = new Date();
+    const lista = roles
+      .filter((r) => !empId || r.empresaId === empId)
+      .map((r) => {
+        const currentHolder = getRoleHolderAtDate(r.id, now, r.empresaId);
+        const activeHolders = userRoleAssignments
+          .filter((a) => {
+            if (a.roleId !== r.id) return false;
+            const startMs = new Date(a.startDate).getTime();
+            const endMs = a.endDate ? new Date(a.endDate).getTime() : Infinity;
+            if (!(startMs <= now.getTime() && now.getTime() <= endMs)) return false;
+            const usr = usuarios.find((u) => u.id === a.userId);
+            return Boolean(usr && usr.ativo);
+          })
+          .map((a) => {
+            const u = usuarios.find((usr) => usr.id === a.userId);
+            return {
+              assignmentId: a.id,
+              roleId: a.roleId,
+              roleName: r.name,
+              userId: a.userId,
+              userName: u?.nome || 'Colaborador',
+              assignmentType: a.assignmentType,
+              startDate: a.startDate,
+              endDate: a.endDate ?? null,
+            };
+          });
+
+        // Inclui colaboradores ativos (RH) atribuídos a este cargo que ainda não tenham assignment direto neste role
+        const holderUserIds = new Set(activeHolders.map((h) => h.userId));
+        const colabsNoCargo = colaboradores.filter(
+          (c) =>
+            c.status === 'ATIVO' &&
+            (c.empresaId || 'emp1') === r.empresaId &&
+            (c.cargo || '').trim().toLowerCase() === r.name.toLowerCase() &&
+            (!c.usuarioIdVinculado || !holderUserIds.has(c.usuarioIdVinculado))
+        );
+        for (const c of colabsNoCargo) {
+          activeHolders.push({
+            assignmentId: `colab_${c.id}`,
+            roleId: r.id,
+            roleName: r.name,
+            userId: c.usuarioIdVinculado || c.id,
+            userName: c.nome,
+            assignmentType: 'titular',
+            startDate: c.dataAdmissao || c.criadoEm || now.toISOString(),
+            endDate: null,
+          });
+        }
+
+        const quantidadeVagas = Math.max(1, Number(r.quantidadeVagas || 1));
+        const vagasOcupadas = activeHolders.filter((h) => h.assignmentType === 'titular').length;
+        const vagasDisponiveis = Math.max(0, quantidadeVagas - vagasOcupadas);
+        return {
+          ...r,
+          quantidadeVagas,
+          vagasOcupadas,
+          vagasDisponiveis,
+          currentHolder,
+          activeHolders,
+        };
+      });
+    res.json(lista);
+  });
+
+  app.post('/api/roles', requirePermission('gerenciarUsuarios'), async (req: any, res) => {
+    const empId = getTargetEmpresaId(req) || 'emp1';
+    const { name, department, quantidadeVagas = 1, permissions, isActive = true } = req.body || {};
+    const nomeLimpo = String(name || '').trim();
+    if (!nomeLimpo) {
+      return res.status(400).json({ error: 'Informe o nome do cargo.' });
+    }
+    const vagasNum = Math.max(1, Math.floor(Number(quantidadeVagas) || 1));
+
+    const duplicado = roles.find(
+      (r) => r.empresaId === empId && r.name.toLowerCase() === nomeLimpo.toLowerCase()
+    );
+    if (duplicado) {
+      return res.status(409).json({ error: 'Já existe um cargo com este nome nesta empresa.' });
+    }
+
+    const novoRole: Role = {
+      id: `role_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+      empresaId: empId,
+      name: nomeLimpo,
+      department: String(department || 'Geral').trim(),
+      quantidadeVagas: vagasNum,
+      permissions: permissions || {},
+      isActive: Boolean(isActive),
+      createdAt: new Date().toISOString(),
+    };
+    roles.push(novoRole);
+
+    try {
+      const supabase = getSupabase();
+      if (supabase) {
+        await supabase.from('roles').insert([{
+          id: novoRole.id,
+          empresa_id: novoRole.empresaId,
+          name: novoRole.name,
+          department: novoRole.department,
+          quantidade_vagas: novoRole.quantidadeVagas,
+          permissions: novoRole.permissions,
+          is_active: novoRole.isActive,
+          created_at: novoRole.createdAt,
+        }]);
+      }
+    } catch (err: any) {
+      console.warn('[Supabase Role Insert] Erro:', err?.message || err);
+    }
+
+    res.status(201).json({
+      ...novoRole,
+      vagasOcupadas: 0,
+      vagasDisponiveis: novoRole.quantidadeVagas,
+      currentHolder: null,
+      activeHolders: [],
+    });
+  });
+
+  app.put('/api/roles/:id', requirePermission('gerenciarUsuarios'), async (req: any, res) => {
+    const { id } = req.params;
+    const empId = getTargetEmpresaId(req);
+    const role = roles.find((r) => r.id === id && (!empId || r.empresaId === empId));
+    if (!role) return res.status(404).json({ error: 'Cargo não encontrado.' });
+
+    const oldName = role.name;
+    const { name, department, quantidadeVagas, permissions, isActive } = req.body || {};
+    let nomeAlterado = false;
+    if (name !== undefined) {
+      const nomeLimpo = String(name).trim();
+      if (!nomeLimpo) return res.status(400).json({ error: 'Nome do cargo inválido.' });
+      const duplicado = roles.find(
+        (r) => r.id !== id && r.empresaId === role.empresaId && r.name.toLowerCase() === nomeLimpo.toLowerCase()
+      );
+      if (duplicado) return res.status(409).json({ error: 'Já existe outro cargo com este nome.' });
+      if (nomeLimpo !== oldName) {
+        nomeAlterado = true;
+      }
+      role.name = nomeLimpo;
+    }
+    if (quantidadeVagas !== undefined) {
+      const vagasNum = Math.max(1, Math.floor(Number(quantidadeVagas) || 1));
+      const ocupadas = getActiveTitularAssignmentsForRole(role.id).length;
+      if (vagasNum < ocupadas) {
+        return res.status(400).json({
+          error: `Não é possível reduzir para ${vagasNum} vaga(s) porque há ${ocupadas} colaborador(es) ativo(s) ocupando este cargo.`,
+        });
+      }
+      role.quantidadeVagas = vagasNum;
+    }
+    if (department !== undefined) role.department = String(department).trim();
+    if (permissions !== undefined) role.permissions = permissions;
+    if (isActive !== undefined) role.isActive = Boolean(isActive);
+
+    try {
+      const supabase = getSupabase();
+      if (supabase) {
+        await supabase.from('roles').update({
+          name: role.name,
+          department: role.department,
+          quantidade_vagas: role.quantidadeVagas,
+          permissions: role.permissions,
+          is_active: role.isActive,
+        }).eq('id', role.id);
+      }
+
+      // Propaga o novo nome do cargo para usuários, colaboradores e OPs vinculadas
+      if (nomeAlterado) {
+        const activeUserIds = new Set(
+          getActiveTitularAssignmentsForRole(role.id).map((a) => a.userId)
+        );
+        for (const u of usuarios) {
+          if (
+            u.empresaId === role.empresaId &&
+            (activeUserIds.has(u.id) || (u.cargo || '').trim().toLowerCase() === oldName.toLowerCase())
+          ) {
+            u.cargo = role.name;
+            if (supabase) {
+              await supabase.from('usuarios').update({ cargo: role.name }).eq('id', u.id).then(() => {}, () => {});
+            }
+          }
+        }
+        for (const c of colaboradores) {
+          if (
+            (c.empresaId || 'emp1') === role.empresaId &&
+            ((c.cargo || '').trim().toLowerCase() === oldName.toLowerCase() ||
+              (c.usuarioIdVinculado && activeUserIds.has(c.usuarioIdVinculado)))
+          ) {
+            c.cargo = role.name;
+            if (supabase) {
+              await supabase.from('colaboradores').update({ cargo: role.name }).eq('id', c.id).then(() => {}, () => {});
+            }
+          }
+        }
+        for (const op of ordensProducao) {
+          if (op.empresaId === role.empresaId && op.roleId === role.id) {
+            op.roleName = role.name;
+          }
+        }
+      }
+    } catch (err: any) {
+      console.warn('[Supabase Role Update] Erro:', err?.message || err);
+    }
+
+    const vagasOcupadas = getActiveTitularAssignmentsForRole(role.id).length;
+    res.json({
+      ...role,
+      vagasOcupadas,
+      vagasDisponiveis: Math.max(0, role.quantidadeVagas - vagasOcupadas),
+      currentHolder: getRoleHolderAtDate(role.id, new Date(), role.empresaId),
+    });
+  });
+
+  app.delete('/api/roles/:id', requirePermission('gerenciarUsuarios'), async (req: any, res) => {
+    const { id } = req.params;
+    const empId = getTargetEmpresaId(req);
+    await Promise.all([getFreshRoles(), getFreshUserRoleAssignments(), getFreshUsuarios()]);
+
+    const idx = roles.findIndex((r) => r.id === id && (!empId || r.empresaId === empId));
+    if (idx === -1) return res.status(404).json({ error: 'Cargo não encontrado.' });
+
+    const role = roles[idx];
+    const ocupadas = getActiveTitularAssignmentsForRole(role.id).length;
+    if (ocupadas > 0) {
+      return res.status(400).json({
+        error: `Não é possível excluir o cargo "${role.name}" enquanto houver ${ocupadas} colaborador(es) ativo(s) ocupando a vaga. Libere ou transfira as vagas antes.`,
+      });
+    }
+
+    roles.splice(idx, 1);
+    for (let i = userRoleAssignments.length - 1; i >= 0; i--) {
+      if (userRoleAssignments[i].roleId === role.id) {
+        userRoleAssignments.splice(i, 1);
+      }
+    }
+
+    try {
+      const sb = getSupabase();
+      if (sb) {
+        await sb.from('user_role_assignments').delete().eq('role_id', role.id);
+        await sb.from('roles').delete().eq('id', role.id);
+      }
+    } catch (err: any) {
+      console.warn('[Supabase Role Delete] Erro:', err?.message || err);
+    }
+
+    res.json({ sucesso: true, role });
+  });
+
+  app.get('/api/roles/:id/assignments', async (req: any, res) => {
+    const { id } = req.params;
+    const empId = getTargetEmpresaId(req);
+    await Promise.all([getFreshRoles(), getFreshUserRoleAssignments(), getFreshUsuarios()]);
+    const role = roles.find((r) => r.id === id && (!empId || r.empresaId === empId));
+    if (!role) return res.status(404).json({ error: 'Cargo não encontrado.' });
+
+    const timeline = userRoleAssignments
+      .filter((a) => a.roleId === role.id)
+      .sort((a, b) => new Date(b.startDate).getTime() - new Date(a.startDate).getTime())
+      .map((a) => {
+        const u = usuarios.find((usr) => usr.id === a.userId);
+        const creator = a.createdByUserId ? usuarios.find((usr) => usr.id === a.createdByUserId) : undefined;
+        return {
+          ...a,
+          userName: u?.nome || 'Usuário removido',
+          userLogin: u?.login,
+          userAtivo: u?.ativo ?? false,
+          roleName: role.name,
+          roleDepartment: role.department,
+          createdByUserName: creator?.nome,
+        };
+      });
+
+    res.json({ role, timeline });
+  });
+
+  app.get('/api/roles/:id/holder', async (req: any, res) => {
+    const { id } = req.params;
+    const empId = getTargetEmpresaId(req);
+    const targetDate = req.query.date ? String(req.query.date) : new Date().toISOString();
+    await Promise.all([getFreshRoles(), getFreshUserRoleAssignments(), getFreshUsuarios()]);
+    const role = roles.find((r) => r.id === id && (!empId || r.empresaId === empId));
+    if (!role) return res.status(404).json({ error: 'Cargo não encontrado.' });
+
+    const holder = getRoleHolderAtDate(role.id, targetDate, role.empresaId);
+    res.json({ roleId: role.id, roleName: role.name, targetDate, holder });
+  });
+
+  app.post('/api/roles/:id/transferir', requirePermission('gerenciarUsuarios'), async (req: any, res) => {
+    const { id } = req.params;
+    const empId = getTargetEmpresaId(req);
+    const {
+      newUserId,
+      transitionDate,
+      mode = 'imediato',
+      transitionEndDate,
+      assignmentType = 'titular',
+      targetAssignmentId,
+      releasePreviousRole = false,
+      notes,
+    } = req.body || {};
+
+    await Promise.all([getFreshUsuarios(), getFreshColaboradores(), getFreshRoles(), getFreshUserRoleAssignments()]);
+    const role = roles.find((r) => r.id === id && (!empId || r.empresaId === empId));
+    if (!role) return res.status(404).json({ error: 'Cargo não encontrado.' });
+
+    const novoUsuario = usuarios.find((u) => u.id === newUserId && u.empresaId === role.empresaId);
+    if (!novoUsuario) {
+      return res.status(404).json({ error: 'Novo ocupante não encontrado nesta empresa.' });
+    }
+    if (!novoUsuario.ativo) {
+      return res.status(400).json({ error: 'Não é possível atribuir um cargo a um usuário inativo.' });
+    }
+
+    const startIso = transitionDate ? new Date(transitionDate).toISOString() : new Date().toISOString();
+    const startMs = new Date(startIso).getTime();
+    if (!Number.isFinite(startMs)) {
+      return res.status(400).json({ error: 'Data de transição inválida.' });
+    }
+
+    let endIso: string | null = null;
+    if (transitionEndDate) {
+      const endMs = new Date(transitionEndDate).getTime();
+      if (!Number.isFinite(endMs) || endMs < startMs) {
+        return res.status(400).json({ error: 'A data final não pode ser anterior à data de início da transição.' });
+      }
+      endIso = new Date(endMs).toISOString();
+    }
+
+    const effectiveType: AssignmentType =
+      mode === 'transicao' ? 'transicao' : (['titular', 'interino', 'transicao'].includes(assignmentType) ? assignmentType : 'titular');
+
+    const activeTitulares = getActiveTitularAssignmentsForRole(role.id);
+    if (
+      effectiveType === 'titular' &&
+      activeTitulares.some((a) => a.userId === novoUsuario.id && a.id !== targetAssignmentId)
+    ) {
+      return res.status(400).json({
+        error: `${novoUsuario.nome} já ocupa uma vaga titular ativa neste cargo.`,
+      });
+    }
+
+    const encerrados: UserRoleAssignment[] = [];
+    if (effectiveType === 'titular') {
+      const maxVagas = Math.max(1, Number(role.quantidadeVagas || 1));
+
+      if (mode === 'atribuir') {
+        if (activeTitulares.length >= maxVagas) {
+          return res.status(400).json({
+            error: `Todas as ${maxVagas} vaga(s) do cargo "${role.name}" estão ocupadas (${activeTitulares.length}/${maxVagas}). Inative o ocupante atual, mova-o para outro cargo ou aumente o número de vagas.`,
+          });
+        }
+      } else if (targetAssignmentId) {
+        const alvo = activeTitulares.find((a) => a.id === targetAssignmentId);
+        if (!alvo) {
+          return res.status(404).json({ error: 'Ocupação alvo para substituição não encontrada.' });
+        }
+        if (new Date(alvo.startDate).getTime() > startMs) {
+          return res.status(400).json({
+            error: `A data de transição não pode ser anterior ao início da ocupação atual (${alvo.startDate}).`,
+          });
+        }
+        alvo.endDate = startIso;
+        encerrados.push(alvo);
+      } else if (activeTitulares.length >= maxVagas) {
+        if (activeTitulares.length === 1) {
+          const alvo = activeTitulares[0];
+          if (new Date(alvo.startDate).getTime() > startMs) {
+            return res.status(400).json({
+              error: `A data de transição não pode ser anterior ao início da ocupação atual (${alvo.startDate}).`,
+            });
+          }
+          alvo.endDate = startIso;
+          encerrados.push(alvo);
+        } else {
+          return res.status(400).json({
+            error: `Este cargo possui ${activeTitulares.length}/${maxVagas} vagas ocupadas. Selecione qual ocupante será substituído ou libere uma vaga antes.`,
+          });
+        }
+      }
+    }
+
+    // Se solicitado, libera a vaga anterior do colaborador em outro cargo
+    if (releasePreviousRole) {
+      for (const a of userRoleAssignments) {
+        if (a.userId === novoUsuario.id && a.roleId !== role.id && a.endDate == null) {
+          a.endDate = startIso;
+          a.notes = a.notes
+            ? `${a.notes} | Movido para ${role.name}`
+            : `Movido para ${role.name}`;
+          encerrados.push(a);
+        }
+      }
+    }
+
+    const novoVinculo: UserRoleAssignment = {
+      id: `ura_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+      empresaId: role.empresaId,
+      roleId: role.id,
+      userId: novoUsuario.id,
+      startDate: startIso,
+      endDate: endIso,
+      assignmentType: effectiveType,
+      notes: notes ? String(notes).trim() : (mode === 'transicao' ? 'Período de transição / passagem de bastão' : 'Transferência de cargo'),
+      createdByUserId: req.user?.id,
+      createdAt: new Date().toISOString(),
+    };
+    userRoleAssignments.push(novoVinculo);
+
+    try {
+      const supabase = getSupabase();
+      if (supabase) {
+        for (const enc of encerrados) {
+          await supabase
+            .from('user_role_assignments')
+            .update({ end_date: enc.endDate })
+            .eq('id', enc.id);
+        }
+        await supabase.from('user_role_assignments').insert([{
+          id: novoVinculo.id,
+          empresa_id: novoVinculo.empresaId,
+          role_id: novoVinculo.roleId,
+          user_id: novoVinculo.userId,
+          start_date: novoVinculo.startDate,
+          end_date: novoVinculo.endDate,
+          assignment_type: novoVinculo.assignmentType,
+          notes: novoVinculo.notes || null,
+          created_by_user_id: novoVinculo.createdByUserId || null,
+          created_at: novoVinculo.createdAt,
+        }]);
+      }
+    } catch (err: any) {
+      console.warn('[Supabase Handover] Erro:', err?.message || err);
+    }
+
+    novoUsuario.cargo = role.name;
+    const colabVinculado = colaboradores.find(
+      (c) => c.usuarioIdVinculado === novoUsuario.id && (c.empresaId || 'emp1') === role.empresaId
+    );
+    if (colabVinculado) colabVinculado.cargo = role.name;
+    try {
+      const sbCargo = getSupabase();
+      if (sbCargo) {
+        await sbCargo.from('usuarios').update({ cargo: role.name }).eq('id', novoUsuario.id);
+        if (colabVinculado) {
+          await sbCargo.from('colaboradores').update({ cargo: role.name }).eq('id', colabVinculado.id);
+        }
+      }
+    } catch (err: any) {
+      console.warn('[Cargo] Erro ao alinhar função do colaborador:', err?.message || err);
+    }
+
+    res.status(201).json({
+      sucesso: true,
+      assignment: {
+        ...novoVinculo,
+        userName: novoUsuario.nome,
+        roleName: role.name,
+      },
+      encerradosIds: encerrados.map((e) => e.id),
+    });
+  });
+
+  app.post('/api/roles/:id/assignments/:assignmentId/encerrar', requirePermission('gerenciarUsuarios'), async (req: any, res) => {
+    const { id, assignmentId } = req.params;
+    const { endDate, notes } = req.body || {};
+    const empId = getTargetEmpresaId(req);
+
+    const assignment = userRoleAssignments.find(
+      (a) => a.id === assignmentId && a.roleId === id && (!empId || a.empresaId === empId)
+    );
+    if (!assignment) return res.status(404).json({ error: 'Vínculo de ocupação não encontrado.' });
+
+    const endIso = endDate ? new Date(endDate).toISOString() : new Date().toISOString();
+    if (new Date(endIso).getTime() < new Date(assignment.startDate).getTime()) {
+      return res.status(400).json({ error: 'A data de encerramento não pode ser anterior à data de início.' });
+    }
+
+    assignment.endDate = endIso;
+    if (notes) {
+      assignment.notes = assignment.notes ? `${assignment.notes} | Encerrado: ${notes}` : String(notes);
+    }
+
+    try {
+      const supabase = getSupabase();
+      if (supabase) {
+        await supabase.from('user_role_assignments').update({
+          end_date: assignment.endDate,
+          notes: assignment.notes || null,
+        }).eq('id', assignment.id);
+      }
+    } catch (err: any) {
+      console.warn('[Supabase Encerrar Assignment] Erro:', err?.message || err);
+    }
+
+    res.json({ sucesso: true, assignment });
   });
 
   // 6. Pedidos
@@ -5780,7 +8670,7 @@ Se algum campo não for identificado no documento, retorne null para ele.`;
   });
 
   // 6.2 Gerência: Atualizar e Corrigir Pedido (Edição pelo Gerente)
-  app.put('/api/pedidos/:id', async (req, res) => {
+  app.put('/api/pedidos/:id', requirePermission('editarPedidos', 'emitirPedidos'), async (req, res) => {
     const { id } = req.params;
     const empId = getTargetEmpresaId(req);
     const pedido = pedidos.find((p) => p.id === id);
@@ -5880,6 +8770,17 @@ Se algum campo não for identificado no documento, retorne null para ele.`;
     // Atualização de status e entregador
     const statusAnterior = pedido.status;
     const entregadorAnteriorId = pedido.entregadorId;
+
+    if (entregadorId && (status === 'EM_ROTA' || pedido.status === 'EM_ROTA')) {
+      await getFreshTurnos();
+      const turnoAtivo = turnos.find((t) => t.entregadorId === entregadorId && t.status === 'EM_ANDAMENTO');
+      if (!turnoAtivo) {
+        return res.status(400).json({
+          error: `O entregador selecionado não possui um turno aberto no momento. O operador/caixa só pode despachar pedidos para entregadores com turno ativo em andamento.`,
+        });
+      }
+    }
+
     if (status && status !== pedido.status) {
       pedido.status = status;
       if (status === 'EM_ROTA' && !pedido.despachadoEm) {
@@ -5948,7 +8849,7 @@ Se algum campo não for identificado no documento, retorne null para ele.`;
   });
 
   // 6.3 Cancelar Pedido (com estorno de estoque e persistência)
-  app.post('/api/pedidos/:id/cancelar', async (req, res) => {
+  app.post('/api/pedidos/:id/cancelar', requirePermission('cancelarPedidos'), async (req, res) => {
     const { id } = req.params;
     const empId = getTargetEmpresaId(req);
     const { motivo } = req.body;
@@ -6001,7 +8902,7 @@ Se algum campo não for identificado no documento, retorne null para ele.`;
   });
 
   // 6.4 Reabrir Pedido Cancelado (com persistência)
-  app.post('/api/pedidos/:id/reabrir', async (req, res) => {
+  app.post('/api/pedidos/:id/reabrir', requirePermission('editarPedidos', 'emitirPedidos'), async (req, res) => {
     const { id } = req.params;
     const empId = getTargetEmpresaId(req);
     const pedido = pedidos.find((p) => p.id === id);
@@ -6034,7 +8935,7 @@ Se algum campo não for identificado no documento, retorne null para ele.`;
   });
 
   // 6.5 Excluir Pedido
-  app.delete('/api/pedidos/:id', async (req, res) => {
+  app.delete('/api/pedidos/:id', requirePermission('cancelarPedidos'), async (req, res) => {
     const { id } = req.params;
     const empId = getTargetEmpresaId(req);
     const index = pedidos.findIndex((p) => p.id === id);
@@ -6054,9 +8955,32 @@ Se algum campo não for identificado no documento, retorne null para ele.`;
   });
 
   // 7. PDV: Criar Novo Pedido
-  app.post('/api/pdv/pedidos', async (req, res) => {
+  app.post('/api/pdv/pedidos', requirePermission('emitirPedidos'), async (req, res) => {
     try {
       const empId = getTargetEmpresaId(req) || req.body.empresaId || 'emp1';
+
+      // Validação de cota mensal de pedidos do plano da empresa
+      const empAtual = empresas.find((e) => e.id === empId);
+      if (empAtual && !empresaPodeVender(empAtual.status)) {
+        return res.status(403).json({
+          error: `Empresa ${empAtual.status}. Novos pedidos ficam suspensos até a situação voltar para ATIVO.`,
+        });
+      }
+      if (empAtual && empAtual.limitePedidosMes > 0) {
+        const mesAtual = new Date().toISOString().slice(0, 7);
+        const qtdPedidosMes = pedidos.filter(
+          (p) =>
+            belongsToTenant(p.empresaId, empId) &&
+            p.status !== 'CANCELADO' &&
+            String(p.criadoEm || '').startsWith(mesAtual)
+        ).length;
+        if (qtdPedidosMes >= empAtual.limitePedidosMes) {
+          return res.status(403).json({
+            error: `Limite mensal de pedidos do plano (${empAtual.limitePedidosMes}) atingido para esta empresa.`,
+          });
+        }
+      }
+
       const {
         clienteId,
         clienteNovo,
@@ -6075,7 +8999,7 @@ Se algum campo não for identificado no documento, retorne null para ele.`;
         emitidoPorPerfil,
       } = req.body;
 
-      let cliente = clientes.find((c) => c.id === clienteId);
+      let cliente = clientes.find((c) => c.id === clienteId && belongsToTenant(c.empresaId, empId));
       if (!cliente && clienteNovo) {
         const bairro = bairros.find((b) => b.id === clienteNovo.bairroId && (b.empresaId || 'emp1') === empId) || bairros.find((b) => (b.empresaId || 'emp1') === empId) || bairros[0];
         cliente = {
@@ -6127,7 +9051,10 @@ Se algum campo não for identificado no documento, retorne null para ele.`;
         return res.status(400).json({ error: 'Cliente inválido ou não informado' });
       }
 
-      const bairro = bairros.find((b) => b.id === cliente.bairroId) || bairros[0];
+      const bairro =
+        bairros.find((b) => b.id === cliente.bairroId && belongsToTenant(b.empresaId, empId)) ||
+        bairros.find((b) => belongsToTenant(b.empresaId, empId)) ||
+        bairros[0];
       const isRetiradaBalcao = tipoEntrega === 'RETIRADA_BALCAO' || Boolean(req.body.vendaBalcaoDireta);
       const taxaEntrega = isRetiradaBalcao
         ? 0
@@ -6137,9 +9064,16 @@ Se algum campo não for identificado no documento, retorne null para ele.`;
                 ? Math.max(0, Number(taxaRecebida) || 0)
                 : 0));
 
+      for (const item of itens || []) {
+        const prodCheck = produtos.find((p) => p.id === item.produtoId && belongsToTenant(p.empresaId, empId));
+        if (!prodCheck) {
+          return res.status(400).json({ error: `Produto inválido ou não pertence à empresa (${item.produtoId}).` });
+        }
+      }
+
       let subtotal = 0;
       const itensProcessados: ItemPedido[] = (itens || []).map((item: any, idx: number) => {
-        const prod = produtos.find((p) => p.id === item.produtoId);
+        const prod = produtos.find((p) => p.id === item.produtoId && belongsToTenant(p.empresaId, empId));
         const precoUnit =
           item.tipoVenda === 'COMPLETO' && prod?.permiteVendaCasco
             ? prod.precoCompleto
@@ -6165,6 +9099,25 @@ Se algum campo não for identificado no documento, retorne null para ele.`;
       });
 
       const total = Math.max(0, subtotal + taxaEntrega - desconto);
+      const formaPrincipalResolvidaPrevia =
+        formaPagamentoPrevista || (pagamentosPrevistos && pagamentosPrevistos[0]?.forma) || 'DINHEIRO';
+      const pagamentosParaFiado =
+        pagamentosPrevistos && pagamentosPrevistos.length > 0
+          ? pagamentosPrevistos
+          : [{ forma: formaPrincipalResolvidaPrevia, valor: total }];
+      const valorFiadoNovo = valorFiadoDePagamentos(pagamentosParaFiado, formaPrincipalResolvidaPrevia, total);
+      const recusaFiado = motivoRecusaFiado(empId, cliente, valorFiadoNovo);
+      if (recusaFiado) {
+        return res.status(400).json({ error: recusaFiado });
+      }
+      const prazoBairro = Number(bairro?.tempoMedioMin || 0);
+      const prazoPedido = isRetiradaBalcao
+        ? undefined
+        : Number(previsaoMinutos) > 0
+          ? Number(previsaoMinutos)
+          : prazoBairro > 0
+            ? prazoBairro
+            : 40;
       const codigoPedido = await gerarProximoCodigoPedido(empId);
       const agoraIso = new Date().toISOString();
       const formaPrincipalResolvida = formaPagamentoPrevista || (pagamentosPrevistos && pagamentosPrevistos[0]?.forma) || 'DINHEIRO';
@@ -6199,7 +9152,7 @@ Se algum campo não for identificado no documento, retorne null para ele.`;
         observacoes,
         tipoEntrega: isRetiradaBalcao ? 'RETIRADA_BALCAO' : tipoEntrega,
         dataHoraEntregaAgendada,
-        previsaoMinutos,
+        previsaoMinutos: prazoPedido,
         emitidoPorId: (req as any).user?.id || emitidoPorId || 'u3',
         emitidoPorNome: (req as any).user?.nome || emitidoPorNome || 'Atendente PDV',
         emitidoPorPerfil: (req as any).user?.perfil || emitidoPorPerfil || 'ATENDENTE_PDV',
@@ -6230,13 +9183,9 @@ Se algum campo não for identificado no documento, retorne null para ele.`;
           .reduce((acc: number, p: any) => acc + (Number(p.valor) || 0), 0);
         if (valorFiado > 0) {
           cliente.saldoDevedor = Number(((cliente.saldoDevedor || 0) + valorFiado).toFixed(2));
-          try {
-            const sbCli = getSupabase();
-            if (sbCli) {
-              sbCli.from('clientes').update({ saldo_devedor: cliente.saldoDevedor }).eq('id', cliente.id).then();
-            }
-          } catch (e) {}
+          persistirFinanceiroCliente(cliente);
         }
+        aplicarCashbackNoPedido(novoPedido);
       }
 
       pedidos.unshift(novoPedido);
@@ -6269,6 +9218,7 @@ Se algum campo não for identificado no documento, retorne null para ele.`;
             emitido_por_perfil: novoPedido.emitidoPorPerfil || null,
             tipo_entrega: novoPedido.tipoEntrega || 'IMEDIATA',
             data_hora_entrega_agendada: novoPedido.dataHoraEntregaAgendada || null,
+            tempo_estimado_min: novoPedido.previsaoMinutos || 30,
             criado_em: novoPedido.criadoEm,
             sincronizado: true,
             versao: novoPedido.versao,
@@ -6420,7 +9370,7 @@ Se algum campo não for identificado no documento, retorne null para ele.`;
   });
 
   // 7.2 Correção e Reenvio do Pedido pelo Emitente / PDV / Gerente
-  app.post('/api/pedidos/:id/corrigir-reenviar', async (req, res) => {
+  app.post('/api/pedidos/:id/corrigir-reenviar', requirePermission('editarPedidos', 'emitirPedidos'), async (req, res) => {
     const { id } = req.params;
     const empId = getTargetEmpresaId(req);
     const pedido = pedidos.find((p) => p.id === id);
@@ -6554,7 +9504,7 @@ Se algum campo não for identificado no documento, retorne null para ele.`;
   });
 
   // 8. Despacho: Atribuir Pedidos ao Entregador e Mudar para "EM_ROTA"
-  app.post('/api/despacho/atribuir', async (req, res) => {
+  app.post('/api/despacho/atribuir', requireModule('delivery_rotas'), requirePermission('despacharPedidos'), async (req, res) => {
     const { pedidosIds, pedidoId, entregadorId, despachadoPor } = req.body;
     const targetIds: string[] = Array.isArray(pedidosIds)
       ? pedidosIds
@@ -6569,6 +9519,45 @@ Se algum campo não for identificado no documento, retorne null para ele.`;
 
     if (!entregador) {
       return res.status(404).json({ error: 'Entregador não encontrado' });
+    }
+
+    // Regra: O atendente de caixa / despachante só pode escolher entregador que estiver com turno aberto!
+    await getFreshTurnos();
+    const turnoAtivo = turnos.find(
+      (t) =>
+        t.entregadorId === entregador.id &&
+        t.status === 'EM_ANDAMENTO' &&
+        (!empId || (t.empresaId || 'emp1') === empId)
+    );
+    if (!turnoAtivo) {
+      return res.status(400).json({
+        error: `O entregador "${entregador.nome}" não possui um turno aberto no momento. O atendente de caixa só pode escolher e despachar pedidos para entregadores que estiverem com turno aberto.`,
+      });
+    }
+
+    const empDespacho = empresas.find((e) => e.id === (empId || entregador.empresaId || 'emp1'));
+    const antecedencia = minutosAntecedenciaAgenda(empDespacho);
+    const selecionados = pedidos.filter(
+      (p) => targetIds.includes(p.id) && (!empId || (p.empresaId || 'emp1') === empId)
+    );
+    const foraDaJanela = selecionados.filter((p) => !pedidoDentroDaJanela(p, Date.now(), antecedencia));
+    if (foraDaJanela.length > 0) {
+      return res.status(400).json({
+        error: `Pedido ${foraDaJanela[0].codigo} ainda está fora da janela de despacho (${antecedencia} min antes do horário agendado).`,
+      });
+    }
+    const cargaAberta = pedidos
+      .filter(
+        (p) =>
+          p.entregadorId === entregador.id &&
+          (p.status === 'EM_ROTA' || p.status === 'ENTREGUE') &&
+          (!empId || (p.empresaId || 'emp1') === empId)
+      )
+      .reduce((acc, p) => somarCarga(acc, cargaDeItens(p.itens)), { P13: 0, P20L: 0, P45: 0 });
+    const cargaNova = selecionados.reduce((acc, p) => somarCarga(acc, cargaDeItens(p.itens)), cargaAberta);
+    const avisoCapacidade = excessoDeCapacidade(cargaNova, entregador);
+    if (avisoCapacidade && empDespacho?.configuracoes?.bloquearDespachoAcimaCapacidade) {
+      return res.status(400).json({ error: avisoCapacidade });
     }
 
     const pedidosAtualizados: Pedido[] = [];
@@ -6699,6 +9688,7 @@ Se algum campo não for identificado no documento, retorne null para ele.`;
       pedidos: pedidosAtualizados,
       entregador,
       pushNotificacoes: notificacoesGeradas,
+      avisoCapacidade: avisoCapacidade || null,
     });
   });
 
@@ -6715,10 +9705,15 @@ Se algum campo não for identificado no documento, retorne null para ele.`;
   });
 
   // Registrar Token de Notificação / Subscrição do Dispositivo
-  app.post('/api/push/inscrever', async (req, res) => {
+  app.post('/api/push/inscrever', requireModule('app_entregador_gps'), async (req, res) => {
+    const empId = getTargetEmpresaId(req);
     const { entregadorId, endpoint, p256dh, authKey, plataforma, userAgent } = req.body;
     if (!entregadorId || !endpoint) {
       return res.status(400).json({ error: 'entregadorId e endpoint são obrigatórios' });
+    }
+    const ent = entregadores.find((e) => e.id === entregadorId);
+    if (ent && !belongsToTenant(ent.empresaId, empId)) {
+      return res.status(403).json({ error: 'Acesso negado: este entregador pertence a outra empresa.' });
     }
 
     // Remove subscrição anterior duplicada se houver
@@ -6764,24 +9759,34 @@ Se algum campo não for identificado no documento, retorne null para ele.`;
     res.json({ sucesso: true, subscription: novaSub });
   });
 // Obter Histórico de Notificações Push do Entregador
-  app.get('/api/push/historico/:entregadorId', (req, res) => {
+  app.get('/api/push/historico/:entregadorId', requireModule('app_entregador_gps'), (req, res) => {
     const { entregadorId } = req.params;
+    const empId = getTargetEmpresaId(req);
+    const ent = entregadores.find((e) => e.id === entregadorId);
+    if (ent && !belongsToTenant(ent.empresaId, empId)) {
+      return res.status(403).json({ error: 'Acesso negado: este entregador pertence a outra empresa.' });
+    }
     const historico = pushNotificationsLog.filter((n) => n.entregadorId === entregadorId);
     res.json(historico);
   });
 
   // Marcar Notificação como Lida
-  app.post('/api/push/marcar-lida/:id', (req, res) => {
+  app.post('/api/push/marcar-lida/:id', requireModule('app_entregador_gps'), (req, res) => {
     const { id } = req.params;
+    const empId = getTargetEmpresaId(req);
     const notif = pushNotificationsLog.find((n) => n.id === id);
     if (notif) {
+      const ent = entregadores.find((e) => e.id === notif.entregadorId);
+      if (ent && !belongsToTenant(ent.empresaId, empId)) {
+        return res.status(403).json({ error: 'Acesso negado: notificação pertence a outra empresa.' });
+      }
       notif.lida = true;
     }
     res.json({ sucesso: true });
   });
 
   // Stream Server-Sent Events (SSE) para Notificações em Tempo Real no Navegador
-  app.get('/api/push/stream', (req, res) => {
+  app.get('/api/push/stream', requireModule('app_entregador_gps'), (req, res) => {
     const entregadorId = req.query.entregadorId as string;
     const empresaId = getTargetEmpresaId(req) || undefined;
 
@@ -6805,19 +9810,27 @@ Se algum campo não for identificado no documento, retorne null para ele.`;
   // 9. ROTA DE CARGA OFFLINE PARA O ENTREGADOR
   // Essa rota é chamada via Wi-Fi na base ou quando o entregador conecta.
   // Retorna os dados completos necessários para o app funcionar 100% offline.
-  app.get('/api/entregador/:id/carga', (req, res) => {
+  app.get('/api/entregador/:id/carga', requireModule('app_entregador_gps'), (req, res) => {
     const { id } = req.params;
+    const empId = getTargetEmpresaId(req);
     const entregador = entregadores.find((e) => e.id === id);
 
     if (!entregador) {
       return res.status(404).json({ error: 'Entregador não encontrado' });
     }
+    if (!belongsToTenant(entregador.empresaId, empId)) {
+      return res.status(403).json({ error: 'Acesso negado: este entregador pertence a outra empresa.' });
+    }
 
+    const entEmpId = entregador.empresaId || empId || 'emp1';
     entregador.ultimaSincronizacao = new Date().toISOString();
 
-    // Filtra pedidos em rota, já entregues ou concluídos no turno ativo
+    // Filtra pedidos em rota, já entregues ou concluídos no turno ativo (isolado por tenant)
     const pedidosCarga = pedidos.filter(
-      (p) => p.entregadorId === id && (p.status === 'EM_ROTA' || p.status === 'ENTREGUE' || p.status === 'CONCLUIDO')
+      (p) =>
+        belongsToTenant(p.empresaId, entEmpId) &&
+        p.entregadorId === id &&
+        (p.status === 'EM_ROTA' || p.status === 'ENTREGUE' || p.status === 'CONCLUIDO')
     );
 
     const payload = {
@@ -6828,13 +9841,15 @@ Se algum campo não for identificado no documento, retorne null para ele.`;
         placa: entregador.placa,
       },
       pedidos: pedidosCarga,
-      catalogoResumido: produtos.map((p) => ({
-        id: p.id,
-        nome: p.nome,
-        tipoVasilhame: p.tipoVasilhame,
-        precoRecarga: p.precoRecarga,
-        precoCompleto: p.precoCompleto,
-      })),
+      catalogoResumido: produtos
+        .filter((p) => belongsToTenant(p.empresaId, entEmpId))
+        .map((p) => ({
+          id: p.id,
+          nome: p.nome,
+          tipoVasilhame: p.tipoVasilhame,
+          precoRecarga: p.precoRecarga,
+          precoCompleto: p.precoCompleto,
+        })),
       timestampGeracao: new Date().toISOString(),
       versaoApi: '1.0.0',
     };
@@ -6845,7 +9860,8 @@ Se algum campo não for identificado no documento, retorne null para ele.`;
   // 10. ROTA DE SINCRONIZAÇÃO DE BAIXAS OFFLINE
   // Recebe um array de ações executadas offline pelo entregador na rua.
   // Garante idempotência e atualiza pedidos, pagamentos e vasilhames recolhidos.
-  app.post('/api/entregador/sincronizar-baixas', async (req, res) => {
+  app.post('/api/entregador/sincronizar-baixas', requireModule('app_entregador_gps'), async (req, res) => {
+    const empId = getTargetEmpresaId(req);
     const { entregadorId, itensSincronizacao } = req.body as {
       entregadorId: string;
       itensSincronizacao: SyncQueueItem[];
@@ -6856,6 +9872,9 @@ Se algum campo não for identificado no documento, retorne null para ele.`;
     }
 
     const entregador = entregadores.find((e) => e.id === entregadorId);
+    if (entregador && !belongsToTenant(entregador.empresaId, empId)) {
+      return res.status(403).json({ error: 'Acesso negado: este entregador pertence a outra empresa.' });
+    }
     if (entregador) {
       entregador.ultimaSincronizacao = new Date().toISOString();
     }
@@ -6881,6 +9900,7 @@ Se algum campo não for identificado no documento, retorne null para ele.`;
       pedido.origemOffline = origemOffline;
       pedido.sincronizado = true;
       pedido.versao += 1;
+      aplicarCashbackNoPedido(pedido);
 
       if (payload.observacaoEntrega) {
         pedido.observacoes = (pedido.observacoes ? `${pedido.observacoes} | ` : '') + payload.observacaoEntrega;
@@ -6896,8 +9916,9 @@ Se algum campo não for identificado no documento, retorne null para ele.`;
         .filter((pg) => pg.forma === 'A_PRAZO_FIADO')
         .reduce((acc, pg) => acc + (Number(pg.valor) || 0), 0);
 
+      const pedidoEmpId = pedido.empresaId || empId || 'emp1';
       if (valorFiadoOffline > 0 && pedido.clienteId) {
-        const cliAlvo = clientes.find((c) => c.id === pedido.clienteId);
+        const cliAlvo = clientes.find((c) => c.id === pedido.clienteId && belongsToTenant(c.empresaId, pedidoEmpId));
         if (cliAlvo) {
           cliAlvo.saldoDevedor = (cliAlvo.saldoDevedor || 0) + valorFiadoOffline;
           if (pedido.cliente) {
@@ -6943,7 +9964,9 @@ Se algum campo não for identificado no documento, retorne null para ele.`;
 
           if (qtdRecolhida > 0) {
             const prodAlvo = produtos.find(
-              (pr) => pr.id === c.produtoId || (c.tipoVasilhame !== 'NENHUM' && pr.tipoVasilhame === c.tipoVasilhame)
+              (pr) =>
+                belongsToTenant(pr.empresaId, pedido.empresaId || empId) &&
+                (pr.id === c.produtoId || (c.tipoVasilhame !== 'NENHUM' && pr.tipoVasilhame === c.tipoVasilhame))
             );
             if (prodAlvo) {
               registrarMovimentacaoEstoque({
@@ -6971,9 +9994,10 @@ Se algum campo não for identificado no documento, retorne null para ele.`;
               pedido.cliente.vasilhamesPendentes.P20L = (pedido.cliente.vasilhamesPendentes.P20L || 0) + qtdPendente;
             }
 
-            const cliNaMemoria = clientes.find((cli) => cli.id === pedido.clienteId);
+            const cliNaMemoria = clientes.find((cli) => cli.id === pedido.clienteId && belongsToTenant(cli.empresaId, pedidoEmpId));
             if (cliNaMemoria) {
               cliNaMemoria.vasilhamesPendentes = { ...pedido.cliente.vasilhamesPendentes };
+              persistirFinanceiroCliente(cliNaMemoria);
             }
           }
         });
@@ -6999,7 +10023,9 @@ Se algum campo não for identificado no documento, retorne null para ele.`;
         });
 
         if (p13Rec > 0) {
-          const prodP13 = produtos.find((pr) => pr.tipoVasilhame === 'P13');
+          const prodP13 = produtos.find(
+            (pr) => pr.tipoVasilhame === 'P13' && belongsToTenant(pr.empresaId, pedido.empresaId || empId)
+          );
           if (prodP13) {
             registrarMovimentacaoEstoque({
               produtoId: prodP13.id,
@@ -7015,7 +10041,9 @@ Se algum campo não for identificado no documento, retorne null para ele.`;
           }
         }
         if (p20Rec > 0) {
-          const prodP20 = produtos.find((pr) => pr.tipoVasilhame === 'P20L');
+          const prodP20 = produtos.find(
+            (pr) => pr.tipoVasilhame === 'P20L' && belongsToTenant(pr.empresaId, pedido.empresaId || empId)
+          );
           if (prodP20) {
             registrarMovimentacaoEstoque({
               produtoId: prodP20.id,
@@ -7037,9 +10065,12 @@ Se algum campo não for identificado no documento, retorne null para ele.`;
           }
           pedido.cliente.vasilhamesPendentes.P13 += p13Pend;
           pedido.cliente.vasilhamesPendentes.P20L += p20Pend;
-          const cliNaMemoria = clientes.find((cli) => cli.id === pedido.clienteId);
+          const cliNaMemoria = clientes.find(
+            (cli) => cli.id === pedido.clienteId && belongsToTenant(cli.empresaId, pedido.empresaId || empId)
+          );
           if (cliNaMemoria) {
             cliNaMemoria.vasilhamesPendentes = { ...pedido.cliente.vasilhamesPendentes };
+            persistirFinanceiroCliente(cliNaMemoria);
           }
         }
       }
@@ -7106,11 +10137,24 @@ Se algum campo não for identificado no documento, retorne null para ele.`;
         });
         continue;
       }
+      if (!belongsToTenant(pedido.empresaId, empId)) {
+        processados.push({
+          id: syncItem.id,
+          pedidoId: syncItem.pedidoId,
+          status: 'ERRO',
+          erro: 'Acesso negado: pedido pertence a outra empresa',
+        });
+        continue;
+      }
 
       if (syncItem.tipoAcao === 'DEVOLVER_PEDIDO') {
-        const entDev = entregadores.find((e) => e.id === (syncItem.entregadorId || pedido.entregadorId));
+        const entDev = entregadores.find(
+          (e) => e.id === (syncItem.entregadorId || pedido.entregadorId) && belongsToTenant(e.empresaId, pedido.empresaId || empId)
+        );
         pedido.itens.forEach((item) => {
-          const prod = produtos.find((pr) => pr.id === item.produtoId);
+          const prod = produtos.find(
+            (pr) => pr.id === item.produtoId && belongsToTenant(pr.empresaId, pedido.empresaId || empId)
+          );
           if (prod) {
             registrarMovimentacaoEstoque({
               produtoId: prod.id,
@@ -7214,6 +10258,7 @@ Se algum campo não for identificado no documento, retorne null para ele.`;
     pedido.entregueEm = agoraIso;
     pedido.sincronizado = true;
     pedido.versao += 1;
+    aplicarCashbackNoPedido(pedido);
 
     if (payload.observacaoEntrega) {
       pedido.observacoes = (pedido.observacoes ? `${pedido.observacoes} | ` : '') + payload.observacaoEntrega;
@@ -7229,8 +10274,9 @@ Se algum campo não for identificado no documento, retorne null para ele.`;
       .filter((pg) => pg.forma === 'A_PRAZO_FIADO')
       .reduce((acc, pg) => acc + (Number(pg.valor) || 0), 0);
 
+    const pedidoEmpId = pedido.empresaId || empId || 'emp1';
     if (valorFiado > 0 && pedido.clienteId) {
-      const cliAlvo = clientes.find((c) => c.id === pedido.clienteId);
+      const cliAlvo = clientes.find((c) => c.id === pedido.clienteId && belongsToTenant(c.empresaId, pedidoEmpId));
       if (cliAlvo) {
         cliAlvo.saldoDevedor = (cliAlvo.saldoDevedor || 0) + valorFiado;
         try {
@@ -7244,7 +10290,7 @@ Se algum campo não for identificado no documento, retorne null para ele.`;
 
     // Atualiza contagem de pedidos ativos em trânsito do entregador
     if (pedido.entregadorId) {
-      const entObj = entregadores.find((e) => e.id === pedido.entregadorId);
+      const entObj = entregadores.find((e) => e.id === pedido.entregadorId && belongsToTenant(e.empresaId, pedidoEmpId));
       if (entObj) {
         entObj.pedidosAtivosCount = pedidos.filter(
           (p) => p.entregadorId === entObj.id && p.status === 'EM_ROTA'
@@ -7281,7 +10327,9 @@ Se algum campo não for identificado no documento, retorne null para ele.`;
 
         if (qtdRecolhida > 0) {
           const prodAlvo = produtos.find(
-            (pr) => pr.id === c.produtoId || (c.tipoVasilhame !== 'NENHUM' && pr.tipoVasilhame === c.tipoVasilhame)
+            (pr) =>
+              belongsToTenant(pr.empresaId, pedidoEmpId) &&
+              (pr.id === c.produtoId || (c.tipoVasilhame !== 'NENHUM' && pr.tipoVasilhame === c.tipoVasilhame))
           );
           if (prodAlvo) {
             registrarMovimentacaoEstoque({
@@ -7308,9 +10356,10 @@ Se algum campo não for identificado no documento, retorne null para ele.`;
             pedido.cliente.vasilhamesPendentes.P20L = (pedido.cliente.vasilhamesPendentes.P20L || 0) + qtdPendente;
           }
 
-          const cliNaMemoria = clientes.find((cli) => cli.id === pedido.clienteId);
+          const cliNaMemoria = clientes.find((cli) => cli.id === pedido.clienteId && belongsToTenant(cli.empresaId, pedidoEmpId));
           if (cliNaMemoria) {
             cliNaMemoria.vasilhamesPendentes = { ...pedido.cliente.vasilhamesPendentes };
+            persistirFinanceiroCliente(cliNaMemoria);
           }
         }
       });
@@ -7431,7 +10480,7 @@ Se algum campo não for identificado no documento, retorne null para ele.`;
   });
 
   // 10.2 CONSULTAR CLIENTES COM VALES-CASCO PENDENTES
-  app.get('/api/vasilhames/pendencias-clientes', (req, res) => {
+  app.get('/api/vasilhames/pendencias-clientes', requireModule('vasilhames'), (req, res) => {
     const empId = getTargetEmpresaId(req);
     const cliLista = empId ? clientes.filter((c) => (c.empresaId || 'emp1') === empId) : clientes;
 
@@ -7490,7 +10539,7 @@ Se algum campo não for identificado no documento, retorne null para ele.`;
   });
 
   // 10.3 LIQUIDAR / DEVOLVER VALE-CASCO DE CLIENTE NA BASE
-  app.post('/api/vasilhames/liquidar-pendencia-cliente', (req, res) => {
+  app.post('/api/vasilhames/liquidar-pendencia-cliente', requireModule('vasilhames'), requirePermission('ajustarEstoque', 'acessarCadastros'), (req, res) => {
     const {
       clienteId,
       tipoVasilhame,
@@ -7550,7 +10599,7 @@ Se algum campo não for identificado no documento, retorne null para ele.`;
   });
 
   // 11. Fechamento e Acerto de Caixa do Entregador
-  app.post('/api/acerto/fechamento', async (req, res) => {
+  app.post('/api/acerto/fechamento', requireModule('acerto_financeiro'), requirePermission('realizarAcertoCaixa'), async (req, res) => {
     const {
       entregadorId,
       pedidosIds,
@@ -7769,7 +10818,7 @@ Se algum campo não for identificado no documento, retorne null para ele.`;
   });
 
   // Histórico de Fechamentos de Caixa Realizados
-  app.get('/api/acerto/fechamentos', (req, res) => {
+  app.get('/api/acerto/fechamentos', requireModule('acerto_financeiro'), (req, res) => {
     const empId = getTargetEmpresaId(req);
     const { entregadorId } = req.query as { entregadorId?: string };
     let lista = empId ? fechamentos.filter((f) => (f.empresaId || 'emp1') === empId) : [...fechamentos];
@@ -7779,14 +10828,14 @@ Se algum campo não for identificado no documento, retorne null para ele.`;
     res.json(lista);
   });
 
-  app.get('/api/acerto/historico', (req, res) => {
+  app.get('/api/acerto/historico', requireModule('acerto_financeiro'), (req, res) => {
     const empId = getTargetEmpresaId(req);
     const lista = empId ? fechamentos.filter((f) => (f.empresaId || 'emp1') === empId) : fechamentos;
     res.json(lista);
   });
 
   // 12. Balanço Geral de Vasilhames (Cheios, Vazios, Em Trânsito, Pendentes c/ Clientes)
-  app.get('/api/vasilhames/balanco', (req, res) => {
+  app.get('/api/vasilhames/balanco', requireModule('vasilhames'), (req, res) => {
     const empId = getTargetEmpresaId(req);
     const pedidosEmRota = pedidos.filter((p) => (!empId || (p.empresaId || 'emp1') === empId) && p.status === 'EM_ROTA');
 

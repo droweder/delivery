@@ -1,5 +1,5 @@
 import React, { useState } from 'react';
-import { Entregador, PerfilUsuario, PermissoesUsuario, Usuario } from '../types';
+import { Colaborador, Entregador, PerfilUsuario, PermissoesUsuario, Usuario } from '../types';
 import {
   Users,
   Shield,
@@ -30,14 +30,18 @@ import {
   AlertCircle,
   Eye,
   EyeOff,
+  Briefcase,
 } from 'lucide-react';
+import { GestaoCargos } from './GestaoCargos';
 import { ModuloHeader } from './ModuloHeader';
 import { MainTab } from './Navbar';
-import { TopBarActions } from './TopBarPortal';
+import { TopBarActions, TopBarTabs } from './TopBarPortal';
 import { SegmentedTabs, TabItem } from './SegmentedTabs';
+import { useFeedback } from './FeedbackSystem';
 
 interface Props {
   usuarios: Usuario[];
+  colaboradores?: Colaborador[];
   entregadores: Entregador[];
   usuarioLogado: Usuario;
   activeTab?: MainTab;
@@ -50,6 +54,9 @@ interface Props {
   onToggleAtivo: (id: string) => Promise<void>;
   onExcluirUsuario: (id: string) => Promise<void>;
   onTrocarUsuarioAtivo?: (usuario: Usuario) => void;
+  embeddedInCadastros?: boolean;
+  buscaExterna?: string;
+  forcedTab?: AbaUsuarios;
 }
 
 const PERFIS_INFO: Record<
@@ -88,7 +95,7 @@ const PERFIS_INFO: Record<
   },
 };
 
-const LISTA_PERMISSOES_DETALHADAS: Array<{
+export const LISTA_PERMISSOES_DETALHADAS: Array<{
   chave: keyof PermissoesUsuario;
   titulo: string;
   descricao: string;
@@ -162,9 +169,9 @@ const LISTA_PERMISSOES_DETALHADAS: Array<{
   },
 ];
 
-export type AbaUsuarios = 'TODOS' | 'ADMIN' | 'GERENTE' | 'ATENDENTE_PDV' | 'ENTREGADOR' | 'MATRIZ_PERMISSOES';
+export type AbaUsuarios = 'TODOS' | 'ADMIN' | 'GERENTE' | 'ATENDENTE_PDV' | 'ENTREGADOR' | 'CARGOS';
 
-const PERMISSOES_PADRAO_PERFIL: Record<PerfilUsuario, Partial<Record<keyof PermissoesUsuario, boolean>>> = {
+export const PERMISSOES_PADRAO_PERFIL: Record<PerfilUsuario, Partial<Record<keyof PermissoesUsuario, boolean>>> = {
   SUPER_ADMIN: {
     emitirPedidos: true,
     despacharPedidos: true,
@@ -234,6 +241,7 @@ const PERMISSOES_PADRAO_PERFIL: Record<PerfilUsuario, Partial<Record<keyof Permi
 
 export const GestaoUsuarios: React.FC<Props> = ({
   usuarios,
+  colaboradores = [],
   entregadores,
   usuarioLogado,
   activeTab = 'usuarios',
@@ -246,13 +254,22 @@ export const GestaoUsuarios: React.FC<Props> = ({
   onToggleAtivo,
   onExcluirUsuario,
   onTrocarUsuarioAtivo,
+  embeddedInCadastros = false,
+  buscaExterna,
+  forcedTab,
 }) => {
+  const { toast, confirmDialog, priorityAlert } = useFeedback();
   const [busca, setBusca] = useState('');
-  const [abaAtiva, setAbaAtiva] = useState<AbaUsuarios>('TODOS');
+  const [abaAtivaState, setAbaAtiva] = useState<AbaUsuarios>(forcedTab || 'TODOS');
+  const abaAtiva = forcedTab || abaAtivaState;
+  const termoBuscaRaw = embeddedInCadastros && buscaExterna !== undefined ? buscaExterna : busca;
+  const termoBusca = termoBuscaRaw.toLowerCase();
   const [usuarioModal, setUsuarioModal] = useState<Partial<Usuario> | null>(null);
+  const [abaModalUsuario, setAbaModalUsuario] = useState<'dados' | 'perfil' | 'permissoes'>('dados');
   const [isEditando, setIsEditando] = useState(false);
   const [salvando, setSalvando] = useState(false);
   const [mostrarSenhaModal, setMostrarSenhaModal] = useState(false);
+  const [mostrarSenhaDireta, setMostrarSenhaDireta] = useState(false);
   const [modalTrocarSenhaUser, setModalTrocarSenhaUser] = useState<Usuario | null>(null);
   const [novaSenhaDireta, setNovaSenhaDireta] = useState('');
   const [confirmarSenhaDireta, setConfirmarSenhaDireta] = useState('');
@@ -260,23 +277,24 @@ export const GestaoUsuarios: React.FC<Props> = ({
   const [mensagemSucesso, setMensagemSucesso] = useState<string | null>(null);
   const [mensagemErro, setMensagemErro] = useState<string | null>(null);
 
+  const funcaoDe = (u: Usuario) => {
+    const vinculo = colaboradores.find((c) => c.usuarioIdVinculado === u.id);
+    return (vinculo?.cargo || u.cargo || '').trim();
+  };
+
   const usuariosFiltrados = usuarios.filter((u) => {
+    const funcao = funcaoDe(u);
     const matchBusca =
-      u.nome.toLowerCase().includes(busca.toLowerCase()) ||
-      u.login.toLowerCase().includes(busca.toLowerCase()) ||
-      (u.cargo && u.cargo.toLowerCase().includes(busca.toLowerCase())) ||
-      (u.email && u.email.toLowerCase().includes(busca.toLowerCase())) ||
-      (u.telefone && u.telefone.includes(busca));
+      !termoBusca ||
+      u.nome.toLowerCase().includes(termoBusca) ||
+      u.login.toLowerCase().includes(termoBusca) ||
+      funcao.toLowerCase().includes(termoBusca) ||
+      (u.cargo && u.cargo.toLowerCase().includes(termoBusca)) ||
+      (u.email && u.email.toLowerCase().includes(termoBusca)) ||
+      (u.telefone && u.telefone.includes(termoBuscaRaw));
     const matchPerfil = abaAtiva === 'TODOS' || u.perfil === abaAtiva;
     return matchBusca && matchPerfil;
   });
-
-  const permissoesFiltradas = LISTA_PERMISSOES_DETALHADAS.filter(
-    (p) =>
-      p.titulo.toLowerCase().includes(busca.toLowerCase()) ||
-      p.descricao.toLowerCase().includes(busca.toLowerCase()) ||
-      p.categoria.toLowerCase().includes(busca.toLowerCase())
-  );
 
   const abrirModalNovo = () => {
     setUsuarioModal({
@@ -305,13 +323,15 @@ export const GestaoUsuarios: React.FC<Props> = ({
     });
     setMostrarSenhaModal(false);
     setIsEditando(false);
+    setAbaModalUsuario('dados');
     setMensagemErro(null);
   };
 
   const abrirModalEditar = (u: Usuario) => {
-    setUsuarioModal({ ...u, senha: '', pinAcesso: '', permissoes: { ...u.permissoes } });
+    setUsuarioModal({ ...u, cargo: funcaoDe(u) || u.cargo, senha: '', pinAcesso: '', permissoes: { ...u.permissoes } });
     setMostrarSenhaModal(false);
     setIsEditando(true);
+    setAbaModalUsuario('dados');
     setMensagemErro(null);
   };
 
@@ -319,11 +339,11 @@ export const GestaoUsuarios: React.FC<Props> = ({
     e.preventDefault();
     if (!modalTrocarSenhaUser) return;
     if (novaSenhaDireta.trim().length < 4) {
-      alert('A nova senha deve conter pelo menos 4 caracteres.');
+      toast.aviso('A nova senha deve conter pelo menos 4 caracteres.');
       return;
     }
     if (novaSenhaDireta.trim() !== confirmarSenhaDireta.trim()) {
-      alert('As senhas digitadas não conferem.');
+      toast.aviso('As senhas digitadas não conferem.');
       return;
     }
     setTrocandoSenha(true);
@@ -343,7 +363,11 @@ export const GestaoUsuarios: React.FC<Props> = ({
       setMensagemSucesso(data.mensagem || 'Senha alterada com sucesso!');
       setTimeout(() => setMensagemSucesso(null), 4000);
     } catch (err: any) {
-      alert(err?.message || 'Erro ao alterar senha.');
+      await priorityAlert({
+        titulo: 'Erro ao Alterar Senha',
+        mensagem: err?.message || 'Erro ao alterar senha.',
+        nivel: 'critico',
+      });
     } finally {
       setTrocandoSenha(false);
     }
@@ -433,14 +457,17 @@ export const GestaoUsuarios: React.FC<Props> = ({
     setUsuarioModal({
       ...usuarioModal,
       perfil: novoPerfil,
-      cargo:
-        novoPerfil === 'ADMIN'
-          ? 'Administrador'
-          : novoPerfil === 'GERENTE'
-          ? 'Gerente Geral'
-          : novoPerfil === 'ENTREGADOR'
-          ? 'Entregador'
-          : 'Atendente de Caixa',
+      // O cargo/função não é alterado aqui: é gerenciado em "Cargos & Ocupação".
+      // Apenas novos usuários recebem um cargo inicial sugerido pelo perfil.
+      cargo: isEditando
+        ? usuarioModal.cargo
+        : novoPerfil === 'ADMIN'
+        ? 'Administrador'
+        : novoPerfil === 'GERENTE'
+        ? 'Gerente Geral'
+        : novoPerfil === 'ENTREGADOR'
+        ? 'Entregador'
+        : 'Atendente de Caixa',
       permissoes: novasPermissoes,
     });
   };
@@ -462,7 +489,7 @@ export const GestaoUsuarios: React.FC<Props> = ({
       setMensagemErro('Nome e login são campos obrigatórios.');
       return;
     }
-    const senhaInformada = String(usuarioModal.senha || usuarioModal.pinAcesso || '').trim();
+    const senhaInformada = String(usuarioModal.senha || '').trim();
     if (!isEditando && senhaInformada.length < 4) {
       setMensagemErro('Informe uma senha de acesso com pelo menos 4 caracteres para o novo usuário.');
       return;
@@ -494,58 +521,83 @@ export const GestaoUsuarios: React.FC<Props> = ({
     { id: 'GERENTE', label: 'Gerentes', badge: usuarios.filter((u) => u.perfil === 'GERENTE').length, icon: Sliders },
     { id: 'ATENDENTE_PDV', label: 'Atendentes PDV', badge: usuarios.filter((u) => u.perfil === 'ATENDENTE_PDV').length, icon: ShoppingBag },
     { id: 'ENTREGADOR', label: 'Entregadores', badge: usuarios.filter((u) => u.perfil === 'ENTREGADOR').length, icon: Truck },
-    { id: 'MATRIZ_PERMISSOES', label: 'Matriz de Permissões', icon: KeyRound },
+    ...(!embeddedInCadastros
+      ? [
+          { id: 'CARGOS' as AbaUsuarios, label: 'Cargos & Ocupação', icon: Briefcase },
+        ]
+      : []),
   ];
 
   return (
     <div className="space-y-4 animate-fade-in">
-      {/* Ações e Pesquisa Contextuais Montadas Diretamente na Barra Superior */}
-      <TopBarActions>
-        {/* Barra de Busca de Usuários na TopBar */}
-        <div className="relative">
-          <Search className="w-3.5 h-3.5 absolute left-2.5 top-1/2 -translate-y-1/2 text-slate-400 pointer-events-none" />
-          <input
-            type="text"
-            value={busca}
-            onChange={(e) => setBusca(e.target.value)}
-            placeholder={
-              abaAtiva === 'MATRIZ_PERMISSOES'
-                ? 'Buscar permissão...'
-                : 'Buscar por nome, login, cargo...'
-            }
-            className="w-36 sm:w-56 pl-8 pr-7 py-1.5 text-xs rounded-xl bg-slate-800 border border-slate-700 focus:border-blue-500 text-white placeholder-slate-400 focus:outline-none transition-all shadow-inner"
-          />
-          {busca && (
+      {!embeddedInCadastros && (
+        <>
+          {/* Ações e Pesquisa Contextuais Montadas Diretamente na Barra Superior */}
+          <TopBarActions>
+            <div className="relative">
+              <Search className="w-3.5 h-3.5 absolute left-2.5 top-1/2 -translate-y-1/2 text-slate-400 pointer-events-none" />
+              <input
+                type="text"
+                value={busca}
+                onChange={(e) => setBusca(e.target.value)}
+                placeholder="Buscar por nome, login, cargo..."
+                className="w-36 sm:w-56 pl-8 pr-7 py-1.5 text-xs rounded-xl bg-slate-800 border border-slate-700 focus:border-blue-500 text-white placeholder-slate-400 focus:outline-none transition-all shadow-inner"
+              />
+              {busca && (
+                <button
+                  onClick={() => setBusca('')}
+                  className="absolute right-2 top-1/2 -translate-y-1/2 text-slate-400 hover:text-white text-xs cursor-pointer"
+                >
+                  ×
+                </button>
+              )}
+            </div>
+
             <button
-              onClick={() => setBusca('')}
-              className="absolute right-2 top-1/2 -translate-y-1/2 text-slate-400 hover:text-white text-xs cursor-pointer"
+              onClick={abrirModalNovo}
+              className="px-3 py-1.5 bg-blue-600 hover:bg-blue-500 text-white text-xs font-bold rounded-xl shadow-xs transition-all flex items-center gap-1.5 active:scale-95 shrink-0 cursor-pointer"
             >
-              ×
+              <Plus className="w-3.5 h-3.5" />
+              <span>Novo Usuário</span>
             </button>
-          )}
+          </TopBarActions>
+
+          <TopBarTabs>
+            <SegmentedTabs
+              tabs={tabsUsuarios}
+              activeTab={abaAtiva}
+              onChange={(tab) => {
+                setAbaAtiva(tab);
+                setBusca('');
+              }}
+              variant="topbar"
+              size="sm"
+            />
+          </TopBarTabs>
+        </>
+      )}
+
+      {embeddedInCadastros && !forcedTab && (
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <SegmentedTabs
+            tabs={tabsUsuarios}
+            activeTab={abaAtiva}
+            onChange={(tab) => {
+              setAbaAtiva(tab);
+              setBusca('');
+            }}
+            size="sm"
+          />
+          <button
+            type="button"
+            onClick={abrirModalNovo}
+            className="px-3 py-1.5 bg-blue-600 hover:bg-blue-500 text-white text-xs font-bold rounded-xl shadow-xs transition-all flex items-center gap-1.5 active:scale-95 shrink-0 cursor-pointer"
+          >
+            <Plus className="w-3.5 h-3.5" />
+            <span>Novo Usuário</span>
+          </button>
         </div>
-
-        {/* Botão Novo Colaborador */}
-        <button
-          onClick={abrirModalNovo}
-          className="px-3 py-1.5 bg-blue-600 hover:bg-blue-500 text-white text-xs font-bold rounded-xl shadow-xs transition-all flex items-center gap-1.5 active:scale-95 shrink-0 cursor-pointer"
-        >
-          <Plus className="w-3.5 h-3.5" />
-          <span>Novo Colaborador</span>
-        </button>
-      </TopBarActions>
-
-      {/* Sub-Navegação Oficial em Pílulas (SegmentedTabs) por Perfil e Matriz */}
-      <div className="flex items-center justify-between gap-3 overflow-x-auto pb-1">
-        <SegmentedTabs
-          tabs={tabsUsuarios}
-          activeTab={abaAtiva}
-          onChange={(tab) => {
-            setAbaAtiva(tab);
-            setBusca('');
-          }}
-        />
-      </div>
+      )}
 
       {mensagemSucesso && (
         <div className="p-3.5 bg-emerald-500/10 border border-emerald-500/30 rounded-xl text-emerald-700 dark:text-emerald-300 text-xs sm:text-sm font-semibold flex items-center gap-2 animate-fade-in shadow-xs">
@@ -554,10 +606,14 @@ export const GestaoUsuarios: React.FC<Props> = ({
         </div>
       )}
 
+      {abaAtiva === 'CARGOS' && (
+        <GestaoCargos usuarios={usuarios} usuarioLogado={usuarioLogado} />
+      )}
+
       {/* ========================================================================= */}
       {/* ABA: TABELA DE USUÁRIOS (TODOS OU FILTRADO POR PERFIL)                    */}
       {/* ========================================================================= */}
-      {abaAtiva !== 'MATRIZ_PERMISSOES' && (
+      {abaAtiva !== 'CARGOS' && (
         usuariosFiltrados.length === 0 ? (
           <div className="text-center py-12 bg-[#eaecf0] dark:bg-slate-900/90 rounded-2xl border border-slate-300 dark:border-slate-800 p-8 shadow-xs">
             <Users className="w-12 h-12 text-slate-300 dark:text-slate-600 mx-auto mb-3" />
@@ -651,7 +707,7 @@ export const GestaoUsuarios: React.FC<Props> = ({
 
                         {/* Cargo / Função */}
                         <td className="py-1.5 px-3 text-slate-700 dark:text-slate-300">
-                          <span className="font-semibold text-xs">{u.cargo || 'Não especificado'}</span>
+                          <span className="font-semibold text-xs">{funcaoDe(u) || 'Não especificado'}</span>
                         </td>
 
                         {/* Contato */}
@@ -684,6 +740,7 @@ export const GestaoUsuarios: React.FC<Props> = ({
                               setModalTrocarSenhaUser(u);
                               setNovaSenhaDireta('');
                               setConfirmarSenhaDireta('');
+                              setMostrarSenhaDireta(false);
                             }}
                             className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-slate-100 hover:bg-blue-50 dark:bg-slate-800 dark:hover:bg-blue-950/60 text-slate-700 hover:text-blue-700 dark:text-slate-300 border border-slate-200 dark:border-slate-700 text-[10px] font-bold cursor-pointer transition-colors"
                             title="Definir ou alterar senha de acesso"
@@ -713,13 +770,34 @@ export const GestaoUsuarios: React.FC<Props> = ({
                         <td className="py-1.5 px-3 text-center whitespace-nowrap">
                           <button
                             type="button"
-                            onClick={() => onToggleAtivo(u.id)}
-                            className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-bold cursor-pointer transition-all active:scale-95 ${
+                            disabled={isCurrentUser}
+                            onClick={async () => {
+                              try {
+                                await onToggleAtivo(u.id);
+                              } catch (err: any) {
+                                await priorityAlert({
+                                  titulo: 'Operação Não Permitida',
+                                  mensagem: err?.message || 'Erro ao alterar status do usuário.',
+                                  nivel: 'alerta',
+                                });
+                              }
+                            }}
+                            className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-bold transition-all ${
+                              isCurrentUser
+                                ? 'opacity-60 cursor-not-allowed'
+                                : 'cursor-pointer active:scale-95'
+                            } ${
                               u.ativo
                                 ? 'bg-emerald-50 hover:bg-emerald-100 text-emerald-700 dark:bg-emerald-950/40 dark:text-emerald-300 border border-emerald-200 dark:border-emerald-800'
                                 : 'bg-rose-50 hover:bg-rose-100 text-rose-700 dark:bg-rose-950/40 dark:text-rose-300 border border-rose-200 dark:border-rose-800'
                             }`}
-                            title={u.ativo ? 'Clique para desativar acesso' : 'Clique para ativar acesso'}
+                            title={
+                              isCurrentUser
+                                ? 'Você não pode desativar sua própria conta logada'
+                                : u.ativo
+                                ? 'Clique para desativar acesso'
+                                : 'Clique para ativar acesso'
+                            }
                           >
                             <span className={`w-1.5 h-1.5 rounded-full ${u.ativo ? 'bg-emerald-500 animate-pulse' : 'bg-rose-500'}`} />
                             <span>{u.ativo ? 'Ativo' : 'Inativo'}</span>
@@ -747,12 +825,26 @@ export const GestaoUsuarios: React.FC<Props> = ({
                             >
                               <Edit2 className="w-3.5 h-3.5" />
                             </button>
-                            {usuarios.length > 1 && (
+                            {usuarios.length > 1 && !isCurrentUser && (
                               <button
                                 type="button"
-                                onClick={() => {
-                                  if (confirm(`Deseja realmente excluir o colaborador "${u.nome}"?`)) {
-                                    onExcluirUsuario(u.id);
+                                onClick={async () => {
+                                  const ok = await confirmDialog({
+                                    titulo: 'Excluir Usuário?',
+                                    mensagem: `Deseja realmente excluir o colaborador "${u.nome}"?`,
+                                    textoConfirmar: 'Excluir',
+                                    variante: 'perigo',
+                                  });
+                                  if (ok) {
+                                    try {
+                                      await onExcluirUsuario(u.id);
+                                    } catch (err: any) {
+                                      await priorityAlert({
+                                        titulo: 'Erro ao Excluir',
+                                        mensagem: err?.message || 'Não foi possível excluir este usuário.',
+                                        nivel: 'alerta',
+                                      });
+                                    }
                                   }
                                 }}
                                 className="p-1 rounded-lg text-slate-400 hover:text-rose-600 hover:bg-rose-50 dark:hover:bg-slate-800 transition-colors cursor-pointer"
@@ -783,149 +875,6 @@ export const GestaoUsuarios: React.FC<Props> = ({
         )
       )}
 
-      {/* ========================================================================= */}
-      {/* ABA: MATRIZ DE PERMISSÕES & AUDITORIA                                     */}
-      {/* ========================================================================= */}
-      {abaAtiva === 'MATRIZ_PERMISSOES' && (
-        <div className="space-y-4">
-          {/* Matriz Comparativa Table */}
-          <div className="bg-[#eaecf0] dark:bg-slate-900/90 border border-slate-300 dark:border-slate-800 rounded-2xl shadow-xs overflow-hidden">
-            <div className="p-4 sm:p-5 border-b border-slate-200 dark:border-slate-800 flex flex-col sm:flex-row sm:items-center justify-between gap-2 bg-slate-50/50 dark:bg-slate-800/40">
-              <div>
-                <h3 className="font-black text-sm text-slate-900 dark:text-white flex items-center gap-2">
-                  <KeyRound className="w-4 h-4 text-blue-500" />
-                  <span>Matriz de Acessos e Perfis do Sistema</span>
-                </h3>
-                <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
-                  Comparativo de regras padrão e permissões operacionais configuráveis por perfil.
-                </p>
-              </div>
-              <span className="px-2.5 py-1 rounded-full text-xs font-bold bg-blue-100 text-blue-800 dark:bg-blue-950 dark:text-blue-300 self-start sm:self-auto">
-                {permissoesFiltradas.length} permissões auditáveis
-              </span>
-            </div>
-
-            <div className="overflow-x-auto">
-              <table className="w-full text-left border-collapse text-xs">
-                <thead>
-                  <tr className="border-b border-slate-200 dark:border-slate-800 bg-slate-50/80 dark:bg-slate-800/60 text-[11px] font-bold uppercase tracking-wider text-slate-500 dark:text-slate-400 select-none">
-                    <th className="py-2 px-3">Funcionalidade / Regra</th>
-                    <th className="py-2 px-3">Categoria</th>
-                    <th className="py-2 px-3 text-center">Super Admin</th>
-                    <th className="py-2 px-3 text-center">Admin</th>
-                    <th className="py-2 px-3 text-center">Gerente</th>
-                    <th className="py-2 px-3 text-center">Atendente PDV</th>
-                    <th className="py-2 px-3 text-center">Entregador</th>
-                  </tr>
-                </thead>
-                <tbody className="divide-y divide-slate-100 dark:divide-slate-800/80 font-medium">
-                  {permissoesFiltradas.map((perm) => (
-                    <tr
-                      key={perm.chave}
-                      className="hover:bg-blue-50/40 dark:hover:bg-slate-800/40 transition-colors"
-                    >
-                      <td className="py-1.5 px-3">
-                        <div className="font-bold text-slate-900 dark:text-white text-xs">{perm.titulo}</div>
-                        <div className="text-[10px] text-slate-500 dark:text-slate-400">{perm.descricao}</div>
-                      </td>
-                      <td className="py-1.5 px-3 whitespace-nowrap">
-                        <span className="px-1.5 py-0.5 rounded text-[10px] font-bold bg-slate-100 dark:bg-slate-800 text-slate-700 dark:text-slate-300 border border-slate-200 dark:border-slate-700">
-                          {perm.categoria}
-                        </span>
-                      </td>
-
-                      {/* Super Admin */}
-                      <td className="py-1.5 px-3 text-center">
-                        <CheckCircle2 className="w-3.5 h-3.5 text-emerald-500 mx-auto" />
-                      </td>
-
-                      {/* Admin */}
-                      <td className="py-1.5 px-3 text-center">
-                        <CheckCircle2 className="w-3.5 h-3.5 text-emerald-500 mx-auto" />
-                      </td>
-
-                      {/* Gerente */}
-                      <td className="py-1.5 px-3 text-center">
-                        {PERMISSOES_PADRAO_PERFIL.GERENTE[perm.chave] ? (
-                          <CheckCircle2 className="w-3.5 h-3.5 text-emerald-500 mx-auto" />
-                        ) : (
-                          <XCircle className="w-3.5 h-3.5 text-slate-300 dark:text-slate-600 mx-auto" />
-                        )}
-                      </td>
-
-                      {/* Atendente PDV */}
-                      <td className="py-1.5 px-3 text-center">
-                        {PERMISSOES_PADRAO_PERFIL.ATENDENTE_PDV[perm.chave] ? (
-                          <CheckCircle2 className="w-3.5 h-3.5 text-emerald-500 mx-auto" />
-                        ) : (
-                          <XCircle className="w-3.5 h-3.5 text-slate-300 dark:text-slate-600 mx-auto" />
-                        )}
-                      </td>
-
-                      {/* Entregador */}
-                      <td className="py-1.5 px-3 text-center">
-                        {PERMISSOES_PADRAO_PERFIL.ENTREGADOR[perm.chave] ? (
-                          <CheckCircle2 className="w-3.5 h-3.5 text-emerald-500 mx-auto" />
-                        ) : (
-                          <XCircle className="w-3.5 h-3.5 text-slate-300 dark:text-slate-600 mx-auto" />
-                        )}
-                      </td>
-                    </tr>
-                  ))}
-                </tbody>
-              </table>
-            </div>
-          </div>
-
-          {/* Audit & Role Flow Highlights */}
-          <div className="bg-[#eaecf0] dark:bg-slate-900/90 border border-slate-300 dark:border-slate-800 rounded-2xl p-4 sm:p-5 shadow-xs">
-            <h3 className="text-xs font-black uppercase tracking-wider text-slate-500 dark:text-slate-400 mb-3">
-              Trilha de Auditoria e Responsabilidades no Sistema
-            </h3>
-            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
-              <div className="p-3 bg-slate-50 dark:bg-slate-800/60 rounded-xl border border-slate-200/60 dark:border-slate-700/60">
-                <div className="flex items-center gap-2 text-blue-600 dark:text-blue-400 font-bold text-xs">
-                  <ShoppingBag className="w-4 h-4" />
-                  <span>Quem Emitiu o Pedido</span>
-                </div>
-                <p className="text-[11px] text-slate-500 dark:text-slate-400 mt-1">
-                  Vinculado ao atendente/caixa logado no momento da venda.
-                </p>
-              </div>
-
-              <div className="p-3 bg-slate-50 dark:bg-slate-800/60 rounded-xl border border-slate-200/60 dark:border-slate-700/60">
-                <div className="flex items-center gap-2 text-indigo-600 dark:text-indigo-400 font-bold text-xs">
-                  <Sliders className="w-4 h-4" />
-                  <span>Quem Despachou</span>
-                </div>
-                <p className="text-[11px] text-slate-500 dark:text-slate-400 mt-1">
-                  Registrado na atribuição da rota no Kanban pelo gerente.
-                </p>
-              </div>
-
-              <div className="p-3 bg-slate-50 dark:bg-slate-800/60 rounded-xl border border-slate-200/60 dark:border-slate-700/60">
-                <div className="flex items-center gap-2 text-emerald-600 dark:text-emerald-400 font-bold text-xs">
-                  <Truck className="w-4 h-4" />
-                  <span>Quem Entregou</span>
-                </div>
-                <p className="text-[11px] text-slate-500 dark:text-slate-400 mt-1">
-                  Registrado na baixa de entrega com GPS e cascos recolhidos.
-                </p>
-              </div>
-
-              <div className="p-3 bg-slate-50 dark:bg-slate-800/60 rounded-xl border border-slate-200/60 dark:border-slate-700/60">
-                <div className="flex items-center gap-2 text-amber-600 dark:text-amber-400 font-bold text-xs">
-                  <RotateCcw className="w-4 h-4" />
-                  <span>Devolução p/ Correção</span>
-                </div>
-                <p className="text-[11px] text-slate-500 dark:text-slate-400 mt-1">
-                  Permite ao entregador devolver pedidos com motivo para o emitente.
-                </p>
-              </div>
-            </div>
-          </div>
-        </div>
-      )}
 
       {/* Modal de Criação / Edição de Usuário */}
       {usuarioModal && (
@@ -942,7 +891,7 @@ export const GestaoUsuarios: React.FC<Props> = ({
                     {isEditando ? `Editar Usuário: ${usuarioModal.nome}` : 'Cadastrar Novo Colaborador'}
                   </h3>
                   <p className="text-[11px] text-slate-500 dark:text-slate-400">
-                    Defina o cargo, perfil de acesso e permissões operacionais
+                    Dados de acesso, perfil base e permissões operacionais
                   </p>
                 </div>
               </div>
@@ -963,10 +912,38 @@ export const GestaoUsuarios: React.FC<Props> = ({
                 </div>
               )}
 
-              {/* Step 1: Basic Info */}
+              {/* Guias do Modal */}
+              <div className="flex items-center gap-1 p-1 rounded-xl bg-slate-200/70 dark:bg-slate-800/80 w-fit">
+                {([
+                  { id: 'dados', label: 'Dados & Acesso', icon: Users },
+                  { id: 'perfil', label: 'Perfil de Acesso', icon: Shield },
+                  { id: 'permissoes', label: 'Permissões', icon: KeyRound },
+                ] as const).map((t) => {
+                  const TabIcon = t.icon;
+                  const ativa = abaModalUsuario === t.id;
+                  return (
+                    <button
+                      key={t.id}
+                      type="button"
+                      onClick={() => setAbaModalUsuario(t.id)}
+                      className={`px-3 py-1.5 rounded-lg text-[11px] font-bold flex items-center gap-1.5 transition-all cursor-pointer ${
+                        ativa
+                          ? 'bg-white dark:bg-slate-900 text-blue-600 dark:text-blue-400 shadow-xs'
+                          : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white'
+                      }`}
+                    >
+                      <TabIcon className="w-3.5 h-3.5" />
+                      {t.label}
+                    </button>
+                  );
+                })}
+              </div>
+
+              {/* Guia 1: Dados Pessoais & Acesso */}
+              {abaModalUsuario === 'dados' && (
               <div className="space-y-3">
                 <h4 className="font-black text-xs text-slate-900 dark:text-white uppercase tracking-wider">
-                  1. Dados Pessoais & Acesso
+                  Dados Pessoais & Acesso
                 </h4>
 
                 <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
@@ -1003,16 +980,17 @@ export const GestaoUsuarios: React.FC<Props> = ({
                   </div>
 
                   <div>
-                    <label className="block font-bold text-slate-700 dark:text-slate-300 mb-1">
-                      Cargo / Função
+                    <label className="block font-bold text-slate-700 dark:text-slate-300 mb-1 flex items-center justify-between">
+                      <span>Cargo / Função Atual</span>
+                      <span className="text-[10px] text-slate-400 font-normal">Somente leitura</span>
                     </label>
-                    <input
-                      type="text"
-                      value={usuarioModal.cargo || ''}
-                      onChange={(e) => setUsuarioModal({ ...usuarioModal, cargo: e.target.value })}
-                      placeholder="Ex: Caixa / Atendente PDV"
-                      className="w-full p-2.5 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 text-slate-900 dark:text-white focus:outline-hidden focus:border-blue-500"
-                    />
+                    <div className="w-full p-2.5 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-100 dark:bg-slate-800/60 text-slate-700 dark:text-slate-200 font-semibold flex items-center gap-2 cursor-not-allowed select-none">
+                      <Briefcase className="w-3.5 h-3.5 text-blue-500 shrink-0" />
+                      <span className="truncate">{usuarioModal.cargo || 'Sem cargo atribuído'}</span>
+                    </div>
+                    <p className="text-[10px] text-slate-400 mt-1">
+                      A função é a mesma do cadastro em Colaboradores (RH).
+                    </p>
                   </div>
 
                   <div>
@@ -1030,7 +1008,6 @@ export const GestaoUsuarios: React.FC<Props> = ({
                           setUsuarioModal({
                             ...usuarioModal,
                             senha: e.target.value,
-                            pinAcesso: e.target.value,
                           })
                         }
                         placeholder={isEditando ? '•••••• (mantém a atual)' : 'Digite a senha de login'}
@@ -1045,6 +1022,26 @@ export const GestaoUsuarios: React.FC<Props> = ({
                         {mostrarSenhaModal ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
                       </button>
                     </div>
+                  </div>
+
+                  <div>
+                    <label className="block font-bold text-slate-700 dark:text-slate-300 mb-1 flex items-center justify-between">
+                      <span>PIN Rápido PDV (Opcional)</span>
+                      <span className="text-[10px] text-slate-400">4 a 6 dígitos numéricos</span>
+                    </label>
+                    <input
+                      type="text"
+                      maxLength={6}
+                      value={usuarioModal.pinAcesso || ''}
+                      onChange={(e) =>
+                        setUsuarioModal({
+                          ...usuarioModal,
+                          pinAcesso: e.target.value.replace(/\D/g, ''),
+                        })
+                      }
+                      placeholder={isEditando ? 'Em branco mantém PIN atual' : 'Ex: 1234'}
+                      className="w-full p-2.5 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 text-slate-900 dark:text-white font-mono tracking-widest focus:outline-hidden focus:border-blue-500"
+                    />
                   </div>
 
                   <div>
@@ -1081,11 +1078,13 @@ export const GestaoUsuarios: React.FC<Props> = ({
                   </div>
                 </div>
               </div>
+              )}
 
-              {/* Step 2: Perfil Selector */}
-              <div className="space-y-3 pt-3 border-t border-slate-100 dark:border-slate-800">
+              {/* Guia 2: Perfil de Acesso Base */}
+              {abaModalUsuario === 'perfil' && (
+              <div className="space-y-3">
                 <h4 className="font-black text-xs text-slate-900 dark:text-white uppercase tracking-wider">
-                  2. Perfil de Acesso Base
+                  Perfil de Acesso Base
                 </h4>
 
                 <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
@@ -1127,12 +1126,14 @@ export const GestaoUsuarios: React.FC<Props> = ({
                   })}
                 </div>
               </div>
+              )}
 
-              {/* Step 3: Granular Permissions Checklist */}
-              <div className="space-y-3 pt-3 border-t border-slate-100 dark:border-slate-800">
+              {/* Guia 3: Permissões Granulares */}
+              {abaModalUsuario === 'permissoes' && (
+              <div className="space-y-3">
                 <div className="flex items-center justify-between">
                   <h4 className="font-black text-xs text-slate-900 dark:text-white uppercase tracking-wider">
-                    3. Permissões Granulares
+                    Permissões Granulares
                   </h4>
                   <span className="text-[10px] text-slate-400">
                     Personalize os privilégios específicos
@@ -1176,6 +1177,7 @@ export const GestaoUsuarios: React.FC<Props> = ({
                   })}
                 </div>
               </div>
+              )}
 
               {/* Modal Footer */}
               <div className="pt-4 border-t border-slate-100 dark:border-slate-800 flex items-center justify-end gap-2">
@@ -1222,11 +1224,19 @@ export const GestaoUsuarios: React.FC<Props> = ({
             </div>
             <form onSubmit={handleConfirmarTrocaSenhaDireta} className="p-4 space-y-3 text-xs">
               <div>
-                <label className="block font-bold text-slate-700 dark:text-slate-300 mb-1">
-                  Nova Senha (mín. 4 caracteres) *
+                <label className="block font-bold text-slate-700 dark:text-slate-300 mb-1 flex items-center justify-between">
+                  <span>Nova Senha (mín. 4 caracteres) *</span>
+                  <button
+                    type="button"
+                    onClick={() => setMostrarSenhaDireta(!mostrarSenhaDireta)}
+                    className="text-[10px] text-blue-500 hover:underline flex items-center gap-1 cursor-pointer"
+                  >
+                    {mostrarSenhaDireta ? <EyeOff className="w-3 h-3" /> : <Eye className="w-3 h-3" />}
+                    <span>{mostrarSenhaDireta ? 'Ocultar' : 'Mostrar'}</span>
+                  </button>
                 </label>
                 <input
-                  type="password"
+                  type={mostrarSenhaDireta ? 'text' : 'password'}
                   required
                   minLength={4}
                   value={novaSenhaDireta}
@@ -1240,7 +1250,7 @@ export const GestaoUsuarios: React.FC<Props> = ({
                   Confirmar Nova Senha *
                 </label>
                 <input
-                  type="password"
+                  type={mostrarSenhaDireta ? 'text' : 'password'}
                   required
                   minLength={4}
                   value={confirmarSenhaDireta}

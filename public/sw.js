@@ -3,13 +3,11 @@
 // Estratégia de Cache e Sincronização em Segundo Plano para Entregadores
 // ============================================================================
 
-const CACHE_NAME = 'disk-entrega-v1';
+const CACHE_NAME = 'movedelivery-v2';
 const STATIC_ASSETS = [
   '/',
-  '/index.html',
-  '/src/main.tsx',
-  '/src/index.css',
-  '/manifest.json'
+  '/manifest.json',
+  '/favicon.svg'
 ];
 
 // 1. INSTALAÇÃO: Armazena o Shell da Aplicação no Cache do Navegador
@@ -42,12 +40,12 @@ self.addEventListener('activate', (event) => {
   self.clients.claim();
 });
 
-// 3. FETCH INTERCEPTION: Network-First com Fallback para Cache e IndexedDB
+// 3. FETCH INTERCEPTION: Network-First para navegação/carga e Cache-First para assets buildados
 self.addEventListener('fetch', (event) => {
   const url = new URL(event.request.url);
 
-  // Não interceptar requisições não-GET (as baixas offline vão para o IndexedDB)
-  if (event.request.method !== 'GET') {
+  // Não interceptar requisições não-GET nem origens externas (mapas, CDNs, Supabase)
+  if (event.request.method !== 'GET' || url.origin !== self.location.origin) {
     return;
   }
 
@@ -72,30 +70,52 @@ self.addEventListener('fetch', (event) => {
     return;
   }
 
-  // Demais arquivos e SPA HTML: Cache-First / Stale-While-Revalidate
-  event.respondWith(
-    caches.match(event.request).then((cachedResponse) => {
-      if (cachedResponse) {
-        // Busca atualização em segundo plano (Stale-While-Revalidate)
-        fetch(event.request)
-          .then((networkResponse) => {
-            if (networkResponse.ok) {
-              caches.open(CACHE_NAME).then((cache) => cache.put(event.request, networkResponse));
-            }
-          })
-          .catch(() => {});
-        return cachedResponse;
-      }
+  // Demais chamadas /api/: não interceptar nem cachear no Service Worker
+  if (url.pathname.startsWith('/api/')) {
+    return;
+  }
 
-      return fetch(event.request).catch((err) => {
-        // Se for navegação HTML e estiver offline, retorna o index.html em cache
-        if (event.request.mode === 'navigate') {
-          return caches.match('/index.html');
+  // Navegação HTML (SPA): Network-First para garantir bundle atualizado após deploys
+  if (event.request.mode === 'navigate') {
+    event.respondWith(
+      fetch(event.request)
+        .then((networkResponse) => {
+          if (networkResponse.ok) {
+            const clone = networkResponse.clone();
+            caches.open(CACHE_NAME).then((cache) => cache.put('/', clone));
+          }
+          return networkResponse;
+        })
+        .catch(() => caches.match('/'))
+    );
+    return;
+  }
+
+  // Assets estáticos (/assets/ com hash): Cache-First / Stale-While-Revalidate
+  if (url.pathname.startsWith('/assets/')) {
+    event.respondWith(
+      caches.match(event.request).then((cachedResponse) => {
+        if (cachedResponse) {
+          fetch(event.request)
+            .then((networkResponse) => {
+              if (networkResponse.ok) {
+                caches.open(CACHE_NAME).then((cache) => cache.put(event.request, networkResponse));
+              }
+            })
+            .catch(() => {});
+          return cachedResponse;
         }
-        throw err;
-      });
-    })
-  );
+
+        return fetch(event.request).then((networkResponse) => {
+          if (networkResponse.ok) {
+            const clone = networkResponse.clone();
+            caches.open(CACHE_NAME).then((cache) => cache.put(event.request, clone));
+          }
+          return networkResponse;
+        });
+      })
+    );
+  }
 });
 
 // 4. BACKGROUND SYNC: Disparado pelo navegador quando a rede é restabelecida
@@ -137,8 +157,8 @@ self.addEventListener('push', (event) => {
 
   const options = {
     body: data.body || data.corpo,
-    icon: '/favicon.ico',
-    badge: '/favicon.ico',
+    icon: '/favicon.svg',
+    badge: '/favicon.svg',
     tag: `pedido-${data.pedidoId || Date.now()}`,
     vibrate: [300, 100, 300, 100, 400],
     data: {
@@ -155,7 +175,7 @@ self.addEventListener('push', (event) => {
   };
 
   event.waitUntil(
-    self.registration.showNotification(data.title || data.titulo || '🔔 Logi-Gás: Novo Pedido', options).then(() => {
+    self.registration.showNotification(data.title || data.titulo || '🔔 MoveDelivery: Novo Pedido', options).then(() => {
       // Notifica todas as janelas abertas do PWA
       return self.clients.matchAll({ type: 'window', includeUncontrolled: true }).then((clientList) => {
         clientList.forEach((client) => {

@@ -1,5 +1,24 @@
 import { Empresa, Pedido } from '../types';
 
+function escapeHtml(value: unknown): string {
+  return String(value ?? '')
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
+}
+
+function temCoordenadasValidas(lat?: number, lng?: number): boolean {
+  return (
+    typeof lat === 'number' &&
+    typeof lng === 'number' &&
+    Number.isFinite(lat) &&
+    Number.isFinite(lng) &&
+    (lat !== 0 || lng !== 0)
+  );
+}
+
 function getEmpresaHeaderInfo(empresa?: Empresa | null): { nome: string; telefone: string; cidadeUf: string } {
   let emp = empresa;
   if (!emp && typeof window !== 'undefined') {
@@ -12,7 +31,7 @@ function getEmpresaHeaderInfo(empresa?: Empresa | null): { nome: string; telefon
   return {
     nome: (emp?.nomeFantasia || nomeFallback || 'DISK ENTREGA & CONVENIÊNCIA').toUpperCase(),
     telefone: emp?.telefone || '(11) 98765-4321',
-    cidadeUf: emp?.cidade ? `${emp.cidade}${emp.estado ? ` - ${emp.estado}` : ''}` : 'Água Mineral, Gás GLP & Bebidas',
+    cidadeUf: emp?.cidade ? `${emp.cidade}${emp.estado ? ` - ${emp.estado}` : ''}` : 'Delivery & Atendimento',
   };
 }
 
@@ -66,13 +85,19 @@ export function gerarTextoComandaTermica(pedido: Pedido, empresa?: Empresa | nul
   if (pedido.cliente.referencia) {
     txt += `REF: ${pedido.cliente.referencia}\n`;
   }
-  txt += `GPS: ${pedido.cliente.lat.toFixed(6)}, ${pedido.cliente.lng.toFixed(6)}\n`;
+  if (temCoordenadasValidas(pedido.cliente?.lat, pedido.cliente?.lng)) {
+    txt += `GPS: ${pedido.cliente.lat.toFixed(6)}, ${pedido.cliente.lng.toFixed(6)}\n`;
+  }
   txt += `${linhaDiv}\n`;
   txt += `QTD  ITEM / DESCRICAO            VALOR\n`;
   txt += `${linhaDiv}\n`;
 
   pedido.itens.forEach((it) => {
-    const desc = `${it.quantidade}x ${it.nomeProduto} (${it.tipoVenda === 'RECARGA' ? 'RECARGA' : 'COMPLETO'})`;
+    const tipoCascoLabel =
+      it.tipoVasilhame && it.tipoVasilhame !== 'NENHUM'
+        ? ` (${it.tipoVenda === 'RECARGA' ? 'RECARGA' : 'COMPLETO'})`
+        : '';
+    const desc = `${it.quantidade}x ${it.nomeProduto}${tipoCascoLabel}`;
     const vlr = formatarMoeda(it.subtotal).padStart(10, ' ');
     txt += `${desc.slice(0, 28).padEnd(28, ' ')} ${vlr}\n`;
     if (it.vasilhamesRecolhidosEsperados > 0) {
@@ -120,11 +145,12 @@ export function gerarTextoComandaTermica(pedido: Pedido, empresa?: Empresa | nul
 
 export function imprimirComanda(pedido: Pedido, empresa?: Empresa | null) {
   const infoEmp = getEmpresaHeaderInfo(empresa);
+  const temGps = temCoordenadasValidas(pedido.cliente?.lat, pedido.cliente?.lng);
   const printableHtml = `
     <!DOCTYPE html>
     <html>
       <head>
-        <title>Comanda - ${pedido.codigo}</title>
+        <title>Comanda - ${escapeHtml(pedido.codigo)}</title>
         <style>
           @page {
             size: 80mm auto;
@@ -149,33 +175,37 @@ export function imprimirComanda(pedido: Pedido, empresa?: Empresa | null) {
         </style>
       </head>
       <body>
-        <div class="center bold" style="font-size: 14px;">${infoEmp.nome}</div>
-        <div class="center">${infoEmp.cidadeUf}</div>
-        <div class="center">Tel / WhatsApp: ${infoEmp.telefone}</div>
+        <div class="center bold" style="font-size: 14px;">${escapeHtml(infoEmp.nome)}</div>
+        <div class="center">${escapeHtml(infoEmp.cidadeUf)}</div>
+        <div class="center">Tel / WhatsApp: ${escapeHtml(infoEmp.telefone)}</div>
         <div class="double-divider"></div>
         
         <div class="flex-between bold">
-          <span>PEDIDO: ${pedido.codigo}</span>
-          <span>${formatarDataHora(pedido.criadoEm)}</span>
+          <span>PEDIDO: ${escapeHtml(pedido.codigo)}</span>
+          <span>${escapeHtml(formatarDataHora(pedido.criadoEm))}</span>
         </div>
-        <div><strong>Status:</strong> ${pedido.status}</div>
+        <div><strong>Status:</strong> ${escapeHtml(pedido.status)}</div>
         ${
           pedido.tipoEntrega === 'AGENDADA' && pedido.dataHoraEntregaAgendada
-            ? `<div class="box-aviso">⏰ ENTREGA AGENDADA: ${formatarDataHora(pedido.dataHoraEntregaAgendada)}</div>`
+            ? `<div class="box-aviso">⏰ ENTREGA AGENDADA: ${escapeHtml(formatarDataHora(pedido.dataHoraEntregaAgendada))}</div>`
             : pedido.tipoEntrega === 'RETIRADA_BALCAO'
             ? '<div class="box-aviso">🏪 RETIRADA NO BALCÃO (PRESENCIAL)</div>'
             : '<div><strong>Entrega:</strong> Imediata</div>'
         }
-        ${pedido.entregadorNome ? `<div><strong>Entregador:</strong> ${pedido.entregadorNome}</div>` : ''}
+        ${pedido.entregadorNome ? `<div><strong>Entregador:</strong> ${escapeHtml(pedido.entregadorNome)}</div>` : ''}
         
         <div class="divider"></div>
-        <div><strong>CLIENTE:</strong> ${pedido.cliente.nome}</div>
-        <div><strong>TEL:</strong> ${pedido.cliente.telefone}</div>
-        <div><strong>END:</strong> ${pedido.cliente.endereco}, ${pedido.cliente.numero}</div>
-        ${pedido.cliente.complemento ? `<div><strong>COMPL:</strong> ${pedido.cliente.complemento}</div>` : ''}
-        <div><strong>BAIRRO:</strong> ${pedido.cliente.bairroNome}</div>
-        ${pedido.cliente.referencia ? `<div><strong>REF:</strong> ${pedido.cliente.referencia}</div>` : ''}
-        <div style="font-size: 10px;"><strong>GPS:</strong> ${pedido.cliente.lat.toFixed(5)}, ${pedido.cliente.lng.toFixed(5)}</div>
+        <div><strong>CLIENTE:</strong> ${escapeHtml(pedido.cliente?.nome)}</div>
+        <div><strong>TEL:</strong> ${escapeHtml(pedido.cliente?.telefone)}</div>
+        <div><strong>END:</strong> ${escapeHtml(pedido.cliente?.endereco)}, ${escapeHtml(pedido.cliente?.numero)}</div>
+        ${pedido.cliente?.complemento ? `<div><strong>COMPL:</strong> ${escapeHtml(pedido.cliente.complemento)}</div>` : ''}
+        <div><strong>BAIRRO:</strong> ${escapeHtml(pedido.cliente?.bairroNome)}</div>
+        ${pedido.cliente?.referencia ? `<div><strong>REF:</strong> ${escapeHtml(pedido.cliente.referencia)}</div>` : ''}
+        ${
+          temGps
+            ? `<div style="font-size: 10px;"><strong>GPS:</strong> ${pedido.cliente.lat.toFixed(5)}, ${pedido.cliente.lng.toFixed(5)}</div>`
+            : ''
+        }
         
         <div class="divider"></div>
         <div class="bold">ITENS:</div>
@@ -183,12 +213,16 @@ export function imprimirComanda(pedido: Pedido, empresa?: Empresa | null) {
           .map(
             (it) => `
           <div class="flex-between">
-            <span>${it.quantidade}x ${it.nomeProduto} <small>(${it.tipoVenda === 'RECARGA' ? 'RECARGA' : 'COMPLETO'})</small></span>
-            <span>${formatarMoeda(it.subtotal)}</span>
+            <span>${escapeHtml(it.quantidade)}x ${escapeHtml(it.nomeProduto)}${
+              it.tipoVasilhame && it.tipoVasilhame !== 'NENHUM'
+                ? ` <small>(${it.tipoVenda === 'RECARGA' ? 'RECARGA' : 'COMPLETO'})</small>`
+                : ''
+            }</span>
+            <span>${escapeHtml(formatarMoeda(it.subtotal))}</span>
           </div>
           ${
             it.vasilhamesRecolhidosEsperados > 0
-              ? `<div class="box-aviso">[!] RECOLHER ${it.vasilhamesRecolhidosEsperados} CASCO(S) VAZIO(S) ${it.tipoVasilhame}</div>`
+              ? `<div class="box-aviso">[!] RECOLHER ${escapeHtml(it.vasilhamesRecolhidosEsperados)} CASCO(S) VAZIO(S) ${escapeHtml(it.tipoVasilhame)}</div>`
               : ''
           }
         `
@@ -196,30 +230,30 @@ export function imprimirComanda(pedido: Pedido, empresa?: Empresa | null) {
           .join('')}
         
         <div class="divider"></div>
-        <div class="flex-between"><span>Subtotal:</span><span>${formatarMoeda(pedido.subtotal)}</span></div>
-        <div class="flex-between"><span>Taxa Entrega (${pedido.cliente.bairroNome}):</span><span>${formatarMoeda(pedido.taxaEntrega)}</span></div>
-        ${pedido.desconto > 0 ? `<div class="flex-between"><span>Desconto:</span><span>-${formatarMoeda(pedido.desconto)}</span></div>` : ''}
+        <div class="flex-between"><span>Subtotal:</span><span>${escapeHtml(formatarMoeda(pedido.subtotal))}</span></div>
+        <div class="flex-between"><span>Taxa Entrega (${escapeHtml(pedido.cliente?.bairroNome)}):</span><span>${escapeHtml(formatarMoeda(pedido.taxaEntrega))}</span></div>
+        ${pedido.desconto > 0 ? `<div class="flex-between"><span>Desconto:</span><span>-${escapeHtml(formatarMoeda(pedido.desconto))}</span></div>` : ''}
         <div class="double-divider"></div>
         <div class="flex-between bold" style="font-size: 14px;">
           <span>TOTAL:</span>
-          <span>${formatarMoeda(pedido.total)}</span>
+          <span>${escapeHtml(formatarMoeda(pedido.total))}</span>
         </div>
         
         <div class="divider"></div>
         ${
           pedido.pagamentosPrevistos && pedido.pagamentosPrevistos.length > 1
             ? `
-          <div class="bold">FORMA DE PAGTO: MULTIPLAS (${pedido.pagamentosPrevistos.length})</div>
+          <div class="bold">FORMA DE PAGTO: MULTIPLAS (${escapeHtml(pedido.pagamentosPrevistos.length)})</div>
           ${pedido.pagamentosPrevistos
             .map(
               (p) => `
             <div class="flex-between" style="font-size: 11px;">
-              <span>• ${p.forma}:</span>
-              <span>${formatarMoeda(p.valor)}</span>
+              <span>• ${escapeHtml(p.forma)}:</span>
+              <span>${escapeHtml(formatarMoeda(p.valor))}</span>
             </div>
             ${
               p.forma === 'DINHEIRO' && p.trocoPara
-                ? `<div style="font-size: 10px; padding-left: 8px;">Troco p/ ${formatarMoeda(p.trocoPara)} (Devolver: ${formatarMoeda(p.trocoPara - p.valor)})</div>`
+                ? `<div style="font-size: 10px; padding-left: 8px;">Troco p/ ${escapeHtml(formatarMoeda(p.trocoPara))} (Devolver: ${escapeHtml(formatarMoeda(p.trocoPara - p.valor))})</div>`
                 : ''
             }
           `
@@ -227,15 +261,15 @@ export function imprimirComanda(pedido: Pedido, empresa?: Empresa | null) {
             .join('')}
         `
             : `
-          <div class="bold">FORMA DE PAGAMENTO: ${pedido.formaPagamentoPrevista}</div>
+          <div class="bold">FORMA DE PAGAMENTO: ${escapeHtml(pedido.formaPagamentoPrevista)}</div>
           ${
             pedido.trocoPara && pedido.formaPagamentoPrevista === 'DINHEIRO'
-              ? `<div class="box-aviso">LEVAR TROCO P/ ${formatarMoeda(pedido.trocoPara)} (TROCO: ${formatarMoeda(pedido.trocoPara - pedido.total)})</div>`
+              ? `<div class="box-aviso">LEVAR TROCO P/ ${escapeHtml(formatarMoeda(pedido.trocoPara))} (TROCO: ${escapeHtml(formatarMoeda(pedido.trocoPara - pedido.total))})</div>`
               : ''
           }
         `
         }
-        ${pedido.observacoes ? `<div><strong>OBS:</strong> ${pedido.observacoes}</div>` : ''}
+        ${pedido.observacoes ? `<div><strong>OBS:</strong> ${escapeHtml(pedido.observacoes)}</div>` : ''}
         
         <div class="double-divider"></div>
         <div class="center" style="font-size: 10px;">Via de Backup Impresso para o Entregador</div>
@@ -261,7 +295,7 @@ function imprimirDocumentoTermico80mm(titulo: string, corpoHtml: string, empresa
     <!DOCTYPE html>
     <html>
       <head>
-        <title>${titulo}</title>
+        <title>${escapeHtml(titulo)}</title>
         <style>
           @page { size: 80mm auto; margin: 0mm; }
           body {
@@ -283,9 +317,9 @@ function imprimirDocumentoTermico80mm(titulo: string, corpoHtml: string, empresa
         </style>
       </head>
       <body>
-        <div class="center bold" style="font-size: 14px;">${infoEmp.nome}</div>
-        <div class="center">${infoEmp.cidadeUf}</div>
-        <div class="center">Tel / WhatsApp: ${infoEmp.telefone}</div>
+        <div class="center bold" style="font-size: 14px;">${escapeHtml(infoEmp.nome)}</div>
+        <div class="center">${escapeHtml(infoEmp.cidadeUf)}</div>
+        <div class="center">Tel / WhatsApp: ${escapeHtml(infoEmp.telefone)}</div>
         <div class="double-divider"></div>
         ${corpoHtml}
         <div class="double-divider"></div>
@@ -322,22 +356,22 @@ export function imprimirReciboQuitacaoFiado(
   const formaLabel = String(dados.formaPagamento || 'DINHEIRO').replace(/_/g, ' ');
   const corpo = `
     <div class="center bold" style="font-size: 13px;">COMPROVANTE DE QUITACAO / FIADO</div>
-    <div class="center" style="font-size: 10px;">Emitido em: ${agora}</div>
+    <div class="center" style="font-size: 10px;">Emitido em: ${escapeHtml(agora)}</div>
     <div class="divider"></div>
-    <div><strong>CLIENTE:</strong> ${dados.clienteNome}</div>
-    ${dados.telefone ? `<div><strong>TELEFONE:</strong> ${dados.telefone}</div>` : ''}
-    ${dados.operador ? `<div><strong>ATENDENTE:</strong> ${dados.operador}</div>` : ''}
+    <div><strong>CLIENTE:</strong> ${escapeHtml(dados.clienteNome)}</div>
+    ${dados.telefone ? `<div><strong>TELEFONE:</strong> ${escapeHtml(dados.telefone)}</div>` : ''}
+    ${dados.operador ? `<div><strong>ATENDENTE:</strong> ${escapeHtml(dados.operador)}</div>` : ''}
     <div class="divider"></div>
-    <div class="flex-between"><span>Saldo Anterior:</span><span>${formatarMoeda(dados.saldoAnterior)}</span></div>
+    <div class="flex-between"><span>Saldo Anterior:</span><span>${escapeHtml(formatarMoeda(dados.saldoAnterior))}</span></div>
     <div class="flex-between bold" style="font-size: 13px; margin: 3px 0;">
       <span>VALOR RECEBIDO:</span>
-      <span>${formatarMoeda(dados.valorPago)}</span>
+      <span>${escapeHtml(formatarMoeda(dados.valorPago))}</span>
     </div>
-    <div class="flex-between"><span>Forma de Pagto:</span><span class="bold">${formaLabel}</span></div>
+    <div class="flex-between"><span>Forma de Pagto:</span><span class="bold">${escapeHtml(formaLabel)}</span></div>
     <div class="double-divider"></div>
     <div class="box-aviso flex-between">
       <span>SALDO RESTANTE:</span>
-      <span>${dados.saldoAtual <= 0 ? 'QUITADO (R$ 0,00)' : formatarMoeda(dados.saldoAtual)}</span>
+      <span>${dados.saldoAtual <= 0 ? 'QUITADO (R$ 0,00)' : escapeHtml(formatarMoeda(dados.saldoAtual))}</span>
     </div>
   `;
   imprimirDocumentoTermico80mm(`Recibo Fiado - ${dados.clienteNome}`, corpo, empresa);
@@ -359,23 +393,23 @@ export function imprimirReciboDevolucaoCasco(
   const agora = formatarDataHora(new Date().toISOString());
   const corpo = `
     <div class="center bold" style="font-size: 13px;">COMPROVANTE DE DEVOLUCAO DE CASCO</div>
-    <div class="center" style="font-size: 10px;">Emitido em: ${agora}</div>
+    <div class="center" style="font-size: 10px;">Emitido em: ${escapeHtml(agora)}</div>
     <div class="divider"></div>
-    <div><strong>CLIENTE:</strong> ${dados.clienteNome}</div>
-    ${dados.telefone ? `<div><strong>TELEFONE:</strong> ${dados.telefone}</div>` : ''}
-    ${dados.operador ? `<div><strong>ATENDENTE:</strong> ${dados.operador}</div>` : ''}
+    <div><strong>CLIENTE:</strong> ${escapeHtml(dados.clienteNome)}</div>
+    ${dados.telefone ? `<div><strong>TELEFONE:</strong> ${escapeHtml(dados.telefone)}</div>` : ''}
+    ${dados.operador ? `<div><strong>ATENDENTE:</strong> ${escapeHtml(dados.operador)}</div>` : ''}
     <div class="divider"></div>
-    <div><strong>VASILHAME:</strong> ${dados.tipoVasilhame === 'P20L' ? 'Galao Agua 20L' : 'Botijao Gas P13'}</div>
-    <div class="flex-between"><span>Pendencia Anterior:</span><span>${dados.pendenteAnterior} un</span></div>
+    <div><strong>VASILHAME:</strong> ${dados.tipoVasilhame === 'P20L' ? 'Galao Agua 20L' : escapeHtml(dados.tipoVasilhame === 'P13' ? 'Botijao Gas P13' : dados.tipoVasilhame)}</div>
+    <div class="flex-between"><span>Pendencia Anterior:</span><span>${escapeHtml(dados.pendenteAnterior)} un</span></div>
     <div class="flex-between bold" style="font-size: 13px; margin: 3px 0;">
       <span>DEVOLVIDO NA BASE:</span>
-      <span>${dados.quantidadeDevolvida} un</span>
+      <span>${escapeHtml(dados.quantidadeDevolvida)} un</span>
     </div>
-    ${dados.motivo ? `<div style="font-size: 10px;"><strong>OBS:</strong> ${dados.motivo}</div>` : ''}
+    ${dados.motivo ? `<div style="font-size: 10px;"><strong>OBS:</strong> ${escapeHtml(dados.motivo)}</div>` : ''}
     <div class="double-divider"></div>
     <div class="box-aviso flex-between">
       <span>PENDENCIA RESTANTE:</span>
-      <span>${dados.pendenteAtual <= 0 ? 'ZERO PENDENCIAS' : `${dados.pendenteAtual} un`}</span>
+      <span>${dados.pendenteAtual <= 0 ? 'ZERO PENDENCIAS' : `${escapeHtml(dados.pendenteAtual)} un`}</span>
     </div>
   `;
   imprimirDocumentoTermico80mm(`Recibo Casco - ${dados.clienteNome}`, corpo, empresa);

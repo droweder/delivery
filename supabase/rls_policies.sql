@@ -135,3 +135,6 @@ TO authenticated
 USING (
   delivery.is_current_user_super_admin() OR empresa_id = delivery.get_current_user_empresa_id()
 );
+
+-- Tabelas posteriores (turnos, frota, produção, billing, cargos, push e histórico)
+-- e a revogação do papel anon estão em migration_etapa6_adequacao.sql.

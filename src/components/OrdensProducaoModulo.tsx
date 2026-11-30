@@ -30,11 +30,13 @@ import {
   Cliente,
   Usuario,
   ItemEstruturaProduto,
+  Role,
 } from '../types';
 import { ModuloHeader } from './ModuloHeader';
 import { MainTab } from './Navbar';
-import { TopBarActions } from './TopBarPortal';
+import { TopBarActions, TopBarTabs } from './TopBarPortal';
 import { SegmentedTabs, TabItem } from './SegmentedTabs';
+import { useFeedback } from './FeedbackSystem';
 
 interface Props {
   produtos: Produto[];
@@ -61,6 +63,7 @@ export const OrdensProducaoModulo: React.FC<Props> = ({
   onProducaoAtualizada,
   onEstoqueAtualizado,
 }) => {
+  const { toast, confirmDialog } = useFeedback();
   const [ordens, setOrdens] = useState<OrdemProducao[]>([]);
   const [carregando, setCarregando] = useState(false);
   const [erro, setErro] = useState<string | null>(null);
@@ -81,6 +84,8 @@ export const OrdensProducaoModulo: React.FC<Props> = ({
   const [dataPrevisao, setDataPrevisao] = useState('');
   const [horaPrevisao, setHoraPrevisao] = useState('');
   const [observacoes, setObservacoes] = useState('');
+  const [roleSelecionadoId, setRoleSelecionadoId] = useState('');
+  const [rolesDisponiveis, setRolesDisponiveis] = useState<Role[]>([]);
   const [estruturaProduto, setEstruturaProduto] = useState<ItemEstruturaProduto[]>([]);
   const [carregandoEstrutura, setCarregandoEstrutura] = useState(false);
   const [salvandoOp, setSalvandoOp] = useState(false);
@@ -108,6 +113,10 @@ export const OrdensProducaoModulo: React.FC<Props> = ({
 
   useEffect(() => {
     carregarOrdens();
+    fetch('/api/roles')
+      .then((r) => (r.ok ? r.json() : []))
+      .then((data) => setRolesDisponiveis(Array.isArray(data) ? data.filter((r: Role) => r.isActive) : []))
+      .catch(() => {});
   }, []);
 
   // Quando o produto for selecionado no modal, buscar sua ficha técnica (receita)
@@ -176,7 +185,13 @@ export const OrdensProducaoModulo: React.FC<Props> = ({
   };
 
   const handleExcluirOp = async (opId: string) => {
-    if (!confirm('Deseja realmente cancelar/excluir esta Ordem de Produção?')) return;
+    const confirmado = await confirmDialog({
+      titulo: 'Cancelar Ordem de Produção?',
+      mensagem: 'Deseja realmente cancelar/excluir esta Ordem de Produção?',
+      textoConfirmar: 'Sim, Cancelar OP',
+      variante: 'perigo',
+    });
+    if (!confirmado) return;
     try {
       const res = await fetch(`/api/producao/ordens/${opId}`, {
         method: 'DELETE',
@@ -202,11 +217,11 @@ export const OrdensProducaoModulo: React.FC<Props> = ({
   const handleCriarOp = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!produtoSelecionadoId) {
-      alert('Selecione um produto para produzir.');
+      toast.aviso('Selecione um produto para produzir.');
       return;
     }
     if (quantidadePlanejada <= 0) {
-      alert('Informe uma quantidade válida.');
+      toast.aviso('Informe uma quantidade válida.');
       return;
     }
 
@@ -225,6 +240,7 @@ export const OrdensProducaoModulo: React.FC<Props> = ({
         tipoOrigem,
         clienteId: tipoOrigem === 'SOB_ENCOMENDA' ? clienteSelecionadoId || undefined : undefined,
         dataPrevisaoEntrega: dataPrevisaoFormatada,
+        roleId: roleSelecionadoId || undefined,
         observacoes: observacoes.trim() || undefined,
       };
 
@@ -286,7 +302,7 @@ export const OrdensProducaoModulo: React.FC<Props> = ({
     { id: 'TODAS', label: 'Todas as OPs', badge: ordens.length },
     { id: 'PLANEJADA', label: '🕒 Planejadas', badge: totalPlanejadas },
     { id: 'EM_PREPARO', label: '🥣 Em Preparo', badge: totalPreparo },
-    { id: 'FRITURA', label: '🔥 Na Fritadeira', badge: totalFritura },
+    { id: 'FRITURA', label: '🔥 Em Finalização', badge: totalFritura },
     { id: 'CONCLUIDA', label: '✅ Concluídas', badge: totalConcluidas },
   ];
 
@@ -305,9 +321,27 @@ export const OrdensProducaoModulo: React.FC<Props> = ({
             />
           </div>
 
+          <select
+            value={filtroOrigem}
+            onChange={(e) => setFiltroOrigem(e.target.value)}
+            className="text-xs bg-slate-800 border border-slate-700 rounded-xl px-2.5 py-1.5 text-slate-200 font-semibold focus:outline-none focus:ring-2 focus:ring-amber-400"
+          >
+            <option value="TODAS">Todas Origens</option>
+            <option value="SOB_ENCOMENDA">📦 Sob Encomenda</option>
+            <option value="PARA_ESTOQUE">🏭 Para Estoque</option>
+          </select>
+
+          <button
+            onClick={carregarOrdens}
+            className="p-1.5 text-slate-300 hover:text-white hover:bg-slate-800 rounded-xl transition-colors border border-slate-700 cursor-pointer"
+            title="Recarregar ordens"
+          >
+            <RefreshCw className={`w-3.5 h-3.5 ${carregando ? 'animate-spin' : ''}`} />
+          </button>
+
           <button
             onClick={() => setModalNovaOpAberto(true)}
-            className="flex items-center gap-1.5 px-3 py-1 rounded-lg text-xs font-bold text-slate-950 bg-amber-400 hover:bg-amber-300 transition-all shadow-sm active:scale-95"
+            className="flex items-center gap-1.5 px-3 py-1.5 rounded-xl text-xs font-bold text-slate-950 bg-amber-400 hover:bg-amber-300 transition-all shadow-sm active:scale-95 shrink-0"
           >
             <Plus className="w-3.5 h-3.5 stroke-[3]" />
             <span>Nova OP</span>
@@ -317,8 +351,8 @@ export const OrdensProducaoModulo: React.FC<Props> = ({
 
       {/* Header do Módulo */}
       <ModuloHeader
-        titulo="Ordens de Produção & Fritura"
-        descricao="Gestão industrial e sob encomenda: salgados fritos, receitas, controle de fritura e baixa automática de insumos"
+        titulo="Ordens de Produção"
+        descricao="Gestão de produção e sob encomenda: planejamento de lotes, fichas técnicas, acompanhamento de etapas e baixa automática de insumos"
         icone={Factory}
         activeTab={activeTab}
         setActiveTab={setActiveTab}
@@ -379,7 +413,7 @@ export const OrdensProducaoModulo: React.FC<Props> = ({
             <Flame className="w-5 h-5 animate-pulse" />
           </div>
           <div>
-            <div className="text-[11px] font-semibold text-slate-500 uppercase tracking-wider">Na Fritadeira</div>
+            <div className="text-[11px] font-semibold text-slate-500 uppercase tracking-wider">Em Finalização</div>
             <div className="text-xl font-black text-slate-900">{totalFritura}</div>
           </div>
         </div>
@@ -395,31 +429,10 @@ export const OrdensProducaoModulo: React.FC<Props> = ({
         </div>
       </div>
 
-      {/* Barra de Filtros e SegmentedTabs */}
-      <div className="flex flex-col sm:flex-row items-stretch sm:items-center justify-between gap-3 bg-white p-2.5 rounded-2xl border border-slate-200 shadow-2xs">
-        <SegmentedTabs tabs={tabsStatus} activeTab={filtroStatus} onChange={setFiltroStatus} />
-
-        <div className="flex items-center gap-2 self-end sm:self-auto">
-          <span className="text-[11px] font-bold text-slate-500">Origem:</span>
-          <select
-            value={filtroOrigem}
-            onChange={(e) => setFiltroOrigem(e.target.value)}
-            className="text-xs bg-slate-50 border border-slate-200 rounded-lg px-2.5 py-1 text-slate-700 font-medium focus:outline-none focus:ring-2 focus:ring-amber-400"
-          >
-            <option value="TODAS">Todas as Origens</option>
-            <option value="SOB_ENCOMENDA">📦 Sob Encomenda (Cliente)</option>
-            <option value="PARA_ESTOQUE">🏭 Para Estoque / Vitrine</option>
-          </select>
-
-          <button
-            onClick={carregarOrdens}
-            className="p-1.5 text-slate-500 hover:text-slate-800 hover:bg-slate-100 rounded-lg transition-colors"
-            title="Recarregar ordens"
-          >
-            <RefreshCw className={`w-4 h-4 ${carregando ? 'animate-spin' : ''}`} />
-          </button>
-        </div>
-      </div>
+      {/* Guias de Status na Barra Superior */}
+      <TopBarTabs>
+        <SegmentedTabs tabs={tabsStatus} activeTab={filtroStatus} onChange={setFiltroStatus} variant="topbar" size="sm" />
+      </TopBarTabs>
 
       {/* Lista de Ordens de Produção */}
       {carregando && ordens.length === 0 ? (
@@ -436,7 +449,7 @@ export const OrdensProducaoModulo: React.FC<Props> = ({
           <p className="text-xs text-slate-500 max-w-md mx-auto">
             {busca || filtroStatus !== 'TODAS' || filtroOrigem !== 'TODAS'
               ? 'Nenhum resultado corresponde aos filtros aplicados. Tente ajustar os termos de busca.'
-              : 'Organize a produção de salgadinhos fritos e produtos artesanais. Planeje os lotes, acompanhe o preparo, a fritura e dê baixa automática nas matérias-primas.'}
+              : 'Organize a produção de produtos artesanais e sob encomenda. Planeje os lotes, acompanhe o preparo, a finalização e dê baixa automática nas matérias-primas.'}
           </p>
           <button
             onClick={() => setModalNovaOpAberto(true)}
@@ -490,7 +503,7 @@ export const OrdensProducaoModulo: React.FC<Props> = ({
                     >
                       {isPlanejada && '🕒 Planejada'}
                       {isPreparo && '🥣 Em Preparo'}
-                      {isFritura && '🔥 Fritando'}
+                      {isFritura && '🔥 Finalizando'}
                       {isConcluida && '✅ Concluída'}
                       {isCancelada && '❌ Cancelada'}
                     </span>
@@ -526,6 +539,23 @@ export const OrdensProducaoModulo: React.FC<Props> = ({
                       <div className="flex items-center gap-1 text-slate-500 font-medium">
                         <Calendar className="w-3.5 h-3.5 text-slate-400" />
                         <span>Previsão: {new Date(op.dataPrevisaoEntrega).toLocaleString('pt-BR')}</span>
+                      </div>
+                    )}
+
+                    {(op.roleName || op.responsibleUserName || op.responsavelNome) && (
+                      <div className="flex flex-col gap-0.5 text-slate-600 bg-slate-50 px-2 py-1 rounded-lg border border-slate-100">
+                        <div className="flex items-center gap-1 font-semibold">
+                          <User className="w-3 h-3 text-blue-500 shrink-0" />
+                          <span className="truncate">
+                            {op.roleName ? `${op.roleName}: ` : 'Responsável: '}
+                            <strong>{op.responsibleUserName || op.responsavelNome}</strong>
+                          </span>
+                        </div>
+                        {op.executedByUserName && op.executedByUserName !== op.responsibleUserName && (
+                          <span className="text-[10px] text-slate-500 pl-4">
+                            Executado por: {op.executedByUserName}
+                          </span>
+                        )}
                       </div>
                     )}
 
@@ -598,7 +628,7 @@ export const OrdensProducaoModulo: React.FC<Props> = ({
                         className="flex items-center gap-1.5 px-3 py-1.5 bg-orange-500 hover:bg-orange-600 text-white font-bold rounded-xl text-xs transition-all shadow-xs active:scale-95"
                       >
                         <Flame className="w-3.5 h-3.5" />
-                        <span>Fritar Salgados</span>
+                        <span>Iniciar Finalização</span>
                       </button>
                     )}
 
@@ -637,7 +667,7 @@ export const OrdensProducaoModulo: React.FC<Props> = ({
                 </div>
                 <div>
                   <h3 className="text-sm font-bold">Nova Ordem de Produção (OP)</h3>
-                  <p className="text-[11px] text-slate-400">Planejamento de salgados fritos e produtos artesanais</p>
+                  <p className="text-[11px] text-slate-400">Planejamento de lotes, receitas e produção sob encomenda</p>
                 </div>
               </div>
               <button
@@ -660,7 +690,7 @@ export const OrdensProducaoModulo: React.FC<Props> = ({
                   required
                   className="w-full text-xs bg-slate-50 border border-slate-300 rounded-xl px-3 py-2 text-slate-800 font-medium focus:outline-none focus:ring-2 focus:ring-amber-500"
                 >
-                  <option value="">Selecione o produto final / salgado...</option>
+                  <option value="">Selecione o produto final...</option>
                   {produtos.map((p) => (
                     <option key={p.id} value={p.id}>
                       {p.nome} {p.tipoItem === 'PRODUTO_FINAL' ? '⭐ (Produto Final)' : ''}
@@ -668,9 +698,30 @@ export const OrdensProducaoModulo: React.FC<Props> = ({
                   ))}
                 </select>
                 <p className="text-[10px] text-slate-500 mt-1">
-                  Selecione o salgadinho ou produto final que possui receita/ficha técnica cadastrada.
+                  Selecione o produto final que possui receita/ficha técnica cadastrada.
                 </p>
               </div>
+
+              {/* Cargo Responsável */}
+              {rolesDisponiveis.length > 0 && (
+                <div>
+                  <label className="block text-xs font-bold text-slate-700 mb-1">
+                    Cargo Responsável (Fila / Setor)
+                  </label>
+                  <select
+                    value={roleSelecionadoId}
+                    onChange={(e) => setRoleSelecionadoId(e.target.value)}
+                    className="w-full text-xs bg-slate-50 border border-slate-300 rounded-xl px-3 py-2 text-slate-800 font-medium focus:outline-none focus:ring-2 focus:ring-amber-500"
+                  >
+                    <option value="">Padrão (Cozinha / Produção)</option>
+                    {rolesDisponiveis.map((r) => (
+                      <option key={r.id} value={r.id}>
+                        {r.name} {r.currentHolder ? `— Titular: ${r.currentHolder.userName}` : '(Vago)'}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+              )}
 
               {/* Quantidade e Unidade */}
               <div className="grid grid-cols-2 gap-3">
@@ -782,7 +833,7 @@ export const OrdensProducaoModulo: React.FC<Props> = ({
                     </div>
                     <div>
                       <label className="block text-xs font-bold text-blue-900 mb-1">
-                        Horário da Fritura
+                        Horário Previsto
                       </label>
                       <input
                         type="time"
@@ -840,13 +891,13 @@ export const OrdensProducaoModulo: React.FC<Props> = ({
               {/* Observações */}
               <div>
                 <label className="block text-xs font-bold text-slate-700 mb-1">
-                  Observações de Preparo / Fritura
+                  Observações de Preparo / Produção
                 </label>
                 <textarea
                   rows={2}
                   value={observacoes}
                   onChange={(e) => setObservacoes(e.target.value)}
-                  placeholder="Ex: Fritar bem douradinho, sem orégano, embalar em caixa térmica..."
+                  placeholder="Ex: Ponto de cocção, embalagem térmica, observações do lote..."
                   className="w-full text-xs bg-slate-50 border border-slate-300 rounded-xl p-2 text-slate-800 focus:outline-none focus:ring-2 focus:ring-amber-500"
                 />
               </div>

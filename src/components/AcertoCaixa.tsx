@@ -1,5 +1,5 @@
-import React, { useState, useEffect } from 'react';
-import { Entregador, FechamentoCaixaEntregador, Pedido, TurnoEntregador, Usuario, Veiculo } from '../types';
+import React, { useState, useEffect, useMemo } from 'react';
+import { Colaborador, Entregador, FechamentoCaixaEntregador, Pedido, TurnoEntregador, Usuario, Veiculo } from '../types';
 import { formatarMoeda, formatarDataHora } from '../lib/thermalPrinter';
 import {
   DollarSign,
@@ -22,15 +22,18 @@ import {
 } from 'lucide-react';
 import { ModuloHeader } from './ModuloHeader';
 import { MainTab } from './Navbar';
-import { TopBarActions } from './TopBarPortal';
+import { TopBarActions, TopBarTabs } from './TopBarPortal';
 import { SegmentedTabs, TabItem } from './SegmentedTabs';
 import { AberturaTurnoModal } from './AberturaTurnoModal';
+import { useFeedback } from './FeedbackSystem';
 
 interface Props {
   pedidos: Pedido[];
   entregadores: Entregador[];
   veiculos?: Veiculo[];
   turnos?: TurnoEntregador[];
+  colaboradores?: Colaborador[];
+  usuarios?: Usuario[];
   usuarioLogado?: Usuario | null;
   activeTab?: MainTab;
   setActiveTab?: (tab: MainTab) => void;
@@ -48,6 +51,8 @@ export const AcertoCaixa: React.FC<Props> = ({
   entregadores,
   veiculos = [],
   turnos = [],
+  colaboradores = [],
+  usuarios = [],
   usuarioLogado,
   activeTab = 'acerto',
   setActiveTab = () => {},
@@ -59,7 +64,22 @@ export const AcertoCaixa: React.FC<Props> = ({
   onTurnoIniciado = (_turno?: TurnoEntregador) => {},
   onTurnoFechado = (_turno?: TurnoEntregador) => {},
 }) => {
-  const [entregadorId, setEntregadorId] = useState<string>(entregadores[0]?.id || 'e1');
+  const { toast, confirmDialog, priorityAlert } = useFeedback();
+  const entregadoresAbertos = useMemo(
+    () =>
+      entregadores.filter((entregador) => {
+        if (entregador.turnoAtivoId) return true;
+        return turnos.some((turno) => turno.entregadorId === entregador.id && turno.status === 'EM_ANDAMENTO');
+      }),
+    [entregadores, turnos]
+  );
+  const [entregadorId, setEntregadorId] = useState<string>(entregadoresAbertos[0]?.id || '');
+
+  useEffect(() => {
+    if (!entregadoresAbertos.some((entregador) => entregador.id === entregadorId)) {
+      setEntregadorId(entregadoresAbertos[0]?.id || '');
+    }
+  }, [entregadoresAbertos, entregadorId]);
   const [dinheiroContado, setDinheiroContado] = useState<string>('');
   const [kmFinalInput, setKmFinalInput] = useState<string>('');
   const [cascosP13Contados, setCascosP13Contados] = useState<string>('');
@@ -78,9 +98,10 @@ export const AcertoCaixa: React.FC<Props> = ({
   const [motivoTransferencia, setMotivoTransferencia] = useState('');
   const [transferindoCaixa, setTransferindoCaixa] = useState(false);
 
-  const entregadorSelecionado = entregadores.find((e) => e.id === entregadorId) || entregadores[0];
+  const entregadorSelecionado = entregadoresAbertos.find((e) => e.id === entregadorId);
 
   const carregarHistorico = async () => {
+    if (!entregadorId) return;
     try {
       const res = await fetch(`/api/acerto/fechamentos?entregadorId=${entregadorId}`);
       if (res.ok) {
@@ -185,9 +206,14 @@ export const AcertoCaixa: React.FC<Props> = ({
   const diferencaDinheiro = valorInformadoNum - totalDinheiroComTrocoEsperado;
 
   const handleEstornarBaixa = async (pedidoId: string, pedidoCodigo: string) => {
-    if (!confirm(`Deseja estornar a entrega do pedido ${pedidoCodigo}? O pedido retornará ao status EM ROTA e qualquer fiado ou vasilhames associados serão revertidos.`)) {
-      return;
-    }
+    const confirmado = await confirmDialog({
+      titulo: `Estornar Entrega ${pedidoCodigo}?`,
+      mensagem: `O pedido ${pedidoCodigo} retornará ao status EM ROTA e qualquer fiado ou vasilhames associados serão revertidos.`,
+      textoConfirmar: 'Sim, Estornar Baixa',
+      variante: 'aviso',
+    });
+    if (!confirmado) return;
+
     setEstornandoId(pedidoId);
     try {
       const res = await fetch(`/api/pedidos/${pedidoId}/estornar-baixa`, {
@@ -197,10 +223,15 @@ export const AcertoCaixa: React.FC<Props> = ({
         const err = await res.json();
         throw new Error(err.erro || 'Falha ao estornar baixa do pedido');
       }
+      toast.sucesso(`Entrega do pedido ${pedidoCodigo} estornada com sucesso.`);
       onAcertoConcluido();
       await carregarHistorico();
     } catch (err: any) {
-      alert('Erro ao estornar baixa: ' + err.message);
+      await priorityAlert({
+        titulo: 'Erro ao Estornar Baixa',
+        mensagem: err.message,
+        nivel: 'critico',
+      });
     } finally {
       setEstornandoId(null);
     }
@@ -208,18 +239,18 @@ export const AcertoCaixa: React.FC<Props> = ({
 
   const handleFecharCaixa = async () => {
     if (pedidosSelecionados.length === 0 && !(turnoAtivo && encerrarTurnoNoAcerto)) {
-      alert('Selecione pelo menos um pedido entregue ou marque para encerrar o turno ativo.');
+      toast.aviso('Selecione pelo menos um pedido entregue ou marque para encerrar o turno ativo.');
       return;
     }
 
     if (turnoAtivo && encerrarTurnoNoAcerto && pedidosEmRotaEntregador.length > 0) {
-      if (
-        !confirm(
-          `Este entregador ainda possui ${pedidosEmRotaEntregador.length} pedido(s) EM ROTA na rua.\n\nDeseja realmente encerrar o turno agora? (Dica: desmarque "Encerrar turno" para fazer apenas uma Sangria / Acerto Parcial).`
-        )
-      ) {
-        return;
-      }
+      const confirmado = await confirmDialog({
+        titulo: 'Pedidos Ainda em Rota na Rua',
+        mensagem: `Este entregador ainda possui ${pedidosEmRotaEntregador.length} pedido(s) EM ROTA na rua.\n\nDeseja realmente encerrar o turno agora? (Dica: desmarque "Encerrar turno" para fazer apenas uma Sangria / Acerto Parcial).`,
+        textoConfirmar: 'Encerrar Turno Mesmo Assim',
+        variante: 'aviso',
+      });
+      if (!confirmado) return;
     }
 
     setFechando(true);
@@ -272,10 +303,15 @@ export const AcertoCaixa: React.FC<Props> = ({
       setCascosP13Contados('');
       setCascosP20LContados('');
       setObservacoesFechamento('');
+      toast.sucesso('Fechamento de caixa registrado com sucesso!');
       onAcertoConcluido();
       await carregarHistorico();
     } catch (err: any) {
-      alert('Erro no fechamento: ' + err.message);
+      await priorityAlert({
+        titulo: 'Erro no Fechamento de Caixa',
+        mensagem: err.message,
+        nivel: 'critico',
+      });
     } finally {
       setFechando(false);
     }
@@ -284,7 +320,7 @@ export const AcertoCaixa: React.FC<Props> = ({
   const handleTransferirCaixaSemConferencia = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!entregadorDestinoTransferencia) {
-      alert('Selecione o entregador que vai assumir este caixa e rota.');
+      toast.aviso('Selecione o entregador que vai assumir este caixa e rota.');
       return;
     }
     setTransferindoCaixa(true);
@@ -307,11 +343,16 @@ export const AcertoCaixa: React.FC<Props> = ({
       setEntregadorId(entregadorDestinoTransferencia);
       onAcertoConcluido();
       await carregarHistorico();
-      alert(
-        `Transferência realizada! ${data.resumo?.pedidosEntreguesTransferidos || 0} pedido(s) entregue(s), ${data.resumo?.pedidosEmRotaTransferidos || 0} em rota e R$ ${Number(data.resumo?.trocoRepassado || 0).toFixed(2)} de troco repassados sem conferência.`
+      toast.sucesso(
+        `${data.resumo?.pedidosEntreguesTransferidos || 0} pedido(s) entregue(s), ${data.resumo?.pedidosEmRotaTransferidos || 0} em rota e R$ ${Number(data.resumo?.trocoRepassado || 0).toFixed(2)} de troco repassados sem conferência.`,
+        'Transferência Realizada'
       );
     } catch (err: any) {
-      alert('Falha na transferência: ' + (err?.message || err));
+      await priorityAlert({
+        titulo: 'Falha na Transferência de Caixa',
+        mensagem: err?.message || String(err),
+        nivel: 'critico',
+      });
     } finally {
       setTransferindoCaixa(false);
     }
@@ -328,27 +369,31 @@ export const AcertoCaixa: React.FC<Props> = ({
       <TopBarActions>
         {/* Seletor de Entregador Contextual */}
         <div className="flex items-center gap-1 shrink-0">
-          <select
-            id="select-entregador-acerto"
-            value={entregadorId}
-            onChange={(e) => setEntregadorId(e.target.value)}
-            className="px-2.5 py-1.5 rounded-xl border border-slate-700 font-bold text-white bg-slate-800 text-xs shadow-xs focus:outline-none focus:ring-1 focus:ring-emerald-500"
-          >
-            {entregadores.map((ent) => (
-              <option key={ent.id} value={ent.id}>
-                🛵 {ent.nome} ({ent.veiculo?.split(' ')[0]})
-              </option>
-            ))}
-          </select>
+          {entregadoresAbertos.length === 0 ? (
+            <span className="px-2.5 py-1.5 text-xs font-bold text-slate-300">Nenhum turno aberto</span>
+          ) : (
+            <select
+              id="select-entregador-acerto"
+              value={entregadorId}
+              onChange={(e) => setEntregadorId(e.target.value)}
+              className="px-2.5 py-1.5 rounded-xl border border-slate-700 font-bold text-white bg-slate-800 text-xs shadow-xs focus:outline-none focus:ring-1 focus:ring-emerald-500"
+            >
+              {entregadoresAbertos.map((ent) => (
+                <option key={ent.id} value={ent.id}>
+                  🛵 {ent.nome} ({ent.veiculo?.split(' ')[0]})
+                </option>
+              ))}
+            </select>
+          )}
         </div>
 
         {/* Botão Transferir Caixa sem Conferência */}
         {(turnoAtivo || pedidosParaAcerto.length > 0 || pedidosEmRotaEntregador.length > 0) &&
-          entregadores.filter((e) => e.id !== entregadorId && e.status !== 'FOLGA').length > 0 && (
+          entregadoresAbertos.filter((e) => e.id !== entregadorId).length > 0 && (
             <button
               type="button"
               onClick={() => {
-                const primeiroDestino = entregadores.find((e) => e.id !== entregadorId && e.status !== 'FOLGA');
+                const primeiroDestino = entregadoresAbertos.find((e) => e.id !== entregadorId);
                 setEntregadorDestinoTransferencia(primeiroDestino?.id || '');
                 setModalTransferenciaAberto(true);
               }}
@@ -370,14 +415,16 @@ export const AcertoCaixa: React.FC<Props> = ({
         </button>
       </TopBarActions>
 
-      {/* Sub-Navegação Oficial em Pílulas (SegmentedTabs) */}
-      <div className="flex items-center justify-between gap-3 overflow-x-auto pb-1">
+      {/* Sub-Navegação Oficial em Pílulas na Barra Superior */}
+      <TopBarTabs>
         <SegmentedTabs
           tabs={tabsAcerto}
           activeTab={visualizarHistorico ? 'historico' : 'fechamento'}
           onChange={(tab) => setVisualizarHistorico(tab === 'historico')}
+          variant="topbar"
+          size="sm"
         />
-      </div>
+      </TopBarTabs>
 
       {/* Histórico View */}
       {visualizarHistorico ? (
@@ -461,6 +508,10 @@ export const AcertoCaixa: React.FC<Props> = ({
               </table>
             </div>
           )}
+        </div>
+      ) : !entregadorSelecionado ? (
+        <div className="py-16 text-center text-sm text-slate-600 bg-[#eaecf0] rounded-xl border border-slate-200">
+          Nenhum entregador com turno aberto para fechar.
         </div>
       ) : (
 
@@ -838,11 +889,11 @@ export const AcertoCaixa: React.FC<Props> = ({
             </button>
 
             {(turnoAtivo || pedidosParaAcerto.length > 0 || pedidosEmRotaEntregador.length > 0) &&
-              entregadores.filter((e) => e.id !== entregadorId && e.status !== 'FOLGA').length > 0 && (
+              entregadoresAbertos.filter((e) => e.id !== entregadorId).length > 0 && (
                 <button
                   type="button"
                   onClick={() => {
-                    const primeiroDestino = entregadores.find((e) => e.id !== entregadorId && e.status !== 'FOLGA');
+                    const primeiroDestino = entregadoresAbertos.find((e) => e.id !== entregadorId);
                     setEntregadorDestinoTransferencia(primeiroDestino?.id || '');
                     setModalTransferenciaAberto(true);
                   }}
@@ -947,8 +998,8 @@ export const AcertoCaixa: React.FC<Props> = ({
                   className="w-full p-2.5 rounded-xl border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 text-slate-900 dark:text-white font-bold"
                 >
                   <option value="">Selecione quem vai assumir...</option>
-                  {entregadores
-                    .filter((e) => e.id !== entregadorId && e.status !== 'FOLGA')
+                  {entregadoresAbertos
+                    .filter((e) => e.id !== entregadorId)
                     .map((ent) => (
                       <option key={ent.id} value={ent.id}>
                         🛵 {ent.nome} ({ent.veiculo})
@@ -998,9 +1049,13 @@ export const AcertoCaixa: React.FC<Props> = ({
         onClose={() => setModalAberturaTurno(false)}
         entregadores={entregadores}
         veiculos={veiculos}
+        turnos={turnos}
+        colaboradores={colaboradores}
+        usuarios={usuarios}
         onTurnoIniciado={(t) => {
           onTurnoIniciado?.(t);
           setModalAberturaTurno(false);
+          onAcertoConcluido();
         }}
       />
     </div>

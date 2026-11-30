@@ -1,6 +1,6 @@
 import React, { useState } from 'react';
-import { Entregador, Pedido, Usuario } from '../types';
-import { formatarMoeda, formatarDataHora, imprimirComanda } from '../lib/thermalPrinter';
+import { Entregador, Pedido, TurnoEntregador, Usuario } from '../types';
+import { formatarMoeda, formatarDataHora } from '../lib/thermalPrinter';
 import { abrirWhatsApp, gerarMensagemWhatsApp } from '../utils/whatsapp';
 import {
   Truck,
@@ -21,16 +21,29 @@ import {
   Zap,
   MessageCircle,
   Navigation,
+  PlayCircle,
 } from 'lucide-react';
 import { ModuloHeader } from './ModuloHeader';
 import { MainTab } from './Navbar';
 import { TopBarActions } from './TopBarPortal';
 import { ModalRastreamentoEntregadores } from './ModalRastreamentoEntregadores';
 import { ModalBaixaEntrega } from './ModalBaixaEntrega';
+import { useFeedback } from './FeedbackSystem';
+import { useModules } from '../contexts/TenantContext';
+import {
+  cargaDeItens,
+  excessoDeCapacidade,
+  minutosAntecedenciaAgenda,
+  pedidoAtrasado,
+  pedidoDentroDaJanela,
+  somarCarga,
+  sugerirEntregador,
+} from '../lib/operacaoRegras';
 
 interface Props {
   pedidos: Pedido[];
   entregadores: Entregador[];
+  turnos?: TurnoEntregador[];
   usuarioLogado?: Usuario | null;
   activeTab?: MainTab;
   setActiveTab?: (tab: MainTab) => void;
@@ -41,11 +54,13 @@ interface Props {
   onDespacharPedidos: (pedidosIds: string[], entregadorId: string, imprimir?: boolean) => Promise<void>;
   onVisualizarComanda: (pedido: Pedido) => void;
   onPedidoAtualizado?: () => void;
+  onAbrirTurnoModal?: () => void;
 }
 
 export const DespachoKanban: React.FC<Props> = ({
   pedidos,
   entregadores,
+  turnos = [],
   usuarioLogado,
   activeTab = 'despacho',
   setActiveTab = (_tab?: MainTab) => {},
@@ -56,15 +71,46 @@ export const DespachoKanban: React.FC<Props> = ({
   onDespacharPedidos,
   onVisualizarComanda,
   onPedidoAtualizado = () => {},
+  onAbrirTurnoModal,
 }) => {
+  const { toast, confirmDialog, promptDialog, priorityAlert } = useFeedback();
+  const { empresa } = useModules();
   const [selecionados, setSelecionados] = useState<string[]>([]);
-  const [entregadorDestino, setEntregadorDestino] = useState<string>(entregadores[0]?.id || '');
 
-  React.useEffect(() => {
-    if ((!entregadorDestino || !entregadores.some((e) => e.id === entregadorDestino)) && entregadores.length > 0) {
-      setEntregadorDestino(entregadores[0].id);
+  // Regra: O atendente de caixa só pode escolher entregador que estiver com turno aberto!
+  const entregadoresComTurnoAberto = React.useMemo(() => {
+    return entregadores.filter((e) => {
+      if (e.turnoAtivoId) return true;
+      if (turnos && turnos.some((t) => t.entregadorId === e.id && t.status === 'EM_ANDAMENTO')) return true;
+      return false;
+    });
+  }, [entregadores, turnos]);
+
+  const [entregadorDestino, setEntregadorDestino] = useState<string>(entregadoresComTurnoAberto[0]?.id || '');
+  const [imprimirComanda, setImprimirComanda] = useState(() => {
+    try {
+      return localStorage.getItem('despacho-imprimir') === '1';
+    } catch {
+      return false;
     }
-  }, [entregadores, entregadorDestino]);
+  });
+
+  const chaveEntregadores = entregadoresComTurnoAberto.map((e) => e.id).join('|');
+  const chaveSelecao = selecionados.join('|');
+  React.useEffect(() => {
+    if (entregadoresComTurnoAberto.length === 0) {
+      setEntregadorDestino('');
+      return;
+    }
+    const destino =
+      selecionados.length === 1 ? pedidos.find((p) => p.id === selecionados[0])?.cliente : null;
+    const sugerido = sugerirEntregador(
+      entregadoresComTurnoAberto,
+      pedidos.filter((p) => p.status === 'EM_ROTA'),
+      destino
+    );
+    setEntregadorDestino((sugerido || entregadoresComTurnoAberto[0]).id);
+  }, [chaveEntregadores, chaveSelecao]);
   const [despachando, setDespachando] = useState(false);
   const [filtroEntregador, setFiltroEntregador] = useState<string>('TODOS');
   const [alertaPushEnviado, setAlertaPushEnviado] = useState<string | null>(null);
@@ -74,9 +120,13 @@ export const DespachoKanban: React.FC<Props> = ({
   const [processandoAcaoId, setProcessandoAcaoId] = useState<string | null>(null);
 
   const handleDevolverPedido = async (pedido: Pedido) => {
-    const motivo = prompt(
-      `Informe o motivo da devolução do pedido ${pedido.codigo} (ex: Cliente ausente, endereço não localizado):`
-    );
+    const motivo = await promptDialog({
+      titulo: `Devolver Pedido ${pedido.codigo}`,
+      mensagem: `Informe o motivo da devolução do pedido ${pedido.codigo}:`,
+      placeholder: 'Ex: Cliente ausente, endereço não localizado...',
+      textoConfirmar: 'Registrar Devolução',
+      obrigatorio: true,
+    });
     if (!motivo) return;
 
     setProcessandoAcaoId(pedido.id);
@@ -94,16 +144,27 @@ export const DespachoKanban: React.FC<Props> = ({
         const err = await res.json().catch(() => ({}));
         throw new Error(err.error || 'Falha ao registrar devolução do pedido');
       }
+      toast.sucesso(`Pedido ${pedido.codigo} devolvido para correção.`);
       onPedidoAtualizado();
     } catch (e: any) {
-      alert('Erro ao devolver pedido: ' + e.message);
+      await priorityAlert({
+        titulo: 'Erro ao Devolver Pedido',
+        mensagem: e.message,
+        nivel: 'critico',
+      });
     } finally {
       setProcessandoAcaoId(null);
     }
   };
 
   const handleCancelarPedido = async (pedido: Pedido) => {
-    const motivo = prompt(`Deseja realmente cancelar o pedido ${pedido.codigo}? Informe o motivo:`);
+    const motivo = await promptDialog({
+      titulo: `Cancelar Pedido ${pedido.codigo}?`,
+      mensagem: `Informe o motivo do cancelamento do pedido ${pedido.codigo}:`,
+      placeholder: 'Ex: Cliente desistiu da compra, pedido duplicado...',
+      textoConfirmar: 'Confirmar Cancelamento',
+      obrigatorio: true,
+    });
     if (!motivo) return;
 
     setProcessandoAcaoId(pedido.id);
@@ -117,18 +178,28 @@ export const DespachoKanban: React.FC<Props> = ({
         const err = await res.json().catch(() => ({}));
         throw new Error(err.error || 'Falha ao cancelar pedido');
       }
+      toast.sucesso(`Pedido ${pedido.codigo} cancelado.`);
       onPedidoAtualizado();
     } catch (e: any) {
-      alert('Erro ao cancelar pedido: ' + e.message);
+      await priorityAlert({
+        titulo: 'Erro ao Cancelar Pedido',
+        mensagem: e.message,
+        nivel: 'critico',
+      });
     } finally {
       setProcessandoAcaoId(null);
     }
   };
 
   const handleEstornarBaixa = async (pedido: Pedido) => {
-    if (!confirm(`Deseja estornar a entrega do pedido ${pedido.codigo}? O pedido retornará ao status EM ROTA e qualquer fiado ou vasilhames associados serão revertidos.`)) {
-      return;
-    }
+    const confirmado = await confirmDialog({
+      titulo: `Estornar Entrega ${pedido.codigo}?`,
+      mensagem: `O pedido ${pedido.codigo} retornará ao status EM ROTA e qualquer fiado ou vasilhames associados serão revertidos.`,
+      textoConfirmar: 'Sim, Estornar Baixa',
+      variante: 'aviso',
+    });
+    if (!confirmado) return;
+
     setProcessandoAcaoId(pedido.id);
     try {
       const res = await fetch(`/api/pedidos/${pedido.id}/estornar-baixa`, {
@@ -138,15 +209,25 @@ export const DespachoKanban: React.FC<Props> = ({
         const err = await res.json().catch(() => ({}));
         throw new Error(err.erro || 'Falha ao estornar baixa do pedido');
       }
+      toast.sucesso(`Entrega do pedido ${pedido.codigo} estornada.`);
       onPedidoAtualizado();
     } catch (e: any) {
-      alert('Erro ao estornar baixa: ' + e.message);
+      await priorityAlert({
+        titulo: 'Erro ao Estornar Baixa',
+        mensagem: e.message,
+        nivel: 'critico',
+      });
     } finally {
       setProcessandoAcaoId(null);
     }
   };
 
-  const pedidosPendentes = pedidos.filter((p) => p.status === 'PENDENTE');
+  const antecedenciaAgenda = minutosAntecedenciaAgenda(empresa);
+  const pedidosPendentes = pedidos
+    .filter((p) => p.status === 'PENDENTE')
+    .slice()
+    .sort((a, b) => (a.cliente?.bairroNome || '').localeCompare(b.cliente?.bairroNome || ''));
+  const pedidosProntos = pedidosPendentes.filter((p) => pedidoDentroDaJanela(p, Date.now(), antecedenciaAgenda));
   const pedidosEmRota = pedidos.filter((p) => {
     if (p.status !== 'EM_ROTA') return false;
     if (filtroEntregador !== 'TODOS' && p.entregadorId !== filtroEntregador) return false;
@@ -165,17 +246,50 @@ export const DespachoKanban: React.FC<Props> = ({
   };
 
   const selecionarTodosPendentes = () => {
-    if (selecionados.length === pedidosPendentes.length) {
+    if (selecionados.length === pedidosProntos.length) {
       setSelecionados([]);
     } else {
-      setSelecionados(pedidosPendentes.map((p) => p.id));
+      setSelecionados(pedidosProntos.map((p) => p.id));
     }
   };
 
   const handleDespacho = async (imprimir = false) => {
     if (selecionados.length === 0) {
-      alert('Selecione pelo menos um pedido pendente para despachar!');
+      toast.aviso('Selecione pelo menos um pedido pendente para despachar!');
       return;
+    }
+    if (!entregadorDestino || entregadoresComTurnoAberto.length === 0) {
+      toast.aviso('O operador só pode escolher e despachar pedidos para entregadores com turno aberto no momento.');
+      return;
+    }
+    const escolhidos = pedidos.filter((p) => selecionados.includes(p.id));
+    const fora = escolhidos.find((p) => !pedidoDentroDaJanela(p, Date.now(), antecedenciaAgenda));
+    if (fora) {
+      toast.aviso(`Pedido ${fora.codigo} ainda está fora da janela de despacho (${antecedenciaAgenda} min antes do horário).`);
+      return;
+    }
+    const entregadorEscolhidoPre = entregadores.find((e) => e.id === entregadorDestino);
+    if (entregadorEscolhidoPre) {
+      const aberta = pedidos
+        .filter((p) => p.entregadorId === entregadorEscolhidoPre.id && (p.status === 'EM_ROTA' || p.status === 'ENTREGUE'))
+        .reduce((acc, p) => somarCarga(acc, cargaDeItens(p.itens)), { P13: 0, P20L: 0, P45: 0 });
+      const aviso = excessoDeCapacidade(
+        escolhidos.reduce((acc, p) => somarCarga(acc, cargaDeItens(p.itens)), aberta),
+        entregadorEscolhidoPre
+      );
+      if (aviso) {
+        if (empresa?.configuracoes?.bloquearDespachoAcimaCapacidade) {
+          toast.aviso(aviso);
+          return;
+        }
+        const seguir = await confirmDialog({
+          titulo: 'Carga acima da capacidade',
+          mensagem: `${aviso} Despachar mesmo assim?`,
+          textoConfirmar: 'Despachar',
+          variante: 'aviso',
+        });
+        if (!seguir) return;
+      }
     }
     setDespachando(true);
     const entregadorEscolhido = entregadores.find((e) => e.id === entregadorDestino);
@@ -189,7 +303,11 @@ export const DespachoKanban: React.FC<Props> = ({
       );
       setTimeout(() => setAlertaPushEnviado(null), 6000);
     } catch (err: any) {
-      alert('Erro no despacho: ' + err.message);
+      await priorityAlert({
+        titulo: 'Erro no Despacho',
+        mensagem: err.message,
+        nivel: 'critico',
+      });
     } finally {
       setDespachando(false);
     }
@@ -204,6 +322,19 @@ export const DespachoKanban: React.FC<Props> = ({
           <Radio className="w-3 h-3 text-emerald-400 animate-pulse" />
           <span>Push Ativo</span>
         </div>
+
+        {/* Botão Abertura e Assunção de Turnos */}
+        {onAbrirTurnoModal && (
+          <button
+            type="button"
+            onClick={onAbrirTurnoModal}
+            className="flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-blue-600 hover:bg-blue-500 text-white font-bold text-xs shadow-xs transition-all cursor-pointer shrink-0 active:scale-95"
+            title="Abrir novo turno ou assumir turno de outro entregador"
+          >
+            <PlayCircle className="w-3.5 h-3.5" />
+            <span>Turnos ({entregadoresComTurnoAberto.length} Ativos)</span>
+          </button>
+        )}
 
         {/* Botão Rastreamento GPS */}
         <button
@@ -255,50 +386,73 @@ export const DespachoKanban: React.FC<Props> = ({
               <input
                 type="checkbox"
                 id="select-all-pending"
-                checked={selecionados.length === pedidosPendentes.length && pedidosPendentes.length > 0}
+                checked={selecionados.length === pedidosProntos.length && pedidosProntos.length > 0}
                 onChange={selecionarTodosPendentes}
                 className="w-4 h-4 rounded text-blue-600 focus:ring-blue-500 cursor-pointer"
               />
               <div>
                 <span className="font-bold text-slate-900">
-                  {selecionados.length} de {pedidosPendentes.length} selecionados
+                  {selecionados.length} de {pedidosProntos.length} prontos para sair
                 </span>
                 <p className="text-[10px] text-slate-600">Escolha o entregador para assumir:</p>
               </div>
             </div>
 
             <div className="flex items-center flex-wrap gap-2">
-              <select
-                id="select-entregador-destino"
-                value={entregadorDestino}
-                onChange={(e) => setEntregadorDestino(e.target.value)}
-                className="px-2.5 py-1.5 rounded-lg border border-slate-300 font-bold text-slate-800 bg-[#eaecf0] text-xs shadow-xs"
-              >
-                {entregadores.map((ent) => (
-                  <option key={ent.id} value={ent.id}>
-                    🛵 {ent.nome} ({ent.pedidosAtivosCount} em rota)
-                  </option>
-                ))}
-              </select>
+              {entregadoresComTurnoAberto.length > 0 ? (
+                <>
+                <select
+                  id="select-entregador-destino"
+                  value={entregadorDestino}
+                  onChange={(e) => setEntregadorDestino(e.target.value)}
+                  className="px-2.5 py-1.5 rounded-lg border border-slate-300 font-bold text-slate-800 bg-[#eaecf0] text-xs shadow-xs"
+                >
+                  {entregadoresComTurnoAberto.map((ent) => (
+                    <option key={ent.id} value={ent.id}>
+                      🛵 {ent.nome} ({ent.pedidosAtivosCount} em rota)
+                    </option>
+                  ))}
+                </select>
+                </>
+              ) : (
+                <div className="flex items-center gap-1.5 px-3 py-1 rounded-lg bg-amber-100 border border-amber-300 text-amber-900 text-xs font-semibold">
+                  <span>⚠️ Nenhum entregador com turno aberto</span>
+                  {onAbrirTurnoModal && (
+                    <button
+                      type="button"
+                      onClick={onAbrirTurnoModal}
+                      className="px-2 py-0.5 rounded bg-blue-600 hover:bg-blue-700 text-white font-bold text-[10px] cursor-pointer"
+                    >
+                      Abrir Turno
+                    </button>
+                  )}
+                </div>
+              )}
 
-              <button
-                id="btn-despachar-imprimir"
-                disabled={despachando || selecionados.length === 0}
-                onClick={() => handleDespacho(true)}
-                className="flex items-center gap-1 px-3 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-700 disabled:opacity-50 text-white font-bold text-xs transition-all shadow-xs"
-              >
-                <Printer className="w-3.5 h-3.5" />
-                <span>Despachar + Comanda</span>
-              </button>
+              <label className="flex items-center gap-1.5 text-[12px] text-slate-800 font-semibold cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={imprimirComanda}
+                  onChange={(e) => {
+                    setImprimirComanda(e.target.checked);
+                    try {
+                      localStorage.setItem('despacho-imprimir', e.target.checked ? '1' : '0');
+                    } catch {
+                      /* preferência local */
+                    }
+                  }}
+                />
+                Imprimir comanda
+              </label>
 
               <button
                 id="btn-despachar-apenas"
-                disabled={despachando || selecionados.length === 0}
-                onClick={() => handleDespacho(false)}
-                className="flex items-center gap-1 px-3 py-1.5 rounded-lg bg-blue-600 hover:bg-blue-700 disabled:opacity-50 text-white font-bold text-xs transition-all shadow-xs"
+                disabled={despachando || selecionados.length === 0 || entregadoresComTurnoAberto.length === 0}
+                onClick={() => handleDespacho(imprimirComanda)}
+                className="flex items-center gap-1 px-3 py-2 rounded-lg bg-blue-600 hover:bg-blue-700 disabled:opacity-50 text-white font-bold text-sm transition-all"
               >
-                <Send className="w-3.5 h-3.5" />
-                <span>Despachar & Enviar Push</span>
+                <Send className="w-4 h-4" />
+                <span>{despachando ? 'Despachando...' : 'Despachar'}</span>
               </button>
             </div>
           </div>
@@ -327,6 +481,8 @@ export const DespachoKanban: React.FC<Props> = ({
             ) : (
               pedidosPendentes.map((pedido) => {
                 const isSelected = selecionados.includes(pedido.id);
+                const naJanela = pedidoDentroDaJanela(pedido, Date.now(), antecedenciaAgenda);
+                const atrasado = pedidoAtrasado(pedido);
 
                 return (
                   <div
@@ -342,10 +498,13 @@ export const DespachoKanban: React.FC<Props> = ({
                         <input
                           type="checkbox"
                           checked={isSelected}
-                          onChange={() => toggleSelecionar(pedido.id)}
-                          className="w-3.5 h-3.5 rounded text-blue-600 focus:ring-blue-500 cursor-pointer"
+                          disabled={!naJanela}
+                          onChange={() => naJanela && toggleSelecionar(pedido.id)}
+                          className="w-3.5 h-3.5 rounded text-blue-600 focus:ring-blue-500 cursor-pointer disabled:opacity-40"
                         />
                         <span className="font-black text-slate-900 text-xs">{pedido.codigo}</span>
+                        {!naJanela && <span className="text-[9px] font-bold text-amber-700">aguardando horário</span>}
+                        {atrasado && <span className="text-[9px] font-bold text-rose-700">atrasado</span>}
                         <span className="text-[10px] text-slate-500 font-mono">
                           {formatarDataHora(pedido.criadoEm)}
                         </span>
@@ -399,11 +558,10 @@ export const DespachoKanban: React.FC<Props> = ({
                       <div className="flex items-center gap-1">
                         <button
                           onClick={() => abrirWhatsApp(pedido.cliente.telefone, gerarMensagemWhatsApp(pedido, 'CONFIRMACAO'))}
-                          className="flex items-center gap-1 px-2 py-1 rounded bg-emerald-600 hover:bg-emerald-700 text-white font-bold text-[11px] transition-colors"
-                          title="Enviar confirmação e resumo do pedido via WhatsApp ao cliente"
+                          className="inline-flex items-center justify-center w-7 h-7 rounded text-emerald-800 hover:bg-emerald-100"
+                          title="WhatsApp do pedido"
                         >
-                          <MessageCircle className="w-3 h-3" />
-                          WhatsApp
+                          <MessageCircle className="w-3.5 h-3.5" />
                         </button>
                         <button
                           onClick={() => onVisualizarComanda(pedido)}
@@ -507,11 +665,10 @@ export const DespachoKanban: React.FC<Props> = ({
                         )}
                         <button
                           onClick={() => abrirWhatsApp(pedido.cliente.telefone, gerarMensagemWhatsApp(pedido, 'ROTA'))}
-                          className="flex items-center gap-1 px-1.5 py-0.5 rounded bg-emerald-50 hover:bg-emerald-100 text-emerald-700 font-bold text-[11px] border border-emerald-300 transition-colors"
-                          title="Avisar cliente via WhatsApp que o pedido saiu para entrega"
+                          className="inline-flex items-center justify-center w-7 h-7 rounded text-emerald-800 hover:bg-emerald-100"
+                          title="WhatsApp: pedido saiu para entrega"
                         >
-                          <MessageCircle className="w-3 h-3 text-emerald-600" />
-                          <span>Avisar Saída</span>
+                          <MessageCircle className="w-3.5 h-3.5" />
                         </button>
                         <button
                           onClick={() => onVisualizarComanda(pedido)}
@@ -641,11 +798,10 @@ export const DespachoKanban: React.FC<Props> = ({
                     <div className="flex items-center gap-1.5 flex-wrap">
                       <button
                         onClick={() => abrirWhatsApp(pedido.cliente.telefone, gerarMensagemWhatsApp(pedido, 'CONCLUIDO'))}
-                        className="flex items-center gap-1 px-1.5 py-0.5 rounded text-emerald-700 hover:bg-emerald-100 font-bold text-[10px] transition-colors cursor-pointer"
-                        title="Enviar comprovante e agradecimento pós-venda via WhatsApp ao cliente"
+                        className="inline-flex items-center justify-center w-7 h-7 rounded text-emerald-800 hover:bg-emerald-100 cursor-pointer"
+                        title="WhatsApp: pedido entregue"
                       >
-                        <MessageCircle className="w-3 h-3 text-emerald-600" />
-                        <span>Agradecer</span>
+                        <MessageCircle className="w-3.5 h-3.5" />
                       </button>
                       <button
                         type="button"

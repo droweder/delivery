@@ -1,5 +1,5 @@
-import React, { useState, useRef } from 'react';
-import { Colaborador, Usuario } from '../types';
+import React, { useState, useRef, useEffect } from 'react';
+import { Colaborador, Role, Usuario } from '../types';
 import {
   Users,
   UserPlus,
@@ -24,13 +24,30 @@ import {
   AlertCircle,
 } from 'lucide-react';
 import { TopBarActions } from './TopBarPortal';
+import { useFeedback } from './FeedbackSystem';
 
 interface Props {
   colaboradores: Colaborador[];
   usuarios: Usuario[];
   buscaExterno?: string;
   onSaveColaborador: (colab: Partial<Colaborador>) => Promise<void>;
-  onDeleteColaborador: (id: string) => Promise<void>;
+  onDeleteColaborador: (id: string, excluirUsuario?: boolean) => Promise<void>;
+}
+
+function formatarDataPtBr(val?: string): string {
+  if (!val) return '—';
+  const raw = String(val).trim();
+  if (!raw) return '—';
+  // YYYY-MM-DD ou YYYY-MM-DDTHH:mm...
+  const isoMatch = raw.match(/^(\d{4})-(\d{2})-(\d{2})/);
+  if (isoMatch) {
+    return `${isoMatch[3]}/${isoMatch[2]}/${isoMatch[1]}`;
+  }
+  // Já está em DD/MM/YYYY
+  if (/^\d{2}\/\d{2}\/\d{4}$/.test(raw)) return raw;
+  const d = new Date(raw);
+  if (Number.isNaN(d.getTime())) return raw;
+  return d.toLocaleDateString('pt-BR');
 }
 
 export const GestaoColaboradores: React.FC<Props> = ({
@@ -40,12 +57,21 @@ export const GestaoColaboradores: React.FC<Props> = ({
   onSaveColaborador,
   onDeleteColaborador,
 }) => {
+  const { toast, confirmDialog, priorityAlert } = useFeedback();
   const [busca, setBusca] = useState('');
   const [filtroStatus, setFiltroStatus] = useState<string>('TODOS');
   const [filtroCargo, setFiltroCargo] = useState<string>('TODOS');
   const [isModalOpen, setIsModalOpen] = useState(false);
   const [colabEditando, setColabEditando] = useState<Colaborador | null>(null);
   const [loading, setLoading] = useState(false);
+  const [rolesDisponiveis, setRolesDisponiveis] = useState<Role[]>([]);
+
+  useEffect(() => {
+    fetch('/api/roles')
+      .then((r) => (r.ok ? r.json() : []))
+      .then((data) => setRolesDisponiveis(Array.isArray(data) ? data.filter((r: Role) => r.isActive) : []))
+      .catch(() => {});
+  }, [isModalOpen]);
 
   // OCR State
   const [ocrLoading, setOcrLoading] = useState(false);
@@ -67,6 +93,7 @@ export const GestaoColaboradores: React.FC<Props> = ({
   const [cidade, setCidade] = useState('');
   const [dataNascimento, setDataNascimento] = useState('');
   const [dataAdmissao, setDataAdmissao] = useState('');
+  const [dataDemissao, setDataDemissao] = useState('');
   const [cargo, setCargo] = useState('Entregador de Rota');
   const [usuarioIdVinculado, setUsuarioIdVinculado] = useState('');
   const [status, setStatus] = useState<'ATIVO' | 'INATIVO' | 'AFASTADO'>('ATIVO');
@@ -87,6 +114,7 @@ export const GestaoColaboradores: React.FC<Props> = ({
     setCidade('');
     setDataNascimento('');
     setDataAdmissao(new Date().toISOString().split('T')[0]);
+    setDataDemissao('');
     setCargo('Entregador de Rota');
     setUsuarioIdVinculado('');
     setStatus('ATIVO');
@@ -166,6 +194,7 @@ export const GestaoColaboradores: React.FC<Props> = ({
     setCidade(c.cidade || '');
     setDataNascimento(c.dataNascimento || '');
     setDataAdmissao(c.dataAdmissao || '');
+    setDataDemissao(c.dataDemissao || '');
     setCargo(c.cargo || 'Entregador de Rota');
     setUsuarioIdVinculado(c.usuarioIdVinculado || '');
     setStatus(c.status);
@@ -176,7 +205,7 @@ export const GestaoColaboradores: React.FC<Props> = ({
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!nome.trim() || !telefone.trim()) {
-      alert('Nome e Telefone são obrigatórios!');
+      toast.aviso('Nome e Telefone são obrigatórios!');
       return;
     }
 
@@ -197,26 +226,62 @@ export const GestaoColaboradores: React.FC<Props> = ({
         cidade: cidade.trim(),
         dataNascimento,
         dataAdmissao,
+        dataDemissao,
         cargo,
         usuarioIdVinculado,
         status,
         observacoes: observacoes.trim(),
       });
+      toast.sucesso('Colaborador salvo com sucesso!');
       setIsModalOpen(false);
     } catch (err: any) {
-      alert('Erro ao salvar colaborador: ' + (err.message || err));
+      await priorityAlert({
+        titulo: 'Erro ao Salvar Colaborador',
+        mensagem: err.message || String(err),
+        nivel: 'critico',
+      });
     } finally {
       setLoading(false);
     }
   };
 
   const handleExcluir = async (c: Colaborador) => {
-    if (confirm(`Tem certeza que deseja excluir o cadastro do colaborador ${c.nome}?`)) {
-      try {
-        await onDeleteColaborador(c.id);
-      } catch (err: any) {
-        alert('Erro ao excluir colaborador: ' + err.message);
-      }
+    const confirmado = await confirmDialog({
+      titulo: 'Excluir Colaborador?',
+      mensagem: `Tem certeza que deseja excluir o cadastro do colaborador ${c.nome}?`,
+      textoConfirmar: 'Excluir',
+      variante: 'perigo',
+    });
+    if (!confirmado) return;
+
+    let excluirUsuarioVinculado = false;
+    const usuarioVinculado = c.usuarioIdVinculado
+      ? usuarios.find((u) => u.id === c.usuarioIdVinculado)
+      : undefined;
+
+    if (usuarioVinculado) {
+      excluirUsuarioVinculado = await confirmDialog({
+        titulo: 'Excluir Usuário Vinculado?',
+        mensagem: `O colaborador ${c.nome} está vinculado ao usuário "${usuarioVinculado.nome}" (@${usuarioVinculado.login}). Deseja excluir também o usuário de acesso ao sistema?`,
+        textoConfirmar: 'Sim, excluir usuário também',
+        textoCancelar: 'Não, manter usuário',
+        variante: 'aviso',
+      });
+    }
+
+    try {
+      await onDeleteColaborador(c.id, excluirUsuarioVinculado);
+      toast.sucesso(
+        excluirUsuarioVinculado
+          ? `Colaborador ${c.nome} e usuário vinculado excluídos.`
+          : `Colaborador ${c.nome} excluído.`
+      );
+    } catch (err: any) {
+      await priorityAlert({
+        titulo: 'Erro ao Excluir Colaborador',
+        mensagem: err.message || String(err),
+        nivel: 'critico',
+      });
     }
   };
 
@@ -247,21 +312,6 @@ export const GestaoColaboradores: React.FC<Props> = ({
 
       {/* Ações Contextuais no TopBar */}
       <TopBarActions>
-        <button
-          type="button"
-          disabled={ocrLoading}
-          onClick={() => fileInputRef.current?.click()}
-          className="px-3 py-1.5 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white font-bold text-xs shadow-xs transition-all flex items-center gap-1.5 active:scale-95 shrink-0 cursor-pointer disabled:opacity-50"
-          title="Importação automática de CNH/RG do colaborador via IA"
-        >
-          {ocrLoading ? (
-            <Loader2 className="w-3.5 h-3.5 animate-spin" />
-          ) : (
-            <Sparkles className="w-3.5 h-3.5" />
-          )}
-          <span className="hidden sm:inline">{ocrLoading ? 'Lendo...' : 'Importar CNH/RG'}</span>
-        </button>
-
         <button
           onClick={abrirModalNovo}
           className="px-3 py-1.5 bg-blue-600 hover:bg-blue-500 text-white text-xs font-bold rounded-xl shadow-xs transition-all flex items-center gap-1.5 active:scale-95 shrink-0 cursor-pointer"
@@ -332,6 +382,7 @@ export const GestaoColaboradores: React.FC<Props> = ({
                   <th className="py-2 px-3">Documentos (CPF / CNH)</th>
                   <th className="py-2 px-3">Usuário App Vinculado</th>
                   <th className="py-2 px-3 text-center">Admissão</th>
+                  <th className="py-2 px-3 text-center">Demissão</th>
                   <th className="py-2 px-3 text-right">Ações</th>
                 </tr>
               </thead>
@@ -401,9 +452,14 @@ export const GestaoColaboradores: React.FC<Props> = ({
                           <span className="text-slate-400 text-[11px]">—</span>
                         )}
                       </td>
-                      <td className="py-1.5 px-3 text-center">
-                        <span className="text-slate-500 dark:text-slate-400 text-xs">
-                          {c.dataAdmissao || '—'}
+                      <td className="py-1.5 px-3 text-center whitespace-nowrap">
+                        <span className="text-slate-600 dark:text-slate-300 text-xs">
+                          {formatarDataPtBr(c.dataAdmissao)}
+                        </span>
+                      </td>
+                      <td className="py-1.5 px-3 text-center whitespace-nowrap">
+                        <span className={`text-xs ${c.dataDemissao ? 'text-rose-600 dark:text-rose-400 font-semibold' : 'text-slate-400'}`}>
+                          {formatarDataPtBr(c.dataDemissao)}
                         </span>
                       </td>
                       <td className="py-1.5 px-3 text-right">
@@ -441,285 +497,345 @@ export const GestaoColaboradores: React.FC<Props> = ({
 
       {/* Modal Cadastro / Edição Colaborador */}
       {isModalOpen && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-900/60 backdrop-blur-sm animate-fade-in">
-          <div className="bg-[#eaecf0] dark:bg-slate-900 rounded-2xl shadow-xl w-full max-w-2xl max-h-[90vh] overflow-y-auto border border-slate-200 dark:border-slate-700">
-            <div className="flex items-center justify-between p-5 border-b border-slate-200 dark:border-slate-700 bg-slate-50/50 dark:bg-slate-900/50 sticky top-0 bg-white/90 dark:bg-slate-800/90 backdrop-blur z-10">
-              <h3 className="text-lg font-bold text-slate-900 dark:text-white flex items-center gap-2">
-                <Users className="w-5 h-5 text-blue-600" />
-                {colabEditando ? 'Editar Colaborador' : 'Novo Colaborador'}
-              </h3>
+        <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-950/60 backdrop-blur-xs animate-fade-in">
+          <div className="bg-white dark:bg-slate-900 rounded-2xl shadow-2xl w-full max-w-2xl max-h-[90vh] flex flex-col overflow-hidden border border-slate-200 dark:border-slate-800">
+            <div className="flex items-center justify-between px-5 py-3.5 border-b border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-800/40">
+              <div className="flex items-center gap-3">
+                <div className="w-9 h-9 rounded-xl bg-blue-600/10 text-blue-600 dark:text-blue-400 flex items-center justify-center shrink-0">
+                  <Users className="w-5 h-5" />
+                </div>
+                <div>
+                  <h3 className="text-base font-bold text-slate-900 dark:text-white leading-tight">
+                    {colabEditando ? 'Editar Colaborador' : 'Novo Colaborador'}
+                  </h3>
+                  <p className="text-[11px] text-slate-500 dark:text-slate-400">
+                    Dados cadastrais de RH, cargo padrão, vínculo de acesso e habilitação
+                  </p>
+                </div>
+              </div>
               <button
+                type="button"
                 onClick={() => setIsModalOpen(false)}
-                className="p-1 rounded-lg text-slate-400 hover:text-slate-600 dark:hover:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-700 transition-colors"
+                className="p-1.5 rounded-lg text-slate-400 hover:text-slate-600 dark:hover:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 transition-colors cursor-pointer"
               >
                 <X className="w-5 h-5" />
               </button>
             </div>
 
-            <form onSubmit={handleSubmit} className="p-6 space-y-5">
-              {/* OCR Document Import Banner inside Modal */}
-              <div className="bg-slate-50 dark:bg-slate-900/80 border border-dashed border-blue-300 dark:border-blue-700 rounded-xl p-3.5 flex items-center justify-between gap-3">
-                <div className="flex items-center gap-2.5">
-                  <div className="p-2 bg-blue-100 dark:bg-blue-900/50 text-blue-600 dark:text-blue-400 rounded-lg">
-                    <Sparkles className="w-4 h-4" />
-                  </div>
-                  <div>
-                    <h4 className="text-xs font-bold text-slate-800 dark:text-slate-200">Importar Documento Pessoal (CNH/RG/CPF)</h4>
-                    <p className="text-[11px] text-slate-500 dark:text-slate-400">
-                      Envie foto ou PDF da CNH/RG para preencher Nome, CPF, CNH, Categoria e Validade automaticamente com IA.
-                    </p>
-                  </div>
-                </div>
-
-                <button
-                  type="button"
-                  disabled={ocrLoading}
-                  onClick={() => fileInputRef.current?.click()}
-                  className="px-3 py-1.5 bg-blue-600 hover:bg-blue-700 text-white text-xs font-semibold rounded-lg shadow-sm transition-all shrink-0 flex items-center gap-1.5"
-                >
-                  {ocrLoading ? (
-                    <>
-                      <Loader2 className="w-3.5 h-3.5 animate-spin" />
-                      Lendo...
-                    </>
-                  ) : (
-                    <>
-                      <Upload className="w-3.5 h-3.5" />
-                      Enviar Foto/PDF
-                    </>
-                  )}
-                </button>
-              </div>
-
-              {ocrSuccessMsg && (
-                <div className="p-3 bg-emerald-50 dark:bg-emerald-950/50 border border-emerald-200 dark:border-emerald-800 text-emerald-800 dark:text-emerald-300 rounded-xl text-xs flex items-center gap-2">
-                  <CheckCircle2 className="w-4 h-4 shrink-0" />
-                  <span>{ocrSuccessMsg}</span>
-                </div>
-              )}
-
-              {ocrErrorMsg && (
-                <div className="p-3 bg-rose-50 dark:bg-rose-950/50 border border-rose-200 dark:border-rose-800 text-rose-800 dark:text-rose-300 rounded-xl text-xs flex items-center gap-2">
-                  <AlertCircle className="w-4 h-4 shrink-0" />
-                  <span>{ocrErrorMsg}</span>
-                </div>
-              )}
-
-              {/* Seção 1: Dados Pessoais */}
-              <div>
-                <h4 className="text-xs font-bold uppercase tracking-wider text-blue-600 dark:text-blue-400 mb-3 flex items-center gap-1.5">
-                  <Info className="w-4 h-4" />
-                  Dados Pessoais & Contato
-                </h4>
-
-                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-                  <div className="sm:col-span-2">
-                    <label className="block text-xs font-semibold text-slate-700 dark:text-slate-300 mb-1">
-                      Nome Completo *
-                    </label>
-                    <input
-                      type="text"
-                      required
-                      placeholder="Ex: Marcos Vinicius da Silva"
-                      value={nome}
-                      onChange={(e) => setNome(e.target.value)}
-                      className="w-full px-3 py-2 bg-slate-50 dark:bg-slate-900 border border-slate-300 dark:border-slate-600 rounded-lg text-sm text-slate-900 dark:text-white focus:ring-2 focus:ring-blue-500"
-                    />
+            <form onSubmit={handleSubmit} className="flex flex-col flex-1 overflow-hidden">
+              <div className="p-5 space-y-4 overflow-y-auto flex-1">
+                {/* OCR Document Import Banner */}
+                <div className="bg-blue-50/60 dark:bg-blue-950/20 border border-dashed border-blue-300 dark:border-blue-800 rounded-xl p-3 flex items-center justify-between gap-3">
+                  <div className="flex items-center gap-2.5">
+                    <div className="p-2 bg-blue-100 dark:bg-blue-900/50 text-blue-600 dark:text-blue-400 rounded-lg shrink-0">
+                      <Sparkles className="w-4 h-4" />
+                    </div>
+                    <div>
+                      <h4 className="text-xs font-bold text-slate-800 dark:text-slate-200">
+                        Importar Documento Pessoal (CNH/RG/CPF)
+                      </h4>
+                      <p className="text-[11px] text-slate-500 dark:text-slate-400">
+                        Envie foto ou PDF para preencher Nome, CPF, CNH, Categoria e Validade com IA.
+                      </p>
+                    </div>
                   </div>
 
-                  <div>
-                    <label className="block text-xs font-semibold text-slate-700 dark:text-slate-300 mb-1">
-                      Telefone / WhatsApp *
-                    </label>
-                    <input
-                      type="text"
-                      required
-                      placeholder="(11) 99999-9999"
-                      value={telefone}
-                      onChange={(e) => setTelefone(e.target.value)}
-                      className="w-full px-3 py-2 bg-slate-50 dark:bg-slate-900 border border-slate-300 dark:border-slate-600 rounded-lg text-sm text-slate-900 dark:text-white focus:ring-2 focus:ring-blue-500"
-                    />
-                  </div>
-
-                  <div>
-                    <label className="block text-xs font-semibold text-slate-700 dark:text-slate-300 mb-1">
-                      E-mail
-                    </label>
-                    <input
-                      type="email"
-                      placeholder="colaborador@email.com"
-                      value={email}
-                      onChange={(e) => setEmail(e.target.value)}
-                      className="w-full px-3 py-2 bg-slate-50 dark:bg-slate-900 border border-slate-300 dark:border-slate-600 rounded-lg text-sm text-slate-900 dark:text-white focus:ring-2 focus:ring-blue-500"
-                    />
-                  </div>
-
-                  <div>
-                    <label className="block text-xs font-semibold text-slate-700 dark:text-slate-300 mb-1">
-                      CPF
-                    </label>
-                    <input
-                      type="text"
-                      placeholder="000.000.000-00"
-                      value={cpf}
-                      onChange={(e) => setCpf(e.target.value)}
-                      className="w-full px-3 py-2 bg-slate-50 dark:bg-slate-900 border border-slate-300 dark:border-slate-600 rounded-lg text-sm text-slate-900 dark:text-white font-mono focus:ring-2 focus:ring-blue-500"
-                    />
-                  </div>
-
-                  <div>
-                    <label className="block text-xs font-semibold text-slate-700 dark:text-slate-300 mb-1">
-                      RG
-                    </label>
-                    <input
-                      type="text"
-                      placeholder="00.000.000-0"
-                      value={rg}
-                      onChange={(e) => setRg(e.target.value)}
-                      className="w-full px-3 py-2 bg-slate-50 dark:bg-slate-900 border border-slate-300 dark:border-slate-600 rounded-lg text-sm text-slate-900 dark:text-white font-mono focus:ring-2 focus:ring-blue-500"
-                    />
-                  </div>
-                </div>
-              </div>
-
-              {/* Seção 2: Documentos CNH e Admissão */}
-              <div className="pt-2 border-t border-slate-200 dark:border-slate-700">
-                <h4 className="text-xs font-bold uppercase tracking-wider text-blue-600 dark:text-blue-400 mb-3 flex items-center gap-1.5">
-                  <FileText className="w-4 h-4" />
-                  Habilitação (CNH) e Cargo
-                </h4>
-
-                <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
-                  <div>
-                    <label className="block text-xs font-semibold text-slate-700 dark:text-slate-300 mb-1">
-                      Cargo / Função
-                    </label>
-                    <input
-                      type="text"
-                      placeholder="Ex: Entregador de Rota"
-                      value={cargo}
-                      onChange={(e) => setCargo(e.target.value)}
-                      className="w-full px-3 py-2 bg-slate-50 dark:bg-slate-900 border border-slate-300 dark:border-slate-600 rounded-lg text-sm text-slate-900 dark:text-white focus:ring-2 focus:ring-blue-500"
-                    />
-                  </div>
-
-                  <div>
-                    <label className="block text-xs font-semibold text-slate-700 dark:text-slate-300 mb-1">
-                      Número da CNH
-                    </label>
-                    <input
-                      type="text"
-                      placeholder="00000000000"
-                      value={cnh}
-                      onChange={(e) => setCnh(e.target.value)}
-                      className="w-full px-3 py-2 bg-slate-50 dark:bg-slate-900 border border-slate-300 dark:border-slate-600 rounded-lg text-sm text-slate-900 dark:text-white font-mono focus:ring-2 focus:ring-blue-500"
-                    />
-                  </div>
-
-                  <div>
-                    <label className="block text-xs font-semibold text-slate-700 dark:text-slate-300 mb-1">
-                      Categoria CNH
-                    </label>
-                    <select
-                      value={categoriaCnh}
-                      onChange={(e) => setCategoriaCnh(e.target.value)}
-                      className="w-full px-3 py-2 bg-slate-50 dark:bg-slate-900 border border-slate-300 dark:border-slate-600 rounded-lg text-sm text-slate-900 dark:text-white focus:ring-2 focus:ring-blue-500"
-                    >
-                      <option value="A">A (Moto)</option>
-                      <option value="B">B (Carro)</option>
-                      <option value="AB">AB (Moto e Carro)</option>
-                      <option value="C">C (Caminhão)</option>
-                      <option value="D">D (Passageiros)</option>
-                    </select>
-                  </div>
-
-                  <div>
-                    <label className="block text-xs font-semibold text-slate-700 dark:text-slate-300 mb-1">
-                      Validade da CNH
-                    </label>
-                    <input
-                      type="date"
-                      value={validadeCnh}
-                      onChange={(e) => setValidadeCnh(e.target.value)}
-                      className="w-full px-3 py-2 bg-slate-50 dark:bg-slate-900 border border-slate-300 dark:border-slate-600 rounded-lg text-sm text-slate-900 dark:text-white focus:ring-2 focus:ring-blue-500"
-                    />
-                  </div>
-
-                  <div>
-                    <label className="block text-xs font-semibold text-slate-700 dark:text-slate-300 mb-1">
-                      Data de Admissão
-                    </label>
-                    <input
-                      type="date"
-                      value={dataAdmissao}
-                      onChange={(e) => setDataAdmissao(e.target.value)}
-                      className="w-full px-3 py-2 bg-slate-50 dark:bg-slate-900 border border-slate-300 dark:border-slate-600 rounded-lg text-sm text-slate-900 dark:text-white focus:ring-2 focus:ring-blue-500"
-                    />
-                  </div>
-
-                  <div>
-                    <label className="block text-xs font-semibold text-slate-700 dark:text-slate-300 mb-1">
-                      Usuário do Sistema
-                    </label>
-                    <select
-                      value={usuarioIdVinculado}
-                      onChange={(e) => setUsuarioIdVinculado(e.target.value)}
-                      className="w-full px-3 py-2 bg-slate-50 dark:bg-slate-900 border border-slate-300 dark:border-slate-600 rounded-lg text-sm text-slate-900 dark:text-white focus:ring-2 focus:ring-blue-500"
-                    >
-                      <option value="">Nenhum (Sem acesso)</option>
-                      {usuarios.map((u) => (
-                        <option key={u.id} value={u.id}>
-                          {u.nome} ({u.login})
-                        </option>
-                      ))}
-                    </select>
-                  </div>
-                </div>
-              </div>
-
-              {/* Seção 3: Status e Observações */}
-              <div className="pt-2 border-t border-slate-200 dark:border-slate-700 grid grid-cols-1 sm:grid-cols-3 gap-3">
-                <div>
-                  <label className="block text-xs font-semibold text-slate-700 dark:text-slate-300 mb-1">
-                    Status
-                  </label>
-                  <select
-                    value={status}
-                    onChange={(e) => setStatus(e.target.value as any)}
-                    className="w-full px-3 py-2 bg-slate-50 dark:bg-slate-900 border border-slate-300 dark:border-slate-600 rounded-lg text-sm text-slate-900 dark:text-white focus:ring-2 focus:ring-blue-500"
+                  <button
+                    type="button"
+                    disabled={ocrLoading}
+                    onClick={() => fileInputRef.current?.click()}
+                    className="px-3 py-1.5 bg-blue-600 hover:bg-blue-700 text-white text-xs font-semibold rounded-lg shadow-xs transition-all shrink-0 flex items-center gap-1.5 cursor-pointer"
                   >
-                    <option value="ATIVO">Ativo</option>
-                    <option value="INATIVO">Inativo</option>
-                    <option value="AFASTADO">Afastado</option>
-                  </select>
+                    {ocrLoading ? (
+                      <>
+                        <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                        Lendo...
+                      </>
+                    ) : (
+                      <>
+                        <Upload className="w-3.5 h-3.5" />
+                        Enviar Foto/PDF
+                      </>
+                    )}
+                  </button>
                 </div>
 
-                <div className="sm:col-span-2">
-                  <label className="block text-xs font-semibold text-slate-700 dark:text-slate-300 mb-1">
-                    Observações
+                {ocrSuccessMsg && (
+                  <div className="p-2.5 bg-emerald-50 dark:bg-emerald-950/50 border border-emerald-200 dark:border-emerald-800 text-emerald-800 dark:text-emerald-300 rounded-xl text-xs flex items-center gap-2">
+                    <CheckCircle2 className="w-4 h-4 shrink-0" />
+                    <span>{ocrSuccessMsg}</span>
+                  </div>
+                )}
+
+                {ocrErrorMsg && (
+                  <div className="p-2.5 bg-rose-50 dark:bg-rose-950/50 border border-rose-200 dark:border-rose-800 text-rose-800 dark:text-rose-300 rounded-xl text-xs flex items-center gap-2">
+                    <AlertCircle className="w-4 h-4 shrink-0" />
+                    <span>{ocrErrorMsg}</span>
+                  </div>
+                )}
+
+                {/* Seção 1: Dados Pessoais & Contato */}
+                <div className="p-3.5 rounded-xl bg-slate-50/70 dark:bg-slate-800/30 border border-slate-200/80 dark:border-slate-800 space-y-3">
+                  <h4 className="text-[11px] font-bold uppercase tracking-wider text-blue-600 dark:text-blue-400 flex items-center gap-1.5">
+                    <Info className="w-3.5 h-3.5" />
+                    Dados Pessoais & Contato
+                  </h4>
+
+                  <div className="grid grid-cols-1 sm:grid-cols-12 gap-3">
+                    <div className="sm:col-span-8">
+                      <label className="block text-[11px] font-semibold text-slate-700 dark:text-slate-300 mb-1">
+                        Nome Completo *
+                      </label>
+                      <input
+                        type="text"
+                        required
+                        placeholder="Ex: Marcos Vinicius da Silva"
+                        value={nome}
+                        onChange={(e) => setNome(e.target.value)}
+                        className="w-full px-3 py-1.5 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 rounded-lg text-xs font-medium text-slate-900 dark:text-white focus:outline-none focus:ring-2 focus:ring-blue-500"
+                      />
+                    </div>
+
+                    <div className="sm:col-span-4">
+                      <label className="block text-[11px] font-semibold text-slate-700 dark:text-slate-300 mb-1">
+                        Status RH
+                      </label>
+                      <select
+                        value={status}
+                        onChange={(e) => setStatus(e.target.value as any)}
+                        className="w-full px-3 py-1.5 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 rounded-lg text-xs font-semibold text-slate-900 dark:text-white focus:outline-none focus:ring-2 focus:ring-blue-500"
+                      >
+                        <option value="ATIVO">Ativo</option>
+                        <option value="INATIVO">Inativo</option>
+                        <option value="AFASTADO">Afastado</option>
+                      </select>
+                    </div>
+
+                    <div className="sm:col-span-6">
+                      <label className="block text-[11px] font-semibold text-slate-700 dark:text-slate-300 mb-1">
+                        Telefone / WhatsApp *
+                      </label>
+                      <input
+                        type="text"
+                        required
+                        placeholder="(11) 99999-9999"
+                        value={telefone}
+                        onChange={(e) => setTelefone(e.target.value)}
+                        className="w-full px-3 py-1.5 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 rounded-lg text-xs text-slate-900 dark:text-white focus:outline-none focus:ring-2 focus:ring-blue-500"
+                      />
+                    </div>
+
+                    <div className="sm:col-span-6">
+                      <label className="block text-[11px] font-semibold text-slate-700 dark:text-slate-300 mb-1">
+                        E-mail
+                      </label>
+                      <input
+                        type="email"
+                        placeholder="colaborador@email.com"
+                        value={email}
+                        onChange={(e) => setEmail(e.target.value)}
+                        className="w-full px-3 py-1.5 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 rounded-lg text-xs text-slate-900 dark:text-white focus:outline-none focus:ring-2 focus:ring-blue-500"
+                      />
+                    </div>
+
+                    <div className="sm:col-span-6">
+                      <label className="block text-[11px] font-semibold text-slate-700 dark:text-slate-300 mb-1">
+                        CPF
+                      </label>
+                      <input
+                        type="text"
+                        placeholder="000.000.000-00"
+                        value={cpf}
+                        onChange={(e) => setCpf(e.target.value)}
+                        className="w-full px-3 py-1.5 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 rounded-lg text-xs text-slate-900 dark:text-white font-mono focus:outline-none focus:ring-2 focus:ring-blue-500"
+                      />
+                    </div>
+
+                    <div className="sm:col-span-6">
+                      <label className="block text-[11px] font-semibold text-slate-700 dark:text-slate-300 mb-1">
+                        RG
+                      </label>
+                      <input
+                        type="text"
+                        placeholder="00.000.000-0"
+                        value={rg}
+                        onChange={(e) => setRg(e.target.value)}
+                        className="w-full px-3 py-1.5 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 rounded-lg text-xs text-slate-900 dark:text-white font-mono focus:outline-none focus:ring-2 focus:ring-blue-500"
+                      />
+                    </div>
+                  </div>
+                </div>
+
+                {/* Seção 2: Cargo, Acesso & Admissão */}
+                <div className="p-3.5 rounded-xl bg-slate-50/70 dark:bg-slate-800/30 border border-slate-200/80 dark:border-slate-800 space-y-3">
+                  <h4 className="text-[11px] font-bold uppercase tracking-wider text-blue-600 dark:text-blue-400 flex items-center gap-1.5">
+                    <ShieldCheck className="w-3.5 h-3.5" />
+                    Cargo, Acesso & Admissão
+                  </h4>
+
+                  <div className="grid grid-cols-1 sm:grid-cols-12 gap-3">
+                    <div className="sm:col-span-6">
+                      <label className="block text-[11px] font-semibold text-slate-700 dark:text-slate-300 mb-1">
+                        Cargo / Função Padrão
+                      </label>
+                      {rolesDisponiveis.length > 0 ? (
+                        <select
+                          value={rolesDisponiveis.some((r) => r.name === cargo) ? cargo : '__CUSTOM__'}
+                          onChange={(e) => {
+                            if (e.target.value !== '__CUSTOM__') {
+                              setCargo(e.target.value);
+                            }
+                          }}
+                          className="w-full px-3 py-1.5 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 rounded-lg text-xs font-medium text-slate-900 dark:text-white focus:outline-none focus:ring-2 focus:ring-blue-500"
+                        >
+                          {rolesDisponiveis.map((r) => {
+                            const ocupadas = r.vagasOcupadas ?? 0;
+                            const total = r.quantidadeVagas || 1;
+                            const disp = Math.max(0, total - ocupadas);
+                            return (
+                              <option key={r.id} value={r.name}>
+                                {r.name} ({r.department || 'Geral'}) — {disp > 0 ? `${disp} vaga(s) livre(s)` : 'Lotado'} [{ocupadas}/{total}]
+                              </option>
+                            );
+                          })}
+                          {!rolesDisponiveis.some((r) => r.name === cargo) && cargo && (
+                            <option value="__CUSTOM__">{cargo} (Personalizado)</option>
+                          )}
+                        </select>
+                      ) : (
+                        <input
+                          type="text"
+                          placeholder="Ex: Entregador de Rota"
+                          value={cargo}
+                          onChange={(e) => setCargo(e.target.value)}
+                          className="w-full px-3 py-1.5 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 rounded-lg text-xs text-slate-900 dark:text-white focus:outline-none focus:ring-2 focus:ring-blue-500"
+                        />
+                      )}
+                    </div>
+
+                    <div className="sm:col-span-3">
+                      <label className="block text-[11px] font-semibold text-slate-700 dark:text-slate-300 mb-1">
+                        Data de Admissão
+                      </label>
+                      <input
+                        type="date"
+                        value={dataAdmissao}
+                        onChange={(e) => setDataAdmissao(e.target.value)}
+                        className="w-full px-3 py-1.5 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 rounded-lg text-xs text-slate-900 dark:text-white focus:outline-none focus:ring-2 focus:ring-blue-500"
+                      />
+                    </div>
+
+                    <div className="sm:col-span-3">
+                      <label className="block text-[11px] font-semibold text-slate-700 dark:text-slate-300 mb-1">
+                        Data de Demissão
+                      </label>
+                      <input
+                        type="date"
+                        value={dataDemissao}
+                        onChange={(e) => setDataDemissao(e.target.value)}
+                        className="w-full px-3 py-1.5 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 rounded-lg text-xs text-slate-900 dark:text-white focus:outline-none focus:ring-2 focus:ring-blue-500"
+                      />
+                    </div>
+
+                    <div className="sm:col-span-12">
+                      <label className="block text-[11px] font-semibold text-slate-700 dark:text-slate-300 mb-1">
+                        Usuário do Sistema Vinculado
+                      </label>
+                      <select
+                        value={usuarioIdVinculado}
+                        onChange={(e) => setUsuarioIdVinculado(e.target.value)}
+                        className="w-full px-3 py-1.5 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 rounded-lg text-xs text-slate-900 dark:text-white focus:outline-none focus:ring-2 focus:ring-blue-500"
+                      >
+                        <option value="">Nenhum (Sem acesso ao sistema)</option>
+                        {usuarios.map((u) => (
+                          <option key={u.id} value={u.id}>
+                            {u.nome} — @{u.login} ({u.ativo ? 'Ativo' : 'Inativo'})
+                          </option>
+                        ))}
+                      </select>
+                    </div>
+                  </div>
+                </div>
+
+                {/* Seção 3: Habilitação (CNH) */}
+                <div className="p-3.5 rounded-xl bg-slate-50/70 dark:bg-slate-800/30 border border-slate-200/80 dark:border-slate-800 space-y-3">
+                  <h4 className="text-[11px] font-bold uppercase tracking-wider text-blue-600 dark:text-blue-400 flex items-center gap-1.5">
+                    <FileText className="w-3.5 h-3.5" />
+                    Habilitação (CNH)
+                  </h4>
+
+                  <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+                    <div>
+                      <label className="block text-[11px] font-semibold text-slate-700 dark:text-slate-300 mb-1">
+                        Número da CNH
+                      </label>
+                      <input
+                        type="text"
+                        placeholder="00000000000"
+                        value={cnh}
+                        onChange={(e) => setCnh(e.target.value)}
+                        className="w-full px-3 py-1.5 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 rounded-lg text-xs text-slate-900 dark:text-white font-mono focus:outline-none focus:ring-2 focus:ring-blue-500"
+                      />
+                    </div>
+
+                    <div>
+                      <label className="block text-[11px] font-semibold text-slate-700 dark:text-slate-300 mb-1">
+                        Categoria CNH
+                      </label>
+                      <select
+                        value={categoriaCnh}
+                        onChange={(e) => setCategoriaCnh(e.target.value)}
+                        className="w-full px-3 py-1.5 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 rounded-lg text-xs text-slate-900 dark:text-white focus:outline-none focus:ring-2 focus:ring-blue-500"
+                      >
+                        <option value="A">A (Moto)</option>
+                        <option value="B">B (Carro)</option>
+                        <option value="AB">AB (Moto e Carro)</option>
+                        <option value="C">C (Caminhão)</option>
+                        <option value="D">D (Passageiros)</option>
+                      </select>
+                    </div>
+
+                    <div>
+                      <label className="block text-[11px] font-semibold text-slate-700 dark:text-slate-300 mb-1">
+                        Validade da CNH
+                      </label>
+                      <input
+                        type="date"
+                        value={validadeCnh}
+                        onChange={(e) => setValidadeCnh(e.target.value)}
+                        className="w-full px-3 py-1.5 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 rounded-lg text-xs text-slate-900 dark:text-white focus:outline-none focus:ring-2 focus:ring-blue-500"
+                      />
+                    </div>
+                  </div>
+                </div>
+
+                {/* Observações */}
+                <div>
+                  <label className="block text-[11px] font-semibold text-slate-700 dark:text-slate-300 mb-1">
+                    Observações Gerais
                   </label>
-                  <input
-                    type="text"
-                    placeholder="Anotações gerais..."
+                  <textarea
+                    rows={2}
+                    placeholder="Anotações gerais sobre o colaborador..."
                     value={observacoes}
                     onChange={(e) => setObservacoes(e.target.value)}
-                    className="w-full px-3 py-2 bg-slate-50 dark:bg-slate-900 border border-slate-300 dark:border-slate-600 rounded-lg text-sm text-slate-900 dark:text-white focus:ring-2 focus:ring-blue-500"
+                    className="w-full px-3 py-1.5 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 rounded-lg text-xs text-slate-900 dark:text-white focus:outline-none focus:ring-2 focus:ring-blue-500 resize-none"
                   />
                 </div>
               </div>
 
-              <div className="flex items-center justify-end gap-3 pt-4 border-t border-slate-200 dark:border-slate-700">
+              <div className="flex items-center justify-end gap-2.5 px-5 py-3.5 border-t border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-800/40">
                 <button
                   type="button"
                   onClick={() => setIsModalOpen(false)}
-                  className="px-4 py-2 bg-slate-100 dark:bg-slate-700 text-slate-700 dark:text-slate-200 rounded-xl text-sm font-medium hover:bg-slate-200 dark:hover:bg-slate-600 transition-colors"
+                  className="px-4 py-2 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-200 rounded-xl text-xs font-semibold hover:bg-slate-50 dark:hover:bg-slate-800 transition-colors cursor-pointer"
                 >
                   Cancelar
                 </button>
                 <button
                   type="submit"
                   disabled={loading}
-                  className="px-5 py-2 bg-blue-600 hover:bg-blue-700 text-white text-sm font-semibold rounded-xl shadow-sm transition-all"
+                  className="px-5 py-2 bg-blue-600 hover:bg-blue-700 text-white text-xs font-bold rounded-xl shadow-xs transition-all cursor-pointer disabled:opacity-60"
                 >
                   {loading ? 'Salvando...' : colabEditando ? 'Atualizar Colaborador' : 'Salvar Colaborador'}
                 </button>
