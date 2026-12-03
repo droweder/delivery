@@ -163,6 +163,7 @@ CREATE TABLE IF NOT EXISTS delivery.entregadores (
     placa VARCHAR(20) NOT NULL,
     capacidade_p13 INT NOT NULL DEFAULT 10,
     capacidade_p20l INT NOT NULL DEFAULT 10,
+    capacidade_p45 INT DEFAULT 4,
     ativo BOOLEAN NOT NULL DEFAULT TRUE,
     lat NUMERIC(10,7),
     lng NUMERIC(10,7),

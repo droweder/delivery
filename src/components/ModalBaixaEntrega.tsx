@@ -1,11 +1,13 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useRef } from 'react';
 import {
   CascoItemRecolhimento,
+  ComprovanteEntrega,
   EstadoCasco,
   FormaPagamento,
   ItemPedido,
   PagamentoItem,
   Pedido,
+  Produto,
   TipoVasilhame,
 } from '../types';
 import { formatarMoeda } from '../lib/thermalPrinter';
@@ -21,13 +23,16 @@ import {
   Minus,
   Trash2,
   X,
-  FileText,
   ShieldAlert,
-  ArrowRight,
   Sparkles,
-  Info,
   MessageCircle,
   MapPin,
+  PenTool,
+  Camera,
+  Copy,
+  QrCode,
+  Check,
+  Eraser,
 } from 'lucide-react';
 import { abrirWhatsApp, gerarMensagemWhatsApp } from '../utils/whatsapp';
 import { useFeedback } from './FeedbackSystem';
@@ -41,19 +46,22 @@ interface Props {
     pagamentosRealizados?: PagamentoItem[];
     valorRecebido: number;
     trocoDevolvido: number;
-    vasilhamesRecolhidos: { P13: number; P20L: number; [key: string]: number };
-    vasilhamesPendentes: { P13: number; P20L: number; [key: string]: number };
+    vasilhamesRecolhidos: { P13: number; P20L: number; P45?: number; [key: string]: number };
+    vasilhamesPendentes: { P13: number; P20L: number; P45?: number; [key: string]: number };
     cascosDetalhados: CascoItemRecolhimento[];
     itensEntregues?: ItemPedido[];
     observacaoEntrega: string;
     totalAjustado?: number;
+    valorCascoCobrado?: number;
     atualizarGpsCliente?: boolean;
     latConfirmacao?: number;
     lngConfirmacao?: number;
+    comprovanteEntrega?: ComprovanteEntrega;
   }) => Promise<void>;
   nomeOperadorOuEntregador?: string;
   isOffline?: boolean;
   coordsGpsAtual?: { lat: number; lng: number } | null;
+  produtos?: Produto[];
 }
 
 const MARCAS_GLP_POPULARES = [
@@ -71,6 +79,20 @@ const VALORES_CASCO_PADRAO: Record<string, number> = {
   P45: 450,
   P20L: 35,
 };
+
+function calcularValorUnitarioCasco(
+  casco: Pick<CascoItemRecolhimento, 'produtoId' | 'tipoVasilhame'>,
+  produtos: Produto[]
+): number {
+  const prod = produtos.find((p) => p.id === casco.produtoId);
+  if (prod) {
+    const diff = Number(prod.precoCompleto || 0) - Number(prod.precoRecarga || 0);
+    if (Number.isFinite(diff) && diff > 0) {
+      return Number(diff.toFixed(2));
+    }
+  }
+  return VALORES_CASCO_PADRAO[casco.tipoVasilhame] || 180;
+}
 
 // Extrai inteligentemente os cascos esperados de qualquer pedido
 export function extrairCascosDoPedido(pedido: Pedido): CascoItemRecolhimento[] {
@@ -101,18 +123,27 @@ export function extrairCascosDoPedido(pedido: Pedido): CascoItemRecolhimento[] {
 
     const exigeCasco =
       it.vasilhamesRecolhidosEsperados > 0 ||
-      (it.tipoVenda === 'RECARGA' && (it.tipoVasilhame !== 'NENHUM' || isGas || isAgua || isBebidaRetornavel));
+      (it.tipoVenda === 'RECARGA' &&
+        (it.tipoVasilhame !== 'NENHUM' || isGas || isAgua || isBebidaRetornavel));
 
     if (exigeCasco) {
       let nomeCasco = 'Casco Retornável';
       let tipoV: TipoVasilhame | string = it.tipoVasilhame || 'OUTRO';
 
-      if (it.tipoVasilhame === 'P13' || nomeLower.includes('13kg') || (isGas && !nomeLower.includes('45'))) {
-        nomeCasco = 'Botijão GLP 13kg (Casco P13)';
-        tipoV = 'P13';
-      } else if (it.tipoVasilhame === 'P45' || nomeLower.includes('45kg') || (isGas && nomeLower.includes('45'))) {
+      if (
+        it.tipoVasilhame === 'P45' ||
+        nomeLower.includes('45kg') ||
+        (isGas && nomeLower.includes('45'))
+      ) {
         nomeCasco = 'Cilindro GLP 45kg (Casco P45)';
         tipoV = 'P45';
+      } else if (
+        it.tipoVasilhame === 'P13' ||
+        nomeLower.includes('13kg') ||
+        (isGas && !nomeLower.includes('45'))
+      ) {
+        nomeCasco = 'Botijão GLP 13kg (Casco P13)';
+        tipoV = 'P13';
       } else if (it.tipoVasilhame === 'P20L' || isAgua || nomeLower.includes('20l')) {
         nomeCasco = 'Galão Mineral 20L (Casco 20L)';
         tipoV = 'P20L';
@@ -129,7 +160,7 @@ export function extrairCascosDoPedido(pedido: Pedido): CascoItemRecolhimento[] {
         tipoVasilhame: tipoV,
         nomeCasco,
         quantidadeEsperada: it.quantidade,
-        quantidadeRecolhida: it.quantidade, // Pré-preenchido por padrão para agilizar a baixa
+        quantidadeRecolhida: it.quantidade,
         quantidadePendente: 0,
         estadoCasco: 'PERFEITO',
         marcaCasco: 'Padrão Base',
@@ -142,44 +173,109 @@ export function extrairCascosDoPedido(pedido: Pedido): CascoItemRecolhimento[] {
   return cascos;
 }
 
+async function comprimirImagemBase64(file: File, maxWidth = 640): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onerror = () => reject(new Error('Falha ao ler imagem'));
+    reader.onload = (ev) => {
+      const img = new Image();
+      img.onerror = () => reject(new Error('Imagem inválida'));
+      img.onload = () => {
+        const scale = img.width > maxWidth ? maxWidth / img.width : 1;
+        const w = Math.max(1, Math.round(img.width * scale));
+        const h = Math.max(1, Math.round(img.height * scale));
+        const canvas = document.createElement('canvas');
+        canvas.width = w;
+        canvas.height = h;
+        const ctx = canvas.getContext('2d');
+        if (!ctx) {
+          resolve(String(ev.target?.result || ''));
+          return;
+        }
+        ctx.drawImage(img, 0, 0, w, h);
+        resolve(canvas.toDataURL('image/jpeg', 0.7));
+      };
+      img.src = String(ev.target?.result || '');
+    };
+    reader.readAsDataURL(file);
+  });
+}
+
 export const ModalBaixaEntrega: React.FC<Props> = ({
   pedido,
   isOpen,
   onClose,
   onConfirmarBaixa,
-  nomeOperadorOuEntregador,
   isOffline = false,
   coordsGpsAtual = null,
+  produtos: produtosProp,
 }) => {
   const { toast, priorityAlert } = useFeedback();
-  if (!isOpen || !pedido) return null;
 
-  // Estados de Pagamento
+  // Todos os Hooks declarados ANTES de qualquer return condicional (Rules of Hooks)
   const [modoMultiploBaixa, setModoMultiploBaixa] = useState(false);
-  const [formaPagtoRealizada, setFormaPagtoRealizada] = useState<FormaPagamento>(
-    pedido.formaPagamentoPrevista || 'DINHEIRO'
-  );
+  const [formaPagtoRealizada, setFormaPagtoRealizada] = useState<FormaPagamento>('DINHEIRO');
   const [pagamentosBaixa, setPagamentosBaixa] = useState<PagamentoItem[]>([]);
-  const [valorRecebido, setValorRecebido] = useState<number>(pedido.trocoPara || pedido.total);
+  const [valorRecebido, setValorRecebido] = useState<number>(0);
   const [obsEntrega, setObsEntrega] = useState('');
   const [salvando, setSalvando] = useState(false);
   const [enviarWhatsApp, setEnviarWhatsApp] = useState(false);
 
-  // Estados de Itens Entregues (Ajuste na Porta) e GPS
+  // Produtos para diferença real de casco (precoCompleto - precoRecarga)
+  const [produtosCatalogo, setProdutosCatalogo] = useState<Produto[]>(produtosProp || []);
+
+  // Itens Entregues (Ajuste na Porta) e GPS
   const [itensEntregues, setItensEntregues] = useState<ItemPedido[]>([]);
   const [atualizarGpsCliente, setAtualizarGpsCliente] = useState(false);
 
-  // Estados de Dinâmica de Cascos
+  // Cascos
   const [cascosLista, setCascosLista] = useState<CascoItemRecolhimento[]>([]);
+
+  // PIX Copia e Cola
+  const [pixCopiaCola, setPixCopiaCola] = useState<string>('');
+  const [pixStatus, setPixStatus] = useState<string>('PENDENTE');
+  const [gerandoPix, setGerandoPix] = useState(false);
+  const [pixCopiado, setPixCopiado] = useState(false);
+
+  // Prova de Entrega (POD)
+  const [recebedorNome, setRecebedorNome] = useState('');
+  const [recebedorDocumento, setRecebedorDocumento] = useState('');
+  const [assinaturaBase64, setAssinaturaBase64] = useState('');
+  const [fotoBase64, setFotoBase64] = useState('');
+  const [podAberto, setPodAberto] = useState(false);
+  const canvasRef = useRef<HTMLCanvasElement | null>(null);
+  const desenhandoRef = useRef(false);
+  const fotoInputRef = useRef<HTMLInputElement | null>(null);
+
+  useEffect(() => {
+    if (produtosProp && produtosProp.length > 0) {
+      setProdutosCatalogo(produtosProp);
+    }
+  }, [produtosProp]);
+
+  useEffect(() => {
+    if (!isOpen || isOffline || (produtosProp && produtosProp.length > 0)) return;
+    let cancelado = false;
+    fetch('/api/produtos')
+      .then((res) => (res.ok ? res.json() : []))
+      .then((data) => {
+        if (!cancelado && Array.isArray(data)) {
+          setProdutosCatalogo(data);
+        }
+      })
+      .catch(() => {});
+    return () => {
+      cancelado = true;
+    };
+  }, [isOpen, isOffline, produtosProp]);
 
   // Inicialização ao abrir modal
   useEffect(() => {
-    if (!pedido) return;
+    if (!isOpen || !pedido) return;
 
     setItensEntregues(pedido.itens.map((it) => ({ ...it })));
     setAtualizarGpsCliente(false);
 
-    // Configuração de Pagamento
     if (pedido.pagamentosPrevistos && pedido.pagamentosPrevistos.length > 0) {
       setPagamentosBaixa(pedido.pagamentosPrevistos.map((p) => ({ ...p })));
       setModoMultiploBaixa(pedido.pagamentosPrevistos.length > 1);
@@ -200,26 +296,54 @@ export const ModalBaixaEntrega: React.FC<Props> = ({
       setValorRecebido(pedido.trocoPara || pedido.total);
     }
 
-    // Extrai cascos do pedido
-    const cascosExtraidos = extrairCascosDoPedido(pedido);
-    setCascosLista(cascosExtraidos);
+    setCascosLista(extrairCascosDoPedido(pedido));
     setObsEntrega('');
-  }, [pedido]);
+    setPixCopiaCola(pedido.pixCopiaCola || '');
+    setPixStatus(pedido.pixStatus || 'PENDENTE');
+    setPixCopiado(false);
 
-  // Totais considerando entrega parcial na porta + cobrança avulsa de casco
-  const valorTotalCascosCobrados = cascosLista.reduce(
-    (acc, c) => acc + (Number(c.valorCascoCobrado) || 0),
-    0
+    setRecebedorNome(pedido.comprovanteEntrega?.recebedorNome || '');
+    setRecebedorDocumento(pedido.comprovanteEntrega?.recebedorDocumento || '');
+    setAssinaturaBase64(pedido.comprovanteEntrega?.assinaturaBase64 || '');
+    setFotoBase64(pedido.comprovanteEntrega?.fotoBase64 || '');
+    setPodAberto(Boolean(pedido.comprovanteEntrega?.recebedorNome));
+  }, [isOpen, pedido]);
+
+  if (!isOpen || !pedido) return null;
+
+  const calcularTotais = (itensAtuais: ItemPedido[], cascosAtuais: CascoItemRecolhimento[]) => {
+    const cascosCob = cascosAtuais.reduce(
+      (acc, c) => acc + (Number(c.valorCascoCobrado) || 0),
+      0
+    );
+    const sub = itensAtuais.reduce(
+      (acc, it) => acc + (Number(it.precoUnitario) || 0) * (Number(it.quantidade) || 0),
+      0
+    );
+    const base =
+      itensAtuais.length > 0
+        ? Math.max(0, sub + (pedido.taxaEntrega || 0) - (pedido.desconto || 0))
+        : pedido.total;
+    return {
+      valorTotalCascosCobrados: Number(cascosCob.toFixed(2)),
+      totalFinalPedido: Number((base + cascosCob).toFixed(2)),
+    };
+  };
+
+  const { valorTotalCascosCobrados, totalFinalPedido } = calcularTotais(
+    itensEntregues,
+    cascosLista
   );
-  const subtotalItensEntregues = itensEntregues.reduce(
-    (acc, it) => acc + (Number(it.precoUnitario) || 0) * (Number(it.quantidade) || 0),
-    0
-  );
-  const totalBasePedidoAjustado =
-    itensEntregues.length > 0
-      ? Math.max(0, subtotalItensEntregues + (pedido.taxaEntrega || 0) - (pedido.desconto || 0))
-      : pedido.total;
-  const totalFinalPedido = totalBasePedidoAjustado + valorTotalCascosCobrados;
+
+  const sincronizarPagamentoUnico = (novoTotal: number) => {
+    if (!modoMultiploBaixa) {
+      setValorRecebido(novoTotal);
+      setPagamentosBaixa([{ id: 'pg_bx_1', forma: formaPagtoRealizada, valor: novoTotal }]);
+    } else if (pagamentosBaixa.length === 1) {
+      setPagamentosBaixa([{ ...pagamentosBaixa[0], valor: novoTotal }]);
+    }
+  };
+
   const houveAjusteItens = itensEntregues.some((it, idx) => {
     const orig = pedido.itens[idx];
     return orig && it.quantidade !== orig.quantidade;
@@ -247,60 +371,61 @@ export const ModalBaixaEntrega: React.FC<Props> = ({
 
     const somaQtds = novosItens.reduce((acc, it) => acc + (Number(it.quantidade) || 0), 0);
     if (somaQtds <= 0) {
-      toast.aviso('Para recusar todos os produtos do pedido, utilize o botão "Devolver" na tela da entrega.');
+      toast.aviso(
+        'Para recusar todos os produtos do pedido, utilize o botão "Devolver" na tela da entrega.'
+      );
       return;
     }
 
+    const novosCascos = cascosLista.map((c) => {
+      if (c.itemId === itemAtual.id || c.produtoId === itemAtual.produtoId) {
+        const novaRec = Math.min(c.quantidadeRecolhida, qtdLimpa);
+        const novoPend = Math.max(0, qtdLimpa - novaRec);
+        const cobravaCasco = (c.valorCascoCobrado || 0) > 0;
+        const unit = calcularValorUnitarioCasco(c, produtosCatalogo);
+        return {
+          ...c,
+          quantidadeEsperada: qtdLimpa,
+          quantidadeRecolhida: novaRec,
+          quantidadePendente: novoPend,
+          ...(novoPend === 0
+            ? { motivoPendente: '', valorCascoCobrado: 0 }
+            : cobravaCasco
+            ? { valorCascoCobrado: Number((unit * novoPend).toFixed(2)) }
+            : {}),
+        };
+      }
+      return c;
+    });
+
     setItensEntregues(novosItens);
-
-    setCascosLista((prev) =>
-      prev.map((c) => {
-        if (c.itemId === itemAtual.id || c.produtoId === itemAtual.produtoId) {
-          const novaRec = Math.min(c.quantidadeRecolhida, qtdLimpa);
-          const novoPend = Math.max(0, qtdLimpa - novaRec);
-          return {
-            ...c,
-            quantidadeEsperada: qtdLimpa,
-            quantidadeRecolhida: novaRec,
-            quantidadePendente: novoPend,
-            ...(novoPend === 0 ? { motivoPendente: '', valorCascoCobrado: 0 } : {}),
-          };
-        }
-        return c;
-      })
-    );
-
-    const novoSub = novosItens.reduce(
-      (acc, it) => acc + (Number(it.precoUnitario) || 0) * (Number(it.quantidade) || 0),
-      0
-    );
-    const novoTotal =
-      Math.max(0, novoSub + (pedido.taxaEntrega || 0) - (pedido.desconto || 0)) +
-      valorTotalCascosCobrados;
-
-    if (!modoMultiploBaixa) {
-      setValorRecebido(novoTotal);
-      setPagamentosBaixa([{ id: 'pg_bx_1', forma: formaPagtoRealizada, valor: novoTotal }]);
-    }
+    setCascosLista(novosCascos);
+    const { totalFinalPedido: novoTotal } = calcularTotais(novosItens, novosCascos);
+    sincronizarPagamentoUnico(novoTotal);
   };
 
   // Funções de manipulação de cascos
   const alterarQtdRecolhida = (index: number, novaQtd: number) => {
-    setCascosLista((prev) => {
-      const clone = [...prev];
-      const item = { ...clone[index] };
-      const qtdValida = Math.max(0, novaQtd);
-      item.quantidadeRecolhida = qtdValida;
-      item.quantidadePendente = Math.max(0, item.quantidadeEsperada - qtdValida);
+    const clone = [...cascosLista];
+    const item = { ...clone[index] };
+    const qtdValida = Math.max(0, novaQtd);
+    const cobravaAntes = (item.valorCascoCobrado || 0) > 0;
+    item.quantidadeRecolhida = qtdValida;
+    item.quantidadePendente = Math.max(0, item.quantidadeEsperada - qtdValida);
 
-      // Se não houver mais pendência, zera cobrança de casco e motivo
-      if (item.quantidadePendente === 0) {
-        item.motivoPendente = '';
-        item.valorCascoCobrado = 0;
-      }
-      clone[index] = item;
-      return clone;
-    });
+    if (item.quantidadePendente === 0) {
+      item.motivoPendente = '';
+      item.valorCascoCobrado = 0;
+    } else if (cobravaAntes) {
+      const unit = calcularValorUnitarioCasco(item, produtosCatalogo);
+      item.valorCascoCobrado = Number((unit * item.quantidadePendente).toFixed(2));
+      item.motivoPendente = `Casco cobrado no ato do cliente (+ ${formatarMoeda(item.valorCascoCobrado)})`;
+    }
+
+    clone[index] = item;
+    setCascosLista(clone);
+    const { totalFinalPedido: novoTotal } = calcularTotais(itensEntregues, clone);
+    sincronizarPagamentoUnico(novoTotal);
   };
 
   const alterarEstadoCasco = (index: number, estado: EstadoCasco) => {
@@ -328,36 +453,38 @@ export const ModalBaixaEntrega: React.FC<Props> = ({
   };
 
   const toggleCobrarCascoNoAto = (index: number, cobrar: boolean) => {
-    setCascosLista((prev) => {
-      const clone = [...prev];
-      const item = { ...clone[index] };
-      if (cobrar) {
-        const valorUnitario = VALORES_CASCO_PADRAO[item.tipoVasilhame] || 180;
-        item.valorCascoCobrado = valorUnitario * item.quantidadePendente;
-        item.motivoPendente = 'Casco cobrado no ato do cliente (+ R$ ' + item.valorCascoCobrado + ')';
-      } else {
-        item.valorCascoCobrado = 0;
-        item.motivoPendente = 'Vale-Casco gerado (recolher na próxima rota)';
-      }
-      clone[index] = item;
-      return clone;
-    });
+    const clone = [...cascosLista];
+    const item = { ...clone[index] };
+    if (cobrar) {
+      const valorUnitario = calcularValorUnitarioCasco(item, produtosCatalogo);
+      item.valorCascoCobrado = Number((valorUnitario * item.quantidadePendente).toFixed(2));
+      item.motivoPendente = `Casco cobrado no ato do cliente (+ ${formatarMoeda(item.valorCascoCobrado)})`;
+    } else {
+      item.valorCascoCobrado = 0;
+      item.motivoPendente = 'Vale-Casco gerado (recolher na próxima rota)';
+    }
+    clone[index] = item;
+    setCascosLista(clone);
+
+    const { totalFinalPedido: novoTotal } = calcularTotais(itensEntregues, clone);
+    sincronizarPagamentoUnico(novoTotal);
   };
 
   const recolherTodosCascos100 = () => {
-    setCascosLista((prev) =>
-      prev.map((c) => ({
-        ...c,
-        quantidadeRecolhida: c.quantidadeEsperada,
-        quantidadePendente: 0,
-        motivoPendente: '',
-        valorCascoCobrado: 0,
-        estadoCasco: 'PERFEITO',
-      }))
-    );
+    const novos = cascosLista.map((c) => ({
+      ...c,
+      quantidadeRecolhida: c.quantidadeEsperada,
+      quantidadePendente: 0,
+      motivoPendente: '',
+      valorCascoCobrado: 0,
+      estadoCasco: 'PERFEITO' as EstadoCasco,
+    }));
+    setCascosLista(novos);
+    const { totalFinalPedido: novoTotal } = calcularTotais(itensEntregues, novos);
+    sincronizarPagamentoUnico(novoTotal);
   };
 
-  // Funções de manipulação de pagamentos
+  // Pagamentos múltiplos
   const handleAddPagamentoBaixa = (formaPadrao: FormaPagamento = 'PIX') => {
     const somaAtual = pagamentosBaixa.reduce((acc, p) => acc + (Number(p.valor) || 0), 0);
     const restante = Math.max(0, parseFloat((totalFinalPedido - somaAtual).toFixed(2)));
@@ -396,6 +523,118 @@ export const ModalBaixaEntrega: React.FC<Props> = ({
     );
     const restante = Math.max(0, totalFinalPedido - outrosSoma);
     handleAlterarPagamentoBaixa(index, 'valor', parseFloat(restante.toFixed(2)));
+  };
+
+  // PIX Copia e Cola
+  const envolvePix =
+    (!modoMultiploBaixa && formaPagtoRealizada === 'PIX') ||
+    (modoMultiploBaixa && pagamentosBaixa.some((p) => p.forma === 'PIX'));
+
+  const handleGerarPix = async () => {
+    if (isOffline) {
+      toast.aviso('Sem internet para gerar novo QR/Copia e Cola PIX.');
+      return;
+    }
+    setGerandoPix(true);
+    try {
+      const valorPix = modoMultiploBaixa
+        ? pagamentosBaixa
+            .filter((p) => p.forma === 'PIX')
+            .reduce((acc, p) => acc + (Number(p.valor) || 0), 0) || totalFinalPedido
+        : totalFinalPedido;
+      const res = await fetch('/api/pix/gerar', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ pedidoId: pedido.id, valor: valorPix }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        throw new Error(data.error || 'Não foi possível gerar PIX Copia e Cola.');
+      }
+      if (data.pixCopiaCola) {
+        setPixCopiaCola(data.pixCopiaCola);
+        setPixStatus(data.pixStatus || 'PENDENTE');
+        toast.sucesso('Código PIX Copia e Cola gerado!');
+      }
+    } catch (err: any) {
+      toast.erro(err.message || 'Erro ao gerar PIX');
+    } finally {
+      setGerandoPix(false);
+    }
+  };
+
+  const handleCopiarPix = async () => {
+    if (!pixCopiaCola) return;
+    try {
+      await navigator.clipboard.writeText(pixCopiaCola);
+      setPixCopiado(true);
+      setTimeout(() => setPixCopiado(false), 2500);
+    } catch {
+      toast.aviso('Não foi possível copiar automaticamente; selecione e copie o código.');
+    }
+  };
+
+  // Assinatura digital (Canvas POD)
+  const obterPosicaoCanvas = (e: React.PointerEvent<HTMLCanvasElement>) => {
+    const canvas = canvasRef.current;
+    if (!canvas) return { x: 0, y: 0 };
+    const rect = canvas.getBoundingClientRect();
+    return {
+      x: ((e.clientX - rect.left) * canvas.width) / rect.width,
+      y: ((e.clientY - rect.top) * canvas.height) / rect.height,
+    };
+  };
+
+  const iniciarAssinatura = (e: React.PointerEvent<HTMLCanvasElement>) => {
+    const canvas = canvasRef.current;
+    if (!canvas) return;
+    const ctx = canvas.getContext('2d');
+    if (!ctx) return;
+    canvas.setPointerCapture(e.pointerId);
+    desenhandoRef.current = true;
+    const pos = obterPosicaoCanvas(e);
+    ctx.strokeStyle = '#0f172a';
+    ctx.lineWidth = 2.4;
+    ctx.lineCap = 'round';
+    ctx.lineJoin = 'round';
+    ctx.beginPath();
+    ctx.moveTo(pos.x, pos.y);
+  };
+
+  const moverAssinatura = (e: React.PointerEvent<HTMLCanvasElement>) => {
+    if (!desenhandoRef.current || !canvasRef.current) return;
+    const ctx = canvasRef.current.getContext('2d');
+    if (!ctx) return;
+    const pos = obterPosicaoCanvas(e);
+    ctx.lineTo(pos.x, pos.y);
+    ctx.stroke();
+  };
+
+  const finalizarAssinatura = () => {
+    if (!desenhandoRef.current || !canvasRef.current) return;
+    desenhandoRef.current = false;
+    setAssinaturaBase64(canvasRef.current.toDataURL('image/png'));
+  };
+
+  const limparAssinatura = () => {
+    if (canvasRef.current) {
+      const ctx = canvasRef.current.getContext('2d');
+      ctx?.clearRect(0, 0, canvasRef.current.width, canvasRef.current.height);
+    }
+    setAssinaturaBase64('');
+  };
+
+  const handleSelecionarFotoPod = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    try {
+      const comprimida = await comprimirImagemBase64(file, 640);
+      setFotoBase64(comprimida);
+    } catch (err: any) {
+      toast.erro(err.message || 'Erro ao processar foto');
+    } finally {
+      if (fotoInputRef.current) fotoInputRef.current.value = '';
+    }
   };
 
   // Submissão da Baixa
@@ -442,11 +681,12 @@ export const ModalBaixaEntrega: React.FC<Props> = ({
         ];
       }
 
-      // Prepara dicionário consolidado de vasilhames
       let p13Rec = 0;
       let p13Pend = 0;
       let p20Rec = 0;
       let p20Pend = 0;
+      let p45Rec = 0;
+      let p45Pend = 0;
 
       cascosLista.forEach((c) => {
         if (c.tipoVasilhame === 'P13') {
@@ -455,23 +695,42 @@ export const ModalBaixaEntrega: React.FC<Props> = ({
         } else if (c.tipoVasilhame === 'P20L') {
           p20Rec += c.quantidadeRecolhida;
           p20Pend += c.quantidadePendente;
+        } else if (c.tipoVasilhame === 'P45') {
+          p45Rec += c.quantidadeRecolhida;
+          p45Pend += c.quantidadePendente;
         }
       });
+
+      const temPod = Boolean(
+        recebedorNome.trim() || recebedorDocumento.trim() || assinaturaBase64 || fotoBase64
+      );
+      const comprovanteEntrega: ComprovanteEntrega | undefined = temPod
+        ? {
+            recebedorNome: recebedorNome.trim() || undefined,
+            recebedorDocumento: recebedorDocumento.trim() || undefined,
+            assinaturaBase64: assinaturaBase64 || undefined,
+            fotoBase64: fotoBase64 || undefined,
+            observacoes: obsEntrega.trim() || undefined,
+            registradoEm: new Date().toISOString(),
+          }
+        : undefined;
 
       await onConfirmarBaixa({
         formaPagamentoRealizada: formaRealizadaFinal,
         pagamentosRealizados: pagamentosRealizadosPayload,
         valorRecebido: Number(valorRecebido) || totalFinalPedido,
         trocoDevolvido: trocoFinal,
-        vasilhamesRecolhidos: { P13: p13Rec, P20L: p20Rec },
-        vasilhamesPendentes: { P13: p13Pend, P20L: p20Pend },
+        vasilhamesRecolhidos: { P13: p13Rec, P20L: p20Rec, P45: p45Rec },
+        vasilhamesPendentes: { P13: p13Pend, P20L: p20Pend, P45: p45Pend },
         cascosDetalhados: cascosLista,
         itensEntregues: houveAjusteItens ? itensEntregues.filter((it) => it.quantidade > 0) : undefined,
         observacaoEntrega: obsEntrega,
         totalAjustado: totalFinalPedido,
+        valorCascoCobrado: valorTotalCascosCobrados,
         atualizarGpsCliente,
         latConfirmacao: coordsGpsAtual?.lat,
         lngConfirmacao: coordsGpsAtual?.lng,
+        comprovanteEntrega,
       });
 
       if (enviarWhatsApp && pedido.cliente?.telefone) {
@@ -496,7 +755,8 @@ export const ModalBaixaEntrega: React.FC<Props> = ({
 
   const clienteTemDebitoAnterior =
     (pedido.cliente.vasilhamesPendentes?.P13 || 0) > 0 ||
-    (pedido.cliente.vasilhamesPendentes?.P20L || 0) > 0;
+    (pedido.cliente.vasilhamesPendentes?.P20L || 0) > 0 ||
+    (pedido.cliente.vasilhamesPendentes?.P45 || 0) > 0;
 
   return (
     <div className="fixed inset-0 bg-black/75 z-50 flex items-center justify-center p-3 sm:p-4 backdrop-blur-xs overflow-y-auto animate-fade-in">
@@ -548,21 +808,19 @@ export const ModalBaixaEntrega: React.FC<Props> = ({
               <strong>{pedido.cliente.bairroNome}</strong>
             </div>
 
-            {/* Alerta de Vales-Casco Anteriores do Cliente */}
             {clienteTemDebitoAnterior && (
               <div className="mt-1.5 p-2 rounded-lg bg-amber-50 dark:bg-amber-950/40 border border-amber-200 dark:border-amber-800 text-amber-900 dark:text-amber-300 flex items-center gap-1.5 font-bold text-[11px]">
                 <ShieldAlert className="w-4 h-4 text-amber-600 shrink-0" />
                 <span>
-                  Cliente possui <strong>{pedido.cliente.vasilhamesPendentes.P13}x P13</strong> e{' '}
-                  <strong>{pedido.cliente.vasilhamesPendentes.P20L}x 20L</strong> pendentes de entregas anteriores!
+                  Cliente possui <strong>{pedido.cliente.vasilhamesPendentes?.P13 || 0}x P13</strong>,{' '}
+                  <strong>{pedido.cliente.vasilhamesPendentes?.P20L || 0}x 20L</strong> e{' '}
+                  <strong>{pedido.cliente.vasilhamesPendentes?.P45 || 0}x P45</strong> pendentes!
                 </span>
               </div>
             )}
           </div>
 
-          {/* ========================================================================= */}
-          {/* SEÇÃO 1: PRODUTOS ENTREGUES NA PORTA (ENTREGA PARCIAL OFFLINE) */}
-          {/* ========================================================================= */}
+          {/* SEÇÃO 1: PRODUTOS ENTREGUES NA PORTA */}
           <div className="p-3 rounded-xl bg-slate-50 dark:bg-slate-800/70 border border-slate-200 dark:border-slate-700 space-y-2">
             <div className="flex items-center justify-between border-b border-slate-200 dark:border-slate-700 pb-1.5">
               <span className="font-black text-slate-900 dark:text-white text-xs sm:text-sm flex items-center gap-1.5">
@@ -624,9 +882,7 @@ export const ModalBaixaEntrega: React.FC<Props> = ({
             </div>
           </div>
 
-          {/* ========================================================================= */}
-          {/* SEÇÃO PRINCIPAL: DINÂMICA DE RECOLHIMENTO DE CASCOS / VASILHAMES */}
-          {/* ========================================================================= */}
+          {/* SEÇÃO 2: CONTROLE & RECOLHIMENTO DE CASCOS */}
           <div className="p-3 rounded-xl bg-blue-50/70 dark:bg-slate-800/80 border border-blue-200 dark:border-blue-900/60 space-y-2.5">
             <div className="flex items-center justify-between pb-1.5 border-b border-blue-200 dark:border-blue-900/40">
               <div className="flex items-center gap-1.5">
@@ -649,7 +905,6 @@ export const ModalBaixaEntrega: React.FC<Props> = ({
             </div>
 
             {cascosLista.length === 0 ? (
-              /* Pedido sem cascos retornáveis */
               <div className="p-3 rounded-lg bg-emerald-50 dark:bg-emerald-950/40 border border-emerald-200 dark:border-emerald-800/60 text-emerald-800 dark:text-emerald-300 flex items-center gap-2">
                 <CheckCircle2 className="w-4 h-4 text-emerald-600 shrink-0" />
                 <div>
@@ -660,18 +915,17 @@ export const ModalBaixaEntrega: React.FC<Props> = ({
                 </div>
               </div>
             ) : (
-              /* Lista de Produtos com Casco e suas quantidades */
               <div className="space-y-3">
                 {cascosLista.map((casco, idx) => {
                   const isGas = casco.tipoVasilhame === 'P13' || casco.tipoVasilhame === 'P45';
                   const isAgua = casco.tipoVasilhame === 'P20L';
+                  const valorUnitCasco = calcularValorUnitarioCasco(casco, produtosCatalogo);
 
                   return (
                     <div
                       key={casco.id || idx}
                       className="p-3 rounded-xl bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 shadow-xs space-y-2.5"
                     >
-                      {/* Casco Header */}
                       <div className="flex items-start justify-between gap-2">
                         <div className="flex items-start gap-2">
                           <div
@@ -701,7 +955,6 @@ export const ModalBaixaEntrega: React.FC<Props> = ({
                           </div>
                         </div>
 
-                        {/* Badge de Quantidade Esperada */}
                         <div className="text-right shrink-0">
                           <span className="px-2 py-0.5 rounded-full bg-slate-100 dark:bg-slate-700 text-slate-700 dark:text-slate-300 font-extrabold text-[10px]">
                             Esperado: {casco.quantidadeEsperada} un
@@ -709,7 +962,6 @@ export const ModalBaixaEntrega: React.FC<Props> = ({
                         </div>
                       </div>
 
-                      {/* Contador de Cascos Recolhidos */}
                       <div className="flex items-center justify-between p-2 rounded-lg bg-slate-50 dark:bg-slate-900/60 border border-slate-200 dark:border-slate-700/60">
                         <span className="font-bold text-slate-700 dark:text-slate-300 text-xs">
                           Cascos Recolhidos do Cliente:
@@ -728,7 +980,7 @@ export const ModalBaixaEntrega: React.FC<Props> = ({
                             min="0"
                             value={casco.quantidadeRecolhida}
                             onChange={(e) =>
-                              alterarQtdRecolhida(idx, parseInt(e.target.value) || 0)
+                              alterarQtdRecolhida(idx, parseInt(e.target.value, 10) || 0)
                             }
                             className="w-12 h-7 rounded-lg border border-slate-300 dark:border-slate-600 bg-slate-50 dark:bg-slate-800 text-center font-black text-slate-900 dark:text-white text-xs"
                           />
@@ -750,12 +1002,12 @@ export const ModalBaixaEntrega: React.FC<Props> = ({
                         </div>
                       </div>
 
-                      {/* Status de Recolhimento */}
                       <div className="flex items-center justify-between text-[11px]">
                         {casco.quantidadeRecolhida >= casco.quantidadeEsperada ? (
                           <span className="text-emerald-700 dark:text-emerald-400 font-extrabold flex items-center gap-1 bg-emerald-50 dark:bg-emerald-950/40 px-2 py-0.5 rounded">
                             <CheckCircle2 className="w-3.5 h-3.5 text-emerald-600" />
-                            100% dos cascos recolhidos ({casco.quantidadeRecolhida} de {casco.quantidadeEsperada})
+                            100% dos cascos recolhidos ({casco.quantidadeRecolhida} de{' '}
+                            {casco.quantidadeEsperada})
                           </span>
                         ) : (
                           <span className="text-amber-800 dark:text-amber-300 font-extrabold flex items-center gap-1 bg-amber-50 dark:bg-amber-950/40 px-2 py-0.5 rounded">
@@ -765,7 +1017,6 @@ export const ModalBaixaEntrega: React.FC<Props> = ({
                         )}
                       </div>
 
-                      {/* DINÂMICA DE CASCO FALTANTE / PENDENTE */}
                       {casco.quantidadePendente > 0 && (
                         <div className="p-2.5 rounded-lg bg-amber-50/80 dark:bg-amber-950/30 border border-amber-300 dark:border-amber-800/80 space-y-2">
                           <div className="font-bold text-amber-900 dark:text-amber-200 text-[11px] flex items-center gap-1">
@@ -774,11 +1025,10 @@ export const ModalBaixaEntrega: React.FC<Props> = ({
                           </div>
 
                           <div className="grid grid-cols-1 sm:grid-cols-2 gap-1.5">
-                            {/* Opção 1: Gerar Vale-Casco (Fiado de Vasilhame) */}
                             <button
                               type="button"
                               onClick={() => toggleCobrarCascoNoAto(idx, false)}
-                              className={`p-2 rounded-lg border text-left transition-all ${
+                              className={`p-2 rounded-lg border text-left transition-all cursor-pointer ${
                                 !casco.valorCascoCobrado
                                   ? 'bg-amber-100 dark:bg-amber-900/60 border-amber-500 text-amber-950 dark:text-amber-100 font-bold shadow-2xs'
                                   : 'bg-slate-50 dark:bg-slate-800 border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-300'
@@ -790,26 +1040,25 @@ export const ModalBaixaEntrega: React.FC<Props> = ({
                               </div>
                             </button>
 
-                            {/* Opção 2: Cobrar Casco no Ato (Venda Completa) */}
                             <button
                               type="button"
                               onClick={() => toggleCobrarCascoNoAto(idx, true)}
-                              className={`p-2 rounded-lg border text-left transition-all ${
+                              className={`p-2 rounded-lg border text-left transition-all cursor-pointer ${
                                 (casco.valorCascoCobrado || 0) > 0
                                   ? 'bg-emerald-100 dark:bg-emerald-950 border-emerald-500 text-emerald-950 dark:text-emerald-100 font-bold shadow-2xs'
                                   : 'bg-slate-50 dark:bg-slate-800 border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-300'
                               }`}
                             >
                               <div className="font-extrabold text-[11px]">
-                                💰 Cobrar Casco (+ {formatarMoeda((VALORES_CASCO_PADRAO[casco.tipoVasilhame] || 180) * casco.quantidadePendente)})
+                                💰 Cobrar Casco (+{' '}
+                                {formatarMoeda(valorUnitCasco * casco.quantidadePendente)})
                               </div>
                               <div className="text-[10px] opacity-80">
-                                Cliente comprou o casco novo no ato
+                                Diferença real ({formatarMoeda(valorUnitCasco)}/un) somada ao total
                               </div>
                             </button>
                           </div>
 
-                          {/* Se for Vale-Casco, seleciona o motivo da pendência */}
                           {!casco.valorCascoCobrado && (
                             <div className="space-y-1 pt-1 border-t border-amber-200 dark:border-amber-900/40">
                               <label className="text-[10px] font-bold text-amber-900 dark:text-amber-200">
@@ -838,7 +1087,6 @@ export const ModalBaixaEntrega: React.FC<Props> = ({
                         </div>
                       )}
 
-                      {/* CONTROLE DE ESTADO & MARCA DO CASCO RECOLHIDO */}
                       {casco.quantidadeRecolhida > 0 && (
                         <div className="pt-2 border-t border-slate-100 dark:border-slate-700/60 space-y-1.5">
                           <div className="flex items-center justify-between text-[10px] font-bold text-slate-600 dark:text-slate-400">
@@ -849,10 +1097,26 @@ export const ModalBaixaEntrega: React.FC<Props> = ({
                           <div className="flex items-center gap-1.5 flex-wrap">
                             {(
                               [
-                                ['PERFEITO', '🟢 Perfeito', 'bg-emerald-50 text-emerald-800 border-emerald-300'],
-                                ['OUTRA_MARCA', '🟡 Outra Marca (Troca)', 'bg-amber-50 text-amber-800 border-amber-300'],
-                                ['AVARIADO', '🔴 Avariado / Amassado', 'bg-rose-50 text-rose-800 border-rose-300'],
-                                ['VENCIDO', '⏰ Vencido (+3 anos)', 'bg-purple-50 text-purple-800 border-purple-300'],
+                                [
+                                  'PERFEITO',
+                                  '🟢 Perfeito',
+                                  'bg-emerald-50 text-emerald-800 border-emerald-300',
+                                ],
+                                [
+                                  'OUTRA_MARCA',
+                                  '🟡 Outra Marca (Troca)',
+                                  'bg-amber-50 text-amber-800 border-amber-300',
+                                ],
+                                [
+                                  'AVARIADO',
+                                  '🔴 Avariado / Amassado',
+                                  'bg-rose-50 text-rose-800 border-rose-300',
+                                ],
+                                [
+                                  'VENCIDO',
+                                  '⏰ Vencido (+3 anos)',
+                                  'bg-purple-50 text-purple-800 border-purple-300',
+                                ],
                               ] as const
                             ).map(([est, label, classes]) => (
                               <button
@@ -870,10 +1134,11 @@ export const ModalBaixaEntrega: React.FC<Props> = ({
                             ))}
                           </div>
 
-                          {/* Se for outra marca ou gás, exibe seletor de marcas de botijão */}
                           {casco.estadoCasco === 'OUTRA_MARCA' && isGas && (
                             <div className="flex items-center gap-1 flex-wrap pt-1">
-                              <span className="text-[10px] text-slate-500 font-bold">Marca recebida:</span>
+                              <span className="text-[10px] text-slate-500 font-bold">
+                                Marca recebida:
+                              </span>
                               {MARCAS_GLP_POPULARES.map((marca) => (
                                 <button
                                   key={marca}
@@ -899,9 +1164,7 @@ export const ModalBaixaEntrega: React.FC<Props> = ({
             )}
           </div>
 
-          {/* ========================================================================= */}
-          {/* SEÇÃO DE PAGAMENTO & COBRANÇA */}
-          {/* ========================================================================= */}
+          {/* SEÇÃO 3: PAGAMENTO & COBRANÇA + PIX */}
           <div className="space-y-2 p-3 rounded-xl bg-slate-50 dark:bg-slate-800/40 border border-slate-200 dark:border-slate-700">
             <div className="flex items-center justify-between">
               <label className="text-xs font-bold text-slate-800 dark:text-slate-200 flex items-center gap-1.5">
@@ -931,7 +1194,6 @@ export const ModalBaixaEntrega: React.FC<Props> = ({
               </button>
             </div>
 
-            {/* Total a cobrar com cascos extras se houver */}
             <div className="flex items-center justify-between p-2 rounded-lg bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 font-bold">
               <span className="text-slate-700 dark:text-slate-300">Total Final a Cobrar:</span>
               <div className="text-right">
@@ -947,9 +1209,8 @@ export const ModalBaixaEntrega: React.FC<Props> = ({
             </div>
 
             {!modoMultiploBaixa ? (
-              /* Modo Pagamento Único */
               <div className="space-y-2">
-                <div className="grid grid-cols-3 sm:grid-cols-5 gap-1">
+                <div className="grid grid-cols-3 sm:grid-cols-6 gap-1">
                   {(
                     [
                       ['DINHEIRO', 'Dinheiro'],
@@ -957,6 +1218,7 @@ export const ModalBaixaEntrega: React.FC<Props> = ({
                       ['CARTAO_DEBITO', 'Débito'],
                       ['CARTAO_CREDITO', 'Crédito'],
                       ['A_PRAZO_FIADO', 'Fiado'],
+                      ['VALE_PRE_PAGO', 'Vale-Gás'],
                     ] as const
                   ).map(([tipo, label]) => (
                     <button
@@ -964,11 +1226,12 @@ export const ModalBaixaEntrega: React.FC<Props> = ({
                       type="button"
                       onClick={() => {
                         setFormaPagtoRealizada(tipo);
+                        setValorRecebido(totalFinalPedido);
                         setPagamentosBaixa([
                           { id: 'pg_bx_1', forma: tipo, valor: totalFinalPedido },
                         ]);
                       }}
-                      className={`py-1.5 px-2 rounded-lg text-xs font-bold border transition-all cursor-pointer ${
+                      className={`py-1.5 px-2 rounded-lg text-[11px] font-bold border transition-all cursor-pointer ${
                         formaPagtoRealizada === tipo
                           ? 'bg-emerald-600 text-white border-emerald-600 shadow-xs'
                           : 'bg-slate-50 dark:bg-slate-800 text-slate-700 dark:text-slate-300 border-slate-300 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-700'
@@ -1005,7 +1268,6 @@ export const ModalBaixaEntrega: React.FC<Props> = ({
                 )}
               </div>
             ) : (
-              /* Modo Dividido / Múltiplas Formas */
               <div className="p-2.5 rounded-xl bg-purple-50 dark:bg-purple-950/30 border border-purple-200 dark:border-purple-800/60 space-y-2">
                 <div className="flex items-center justify-between text-[11px] font-bold text-purple-900 dark:text-purple-200">
                   <span>Valores Recebidos por Forma:</span>
@@ -1022,7 +1284,11 @@ export const ModalBaixaEntrega: React.FC<Props> = ({
                         <select
                           value={item.forma}
                           onChange={(e) =>
-                            handleAlterarPagamentoBaixa(idx, 'forma', e.target.value as FormaPagamento)
+                            handleAlterarPagamentoBaixa(
+                              idx,
+                              'forma',
+                              e.target.value as FormaPagamento
+                            )
                           }
                           className="px-2 py-1 rounded border border-slate-300 dark:border-slate-600 text-xs font-bold bg-slate-50 dark:bg-slate-700 text-slate-800 dark:text-slate-200 focus:outline-none focus:ring-1 focus:ring-purple-500 shrink-0"
                         >
@@ -1031,6 +1297,7 @@ export const ModalBaixaEntrega: React.FC<Props> = ({
                           <option value="CARTAO_DEBITO">Débito</option>
                           <option value="CARTAO_CREDITO">Crédito</option>
                           <option value="A_PRAZO_FIADO">Fiado</option>
+                          <option value="VALE_PRE_PAGO">Vale Pré-Pago</option>
                         </select>
 
                         <div className="relative flex-1">
@@ -1110,9 +1377,11 @@ export const ModalBaixaEntrega: React.FC<Props> = ({
                     <span>Adicionar outra forma</span>
                   </button>
 
-                  {/* Cobertura */}
                   {(() => {
-                    const soma = pagamentosBaixa.reduce((acc, p) => acc + (Number(p.valor) || 0), 0);
+                    const soma = pagamentosBaixa.reduce(
+                      (acc, p) => acc + (Number(p.valor) || 0),
+                      0
+                    );
                     const dif = totalFinalPedido - soma;
                     return (
                       <div className="text-[10px] font-bold font-mono">
@@ -1133,6 +1402,180 @@ export const ModalBaixaEntrega: React.FC<Props> = ({
                       </div>
                     );
                   })()}
+                </div>
+              </div>
+            )}
+
+            {/* Painel PIX Copia e Cola quando pagamento inclui PIX */}
+            {envolvePix && (
+              <div className="p-2.5 rounded-xl bg-teal-50 dark:bg-teal-950/30 border border-teal-200 dark:border-teal-800/70 space-y-2">
+                <div className="flex items-center justify-between">
+                  <span className="font-black text-teal-900 dark:text-teal-200 text-[11px] flex items-center gap-1.5">
+                    <QrCode className="w-3.5 h-3.5 text-teal-600" />
+                    <span>PIX Copia e Cola</span>
+                  </span>
+                  <div className="flex items-center gap-1.5">
+                    {pixStatus && (
+                      <span
+                        className={`px-1.5 py-0.5 rounded text-[9px] font-black ${
+                          pixStatus === 'PAGO'
+                            ? 'bg-emerald-100 text-emerald-800'
+                            : 'bg-amber-100 text-amber-800'
+                        }`}
+                      >
+                        {pixStatus}
+                      </span>
+                    )}
+                    {!isOffline && (
+                      <button
+                        type="button"
+                        disabled={gerandoPix}
+                        onClick={handleGerarPix}
+                        className="px-2 py-0.5 rounded bg-teal-600 hover:bg-teal-700 text-white font-bold text-[10px] cursor-pointer disabled:opacity-50"
+                      >
+                        {gerandoPix ? 'Gerando...' : pixCopiaCola ? 'Atualizar PIX' : 'Gerar PIX'}
+                      </button>
+                    )}
+                  </div>
+                </div>
+
+                {pixCopiaCola ? (
+                  <div className="flex items-center gap-1.5">
+                    <input
+                      type="text"
+                      readOnly
+                      value={pixCopiaCola}
+                      className="flex-1 px-2 py-1 rounded bg-white dark:bg-slate-900 border border-teal-300 dark:border-teal-700 font-mono text-[10px] text-slate-700 dark:text-slate-200"
+                    />
+                    <button
+                      type="button"
+                      onClick={handleCopiarPix}
+                      className="px-2.5 py-1 rounded bg-teal-700 hover:bg-teal-800 text-white font-bold text-[10px] flex items-center gap-1 shrink-0 cursor-pointer"
+                    >
+                      {pixCopiado ? <Check className="w-3 h-3" /> : <Copy className="w-3 h-3" />}
+                      <span>{pixCopiado ? 'Copiado!' : 'Copiar'}</span>
+                    </button>
+                  </div>
+                ) : (
+                  <p className="text-[10px] text-teal-800 dark:text-teal-300">
+                    Clique em <strong>Gerar PIX</strong> para emitir o código Copia e Cola para o cliente pagar na porta.
+                  </p>
+                )}
+              </div>
+            )}
+          </div>
+
+          {/* SEÇÃO 4: PROVA DE ENTREGA (POD - ASSINATURA / FOTO) */}
+          <div className="p-3 rounded-xl bg-slate-50 dark:bg-slate-800/50 border border-slate-200 dark:border-slate-700 space-y-2">
+            <div className="flex items-center justify-between">
+              <button
+                type="button"
+                onClick={() => setPodAberto(!podAberto)}
+                className="font-black text-slate-900 dark:text-white text-xs flex items-center gap-1.5 cursor-pointer"
+              >
+                <PenTool className="w-3.5 h-3.5 text-indigo-600" />
+                <span>Prova de Entrega (POD — Assinatura / Foto Opcional)</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => setPodAberto(!podAberto)}
+                className="text-[10px] font-bold text-indigo-600 dark:text-indigo-400 hover:underline cursor-pointer"
+              >
+                {podAberto ? 'Ocultar' : 'Adicionar POD'}
+              </button>
+            </div>
+
+            {podAberto && (
+              <div className="space-y-2.5 pt-2 border-t border-slate-200 dark:border-slate-700">
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                  <div>
+                    <label className="text-[10px] font-bold text-slate-600 dark:text-slate-400 block mb-0.5">
+                      Nome de quem recebeu
+                    </label>
+                    <input
+                      type="text"
+                      value={recebedorNome}
+                      onChange={(e) => setRecebedorNome(e.target.value)}
+                      placeholder="Ex: Maria (Portaria)"
+                      className="w-full px-2.5 py-1.5 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 text-slate-900 dark:text-white text-xs"
+                    />
+                  </div>
+                  <div>
+                    <label className="text-[10px] font-bold text-slate-600 dark:text-slate-400 block mb-0.5">
+                      Documento / Vínculo (Opcional)
+                    </label>
+                    <input
+                      type="text"
+                      value={recebedorDocumento}
+                      onChange={(e) => setRecebedorDocumento(e.target.value)}
+                      placeholder="Ex: Porteiro / RG final 42"
+                      className="w-full px-2.5 py-1.5 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 text-slate-900 dark:text-white text-xs"
+                    />
+                  </div>
+                </div>
+
+                {/* Canvas de Assinatura Digital */}
+                <div className="space-y-1">
+                  <div className="flex items-center justify-between text-[10px] font-bold text-slate-600 dark:text-slate-400">
+                    <span>Assinatura Digital (dedo ou mouse):</span>
+                    {assinaturaBase64 && (
+                      <button
+                        type="button"
+                        onClick={limparAssinatura}
+                        className="text-rose-600 hover:underline flex items-center gap-0.5 cursor-pointer"
+                      >
+                        <Eraser className="w-3 h-3" />
+                        <span>Limpar</span>
+                      </button>
+                    )}
+                  </div>
+                  <canvas
+                    ref={canvasRef}
+                    width={460}
+                    height={120}
+                    onPointerDown={iniciarAssinatura}
+                    onPointerMove={moverAssinatura}
+                    onPointerUp={finalizarAssinatura}
+                    onPointerCancel={finalizarAssinatura}
+                    className="w-full h-24 rounded-lg border border-dashed border-slate-400 bg-white touch-none cursor-crosshair"
+                  />
+                </div>
+
+                {/* Upload / Câmera de Foto Comprimida */}
+                <div className="flex items-center justify-between gap-2 flex-wrap">
+                  <input
+                    ref={fotoInputRef}
+                    type="file"
+                    accept="image/*"
+                    capture="environment"
+                    onChange={handleSelecionarFotoPod}
+                    className="hidden"
+                  />
+                  <button
+                    type="button"
+                    onClick={() => fotoInputRef.current?.click()}
+                    className="px-2.5 py-1.5 rounded-lg bg-indigo-50 hover:bg-indigo-100 text-indigo-800 border border-indigo-200 font-bold text-[11px] flex items-center gap-1.5 cursor-pointer"
+                  >
+                    <Camera className="w-3.5 h-3.5" />
+                    <span>{fotoBase64 ? 'Trocar Foto Comprovante' : 'Anexar Foto da Entrega'}</span>
+                  </button>
+
+                  {fotoBase64 && (
+                    <div className="flex items-center gap-2">
+                      <img
+                        src={fotoBase64}
+                        alt="Comprovante"
+                        className="w-10 h-10 object-cover rounded-lg border border-slate-300"
+                      />
+                      <button
+                        type="button"
+                        onClick={() => setFotoBase64('')}
+                        className="text-[10px] font-bold text-rose-600 hover:underline cursor-pointer"
+                      >
+                        Remover foto
+                      </button>
+                    </div>
+                  )}
                 </div>
               </div>
             )}
@@ -1172,7 +1615,7 @@ export const ModalBaixaEntrega: React.FC<Props> = ({
         </div>
 
         {/* Modal Footer */}
-        <div className="p-3.5 sm:p-4 border-t border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-800/60 flex items-center justify-between shrink-0">
+        <div className="p-3.5 sm:p-4 border-t border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-800/60 flex items-center justify-between shrink-0 gap-2 flex-wrap">
           <div className="space-y-0.5">
             <div className="text-[11px] font-bold text-slate-600 dark:text-slate-400">
               {totalCascosEsperados > 0 ? (

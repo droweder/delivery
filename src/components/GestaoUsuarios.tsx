@@ -32,6 +32,7 @@ import {
   EyeOff,
   Briefcase,
 } from 'lucide-react';
+import { formatarDataHora } from '../lib/thermalPrinter';
 import { GestaoCargos } from './GestaoCargos';
 import { ModuloHeader } from './ModuloHeader';
 import { MainTab } from './Navbar';
@@ -226,7 +227,7 @@ export const PERMISSOES_PADRAO_PERFIL: Record<PerfilUsuario, Partial<Record<keyo
   },
   ENTREGADOR: {
     emitirPedidos: false,
-    despacharPedidos: true,
+    despacharPedidos: false,
     cancelarPedidos: false,
     editarPedidos: false,
     devolverPedidos: true,
@@ -244,7 +245,7 @@ export const GestaoUsuarios: React.FC<Props> = ({
   colaboradores = [],
   entregadores,
   usuarioLogado,
-  activeTab = 'usuarios',
+  activeTab = 'cad_usuarios',
   setActiveTab = () => {},
   isSuperAdmin = false,
   pedidosPendentesCount = 0,
@@ -276,6 +277,50 @@ export const GestaoUsuarios: React.FC<Props> = ({
   const [trocandoSenha, setTrocandoSenha] = useState(false);
   const [mensagemSucesso, setMensagemSucesso] = useState<string | null>(null);
   const [mensagemErro, setMensagemErro] = useState<string | null>(null);
+  const [templatesCustom, setTemplatesCustom] = useState<Partial<Record<PerfilUsuario, Partial<PermissoesUsuario>>>>({});
+  const [assumindoId, setAssumindoId] = useState<string | null>(null);
+
+  React.useEffect(() => {
+    fetch('/api/permissoes/perfil-templates')
+      .then((r) => (r.ok ? r.json() : null))
+      .then((data) => {
+        if (data?.efetivos) {
+          setTemplatesCustom(data.efetivos);
+        }
+      })
+      .catch(() => {});
+  }, []);
+
+  const handleAssumirSessao = async (u: Usuario) => {
+    try {
+      setAssumindoId(u.id);
+      const res = await fetch(`/api/usuarios/${u.id}/assumir-sessao`, { method: 'POST' });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        throw new Error(data.error || 'Não foi possível assumir a sessão deste usuário.');
+      }
+      if (data.token) {
+        localStorage.setItem('delivery_auth_token', data.token);
+      }
+      if (data.usuario) {
+        localStorage.setItem('delivery_auth_user', JSON.stringify(data.usuario));
+      }
+      toast.sucesso(`Sessão alternada para ${u.nome}.`);
+      if (onTrocarUsuarioAtivo) {
+        onTrocarUsuarioAtivo(data.usuario || u);
+      } else {
+        window.setTimeout(() => window.location.reload(), 300);
+      }
+    } catch (err: any) {
+      await priorityAlert({
+        titulo: 'Erro ao Assumir Sessão',
+        mensagem: err?.message || 'Falha ao assumir sessão do usuário.',
+        nivel: 'alerta',
+      });
+    } finally {
+      setAssumindoId(null);
+    }
+  };
 
   const funcaoDe = (u: Usuario) => {
     const vinculo = colaboradores.find((c) => c.usuarioIdVinculado === u.id);
@@ -338,8 +383,8 @@ export const GestaoUsuarios: React.FC<Props> = ({
   const handleConfirmarTrocaSenhaDireta = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!modalTrocarSenhaUser) return;
-    if (novaSenhaDireta.trim().length < 4) {
-      toast.aviso('A nova senha deve conter pelo menos 4 caracteres.');
+    if (novaSenhaDireta.trim().length < 6) {
+      toast.aviso('A nova senha deve conter pelo menos 6 caracteres.');
       return;
     }
     if (novaSenhaDireta.trim() !== confirmarSenhaDireta.trim()) {
@@ -382,77 +427,21 @@ export const GestaoUsuarios: React.FC<Props> = ({
   const handlePerfilChange = (novoPerfil: PerfilUsuario) => {
     if (!usuarioModal) return;
 
-    let novasPermissoes: PermissoesUsuario = {
-      emitirPedidos: false,
-      despacharPedidos: false,
-      cancelarPedidos: false,
-      editarPedidos: false,
-      devolverPedidos: false,
-      realizarAcertoCaixa: false,
-      ajustarEstoque: false,
-      verDashboardGerencial: false,
-      acessarCadastros: false,
-      gerenciarUsuarios: false,
-      importarErp: false,
+    const basePadrao = PERMISSOES_PADRAO_PERFIL[novoPerfil] || PERMISSOES_PADRAO_PERFIL.ATENDENTE_PDV;
+    const customPerfil = templatesCustom[novoPerfil] || {};
+    const novasPermissoes: PermissoesUsuario = {
+      emitirPedidos: Boolean(customPerfil.emitirPedidos ?? basePadrao.emitirPedidos),
+      despacharPedidos: Boolean(customPerfil.despacharPedidos ?? basePadrao.despacharPedidos),
+      cancelarPedidos: Boolean(customPerfil.cancelarPedidos ?? basePadrao.cancelarPedidos),
+      editarPedidos: Boolean(customPerfil.editarPedidos ?? basePadrao.editarPedidos),
+      devolverPedidos: Boolean(customPerfil.devolverPedidos ?? basePadrao.devolverPedidos),
+      realizarAcertoCaixa: Boolean(customPerfil.realizarAcertoCaixa ?? basePadrao.realizarAcertoCaixa),
+      ajustarEstoque: Boolean(customPerfil.ajustarEstoque ?? basePadrao.ajustarEstoque),
+      verDashboardGerencial: Boolean(customPerfil.verDashboardGerencial ?? basePadrao.verDashboardGerencial),
+      acessarCadastros: Boolean(customPerfil.acessarCadastros ?? basePadrao.acessarCadastros),
+      gerenciarUsuarios: Boolean(customPerfil.gerenciarUsuarios ?? basePadrao.gerenciarUsuarios),
+      importarErp: Boolean(customPerfil.importarErp ?? basePadrao.importarErp),
     };
-
-    if (novoPerfil === 'ADMIN') {
-      novasPermissoes = {
-        emitirPedidos: true,
-        despacharPedidos: true,
-        cancelarPedidos: true,
-        editarPedidos: true,
-        devolverPedidos: true,
-        realizarAcertoCaixa: true,
-        ajustarEstoque: true,
-        verDashboardGerencial: true,
-        acessarCadastros: true,
-        gerenciarUsuarios: true,
-        importarErp: true,
-      };
-    } else if (novoPerfil === 'GERENTE') {
-      novasPermissoes = {
-        emitirPedidos: true,
-        despacharPedidos: true,
-        cancelarPedidos: true,
-        editarPedidos: true,
-        devolverPedidos: true,
-        realizarAcertoCaixa: true,
-        ajustarEstoque: true,
-        verDashboardGerencial: true,
-        acessarCadastros: true,
-        gerenciarUsuarios: false,
-        importarErp: true,
-      };
-    } else if (novoPerfil === 'ATENDENTE_PDV') {
-      novasPermissoes = {
-        emitirPedidos: true,
-        despacharPedidos: false,
-        cancelarPedidos: false,
-        editarPedidos: true,
-        devolverPedidos: false,
-        realizarAcertoCaixa: false,
-        ajustarEstoque: false,
-        verDashboardGerencial: false,
-        acessarCadastros: true,
-        gerenciarUsuarios: false,
-        importarErp: false,
-      };
-    } else if (novoPerfil === 'ENTREGADOR') {
-      novasPermissoes = {
-        emitirPedidos: false,
-        despacharPedidos: false,
-        cancelarPedidos: false,
-        editarPedidos: false,
-        devolverPedidos: true,
-        realizarAcertoCaixa: false,
-        ajustarEstoque: false,
-        verDashboardGerencial: false,
-        acessarCadastros: false,
-        gerenciarUsuarios: false,
-        importarErp: false,
-      };
-    }
 
     setUsuarioModal({
       ...usuarioModal,
@@ -490,12 +479,12 @@ export const GestaoUsuarios: React.FC<Props> = ({
       return;
     }
     const senhaInformada = String(usuarioModal.senha || '').trim();
-    if (!isEditando && senhaInformada.length < 4) {
-      setMensagemErro('Informe uma senha de acesso com pelo menos 4 caracteres para o novo usuário.');
+    if (!isEditando && senhaInformada.length < 6) {
+      setMensagemErro('Informe uma senha de acesso com pelo menos 6 caracteres para o novo usuário.');
       return;
     }
-    if (isEditando && senhaInformada.length > 0 && senhaInformada.length < 4) {
-      setMensagemErro('Se desejar alterar a senha, informe pelo menos 4 caracteres.');
+    if (isEditando && senhaInformada.length > 0 && senhaInformada.length < 6) {
+      setMensagemErro('Se desejar alterar a senha, informe pelo menos 6 caracteres.');
       return;
     }
 
@@ -530,6 +519,18 @@ export const GestaoUsuarios: React.FC<Props> = ({
 
   return (
     <div className="space-y-4 animate-fade-in">
+      {embeddedInCadastros && (
+        <TopBarActions>
+          <button
+            onClick={abrirModalNovo}
+            className="px-3 py-1.5 bg-blue-600 hover:bg-blue-500 text-white text-xs font-bold rounded-xl shadow-xs transition-all flex items-center gap-1.5 active:scale-95 shrink-0 cursor-pointer"
+          >
+            <Plus className="w-3.5 h-3.5" />
+            <span>Novo Usuário</span>
+          </button>
+        </TopBarActions>
+      )}
+
       {!embeddedInCadastros && (
         <>
           {/* Ações e Pesquisa Contextuais Montadas Diretamente na Barra Superior */}
@@ -634,6 +635,7 @@ export const GestaoUsuarios: React.FC<Props> = ({
                     <th className="py-2 px-3">Perfil / Nível</th>
                     <th className="py-2 px-3">Cargo / Função</th>
                     <th className="py-2 px-3">Contato</th>
+                    <th className="py-2 px-3">Cadastro</th>
                     <th className="py-2 px-3 text-center">Senha</th>
                     <th className="py-2 px-3 text-center">Permissões</th>
                     <th className="py-2 px-3 text-center">Status</th>
@@ -732,6 +734,15 @@ export const GestaoUsuarios: React.FC<Props> = ({
                           )}
                         </td>
 
+                        <td className="py-1.5 px-3 whitespace-nowrap">
+                          <div className="text-[11px] font-semibold text-slate-700 dark:text-slate-200">
+                            {formatarDataHora(u.criadoEm)}
+                          </div>
+                          <div className="text-[10px] text-slate-500">
+                            Acesso {formatarDataHora(u.ultimoAcesso)}
+                          </div>
+                        </td>
+
                         {/* Senha */}
                         <td className="py-1.5 px-3 text-center whitespace-nowrap">
                           <button
@@ -807,16 +818,22 @@ export const GestaoUsuarios: React.FC<Props> = ({
                         {/* Ações */}
                         <td className="py-1.5 px-3 text-right whitespace-nowrap">
                           <div className="flex items-center justify-end gap-1">
-                            {onTrocarUsuarioAtivo && !isCurrentUser && u.ativo && (
-                              <button
-                                type="button"
-                                onClick={() => onTrocarUsuarioAtivo(u)}
-                                className="px-1.5 py-0.5 rounded-md bg-slate-100 hover:bg-slate-200 dark:bg-slate-800 dark:hover:bg-slate-700 text-slate-700 dark:text-slate-300 text-[10px] font-bold transition-colors cursor-pointer"
-                                title="Assumir sessão deste usuário para testes"
-                              >
-                                Assumir
-                              </button>
-                            )}
+                            {!isCurrentUser &&
+                              u.ativo &&
+                              (onTrocarUsuarioAtivo ||
+                                usuarioLogado.perfil === 'ADMIN' ||
+                                usuarioLogado.perfil === 'SUPER_ADMIN' ||
+                                usuarioLogado.permissoes?.gerenciarUsuarios) && (
+                                <button
+                                  type="button"
+                                  disabled={assumindoId === u.id}
+                                  onClick={() => handleAssumirSessao(u)}
+                                  className="px-2 py-0.5 rounded-md bg-blue-50 hover:bg-blue-100 dark:bg-blue-950/60 dark:hover:bg-blue-900 text-blue-700 dark:text-blue-300 border border-blue-200 dark:border-blue-800 text-[10px] font-bold transition-colors cursor-pointer disabled:opacity-50"
+                                  title="Assumir sessão deste usuário"
+                                >
+                                  {assumindoId === u.id ? '...' : 'Assumir'}
+                                </button>
+                              )}
                             <button
                               type="button"
                               onClick={() => abrirModalEditar(u)}
@@ -997,7 +1014,7 @@ export const GestaoUsuarios: React.FC<Props> = ({
                     <label className="block font-bold text-slate-700 dark:text-slate-300 mb-1 flex items-center justify-between">
                       <span>Senha de Acesso {isEditando ? '' : '*'}</span>
                       <span className="text-[10px] text-slate-400">
-                        {isEditando ? 'Em branco mantém a atual' : 'Mín. 4 caracteres'}
+                        {isEditando ? 'Em branco mantém a atual' : 'Mín. 6 caracteres'}
                       </span>
                     </label>
                     <div className="relative">
@@ -1225,7 +1242,7 @@ export const GestaoUsuarios: React.FC<Props> = ({
             <form onSubmit={handleConfirmarTrocaSenhaDireta} className="p-4 space-y-3 text-xs">
               <div>
                 <label className="block font-bold text-slate-700 dark:text-slate-300 mb-1 flex items-center justify-between">
-                  <span>Nova Senha (mín. 4 caracteres) *</span>
+                  <span>Nova Senha (mín. 6 caracteres) *</span>
                   <button
                     type="button"
                     onClick={() => setMostrarSenhaDireta(!mostrarSenhaDireta)}
@@ -1238,10 +1255,10 @@ export const GestaoUsuarios: React.FC<Props> = ({
                 <input
                   type={mostrarSenhaDireta ? 'text' : 'password'}
                   required
-                  minLength={4}
+                  minLength={6}
                   value={novaSenhaDireta}
                   onChange={(e) => setNovaSenhaDireta(e.target.value)}
-                  placeholder="Digite a nova senha"
+                  placeholder="Digite a nova senha (mín. 6 chars)"
                   className="w-full p-2.5 rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 text-slate-900 dark:text-white font-mono"
                 />
               </div>
@@ -1252,7 +1269,7 @@ export const GestaoUsuarios: React.FC<Props> = ({
                 <input
                   type={mostrarSenhaDireta ? 'text' : 'password'}
                   required
-                  minLength={4}
+                  minLength={6}
                   value={confirmarSenhaDireta}
                   onChange={(e) => setConfirmarSenhaDireta(e.target.value)}
                   placeholder="Repita a nova senha"

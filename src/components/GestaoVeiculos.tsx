@@ -1,36 +1,66 @@
-import React, { useState, useRef, useEffect } from 'react';
-import { Veiculo, TipoVeiculo, StatusVeiculo } from '../types';
+import React, { useState, useRef, useEffect, useMemo } from 'react';
+import {
+  Veiculo,
+  TipoVeiculo,
+  StatusVeiculo,
+  FrotaAbastecimento,
+  FrotaManutencao,
+} from '../types';
 import { consultarFipeMarcas, MarcaFipe } from '../services/consultaApi';
+import { formatarDataHora, formatarMoeda } from '../lib/thermalPrinter';
 import {
   Car,
   Bike,
   Truck,
   Plus,
-  Search,
   Edit2,
   Trash2,
-  Gauge,
   Wrench,
   CheckCircle2,
   AlertCircle,
+  AlertTriangle,
   Filter,
   X,
-  Calendar,
-  Tag,
-  FileText,
   Sparkles,
   Upload,
   Loader2,
+  Fuel,
+  ShieldAlert,
+  Lock,
 } from 'lucide-react';
 
-import { TopBarActions } from './TopBarPortal';
+import { TopBarActions, TopBarTabs } from './TopBarPortal';
 import { useFeedback } from './FeedbackSystem';
+import { SegmentedTabs } from './SegmentedTabs';
 
 interface Props {
   veiculos: Veiculo[];
   buscaExterno?: string;
   onSaveVeiculo: (veiculo: Partial<Veiculo>) => Promise<void>;
   onDeleteVeiculo: (id: string) => Promise<void>;
+}
+
+type AbaFrota = 'VEICULOS' | 'ABASTECIMENTOS' | 'MANUTENCOES';
+
+function intervaloRevisaoKm(tipo: TipoVeiculo): number {
+  return tipo === 'MOTO' || tipo === 'TRICICLO' ? 5000 : 10000;
+}
+
+function avaliarRevisaoVeiculo(v: Veiculo): {
+  vencida: boolean;
+  alertaProximo: boolean;
+  kmDesdeRevisao: number;
+  intervalo: number;
+} {
+  const intervalo = intervaloRevisaoKm(v.tipo);
+  const base = Number(v.kmUltimaRevisao || 0);
+  const kmDesdeRevisao = Math.max(0, Number(v.kmAtual || 0) - base);
+  return {
+    vencida: kmDesdeRevisao >= intervalo,
+    alertaProximo: kmDesdeRevisao >= intervalo * 0.85 && kmDesdeRevisao < intervalo,
+    kmDesdeRevisao,
+    intervalo,
+  };
 }
 
 export const GestaoVeiculos: React.FC<Props> = ({
@@ -40,7 +70,8 @@ export const GestaoVeiculos: React.FC<Props> = ({
   onDeleteVeiculo,
 }) => {
   const { toast, confirmDialog, priorityAlert } = useFeedback();
-  const [busca, setBusca] = useState('');
+  const [abaAtiva, setAbaAtiva] = useState<AbaFrota>('VEICULOS');
+  const [busca] = useState('');
   const [filtroTipo, setFiltroTipo] = useState<string>('TODOS');
   const [filtroStatus, setFiltroStatus] = useState<string>('TODOS');
   const [isModalOpen, setIsModalOpen] = useState(false);
@@ -53,7 +84,7 @@ export const GestaoVeiculos: React.FC<Props> = ({
   const [ocrErrorMsg, setOcrErrorMsg] = useState('');
   const fileInputRef = useRef<HTMLInputElement>(null);
 
-  // Form State
+  // Form State Veículo
   const [placa, setPlaca] = useState('');
   const [modelo, setModelo] = useState('');
   const [tipo, setTipo] = useState<TipoVeiculo>('MOTO');
@@ -65,6 +96,63 @@ export const GestaoVeiculos: React.FC<Props> = ({
   const [observacoes, setObservacoes] = useState('');
   const [marcasFipe, setMarcasFipe] = useState<MarcaFipe[]>([]);
   const [carregandoMarcasFipe, setCarregandoMarcasFipe] = useState(false);
+
+  // Abastecimentos & Manutenções State
+  const [abastecimentos, setAbastecimentos] = useState<FrotaAbastecimento[]>([]);
+  const [manutencoes, setManutencoes] = useState<FrotaManutencao[]>([]);
+  const [carregandoFrotaExtra, setCarregandoFrotaExtra] = useState(false);
+  const [filtroVeiculoExtra, setFiltroVeiculoExtra] = useState<string>('TODOS');
+
+  // Modal Abastecimento
+  const [modalAbastAberto, setModalAbastAberto] = useState(false);
+  const [abastVeiculoId, setAbastVeiculoId] = useState('');
+  const [abastLitros, setAbastLitros] = useState('');
+  const [abastValor, setAbastValor] = useState('');
+  const [abastKm, setAbastKm] = useState('');
+  const [abastPosto, setAbastPosto] = useState('');
+  const [abastEntregadorNome, setAbastEntregadorNome] = useState('');
+  const [abastGerarConta, setAbastGerarConta] = useState(true);
+  const [abastPagoNaHora, setAbastPagoNaHora] = useState(true);
+  const [salvandoAbast, setSalvandoAbast] = useState(false);
+
+  // Modal Manutenção
+  const [modalManutAberto, setModalManutAberto] = useState(false);
+  const [manutVeiculoId, setManutVeiculoId] = useState('');
+  const [manutTipo, setManutTipo] = useState<'PREVENTIVA' | 'CORRETIVA'>('PREVENTIVA');
+  const [manutDescricao, setManutDescricao] = useState('');
+  const [manutOficina, setManutOficina] = useState('');
+  const [manutValor, setManutValor] = useState('');
+  const [manutKm, setManutKm] = useState('');
+  const [manutProximoKm, setManutProximoKm] = useState('');
+  const [manutStatus, setManutStatus] = useState<'AGENDADA' | 'EM_ANDAMENTO' | 'CONCLUIDA'>('CONCLUIDA');
+  const [manutGerarConta, setManutGerarConta] = useState(true);
+  const [salvandoManut, setSalvandoManut] = useState(false);
+
+  const carregarDadosFrotaExtra = async () => {
+    setCarregandoFrotaExtra(true);
+    try {
+      const [resAbast, resManut] = await Promise.all([
+        fetch('/api/frota/abastecimentos'),
+        fetch('/api/frota/manutencoes'),
+      ]);
+      if (resAbast.ok) {
+        const dataA = await resAbast.json().catch(() => []);
+        if (Array.isArray(dataA)) setAbastecimentos(dataA);
+      }
+      if (resManut.ok) {
+        const dataM = await resManut.json().catch(() => []);
+        if (Array.isArray(dataM)) setManutencoes(dataM);
+      }
+    } catch {
+      // Silencioso
+    } finally {
+      setCarregandoFrotaExtra(false);
+    }
+  };
+
+  useEffect(() => {
+    void carregarDadosFrotaExtra();
+  }, []);
 
   useEffect(() => {
     if (!isModalOpen) return;
@@ -82,6 +170,16 @@ export const GestaoVeiculos: React.FC<Props> = ({
       });
   }, [tipo, isModalOpen]);
 
+  const veiculosRevisaoVencida = useMemo(
+    () => veiculos.filter((v) => avaliarRevisaoVeiculo(v).vencida),
+    [veiculos]
+  );
+
+  const veiculosEmManutencao = useMemo(
+    () => veiculos.filter((v) => v.status === 'MANUTENCAO'),
+    [veiculos]
+  );
+
   const abrirModalNovo = () => {
     setVeiculoEditando(null);
     setPlaca('');
@@ -98,6 +196,35 @@ export const GestaoVeiculos: React.FC<Props> = ({
     setIsModalOpen(true);
   };
 
+  const abrirModalAbastecimento = (veiculoPre?: Veiculo) => {
+    const v = veiculoPre || veiculos[0];
+    setAbastVeiculoId(v?.id || '');
+    setAbastKm(v ? String(v.kmAtual || 0) : '');
+    setAbastLitros('');
+    setAbastValor('');
+    setAbastPosto('');
+    setAbastEntregadorNome('');
+    setAbastGerarConta(true);
+    setAbastPagoNaHora(true);
+    setModalAbastAberto(true);
+  };
+
+  const abrirModalManutencao = (veiculoPre?: Veiculo) => {
+    const v = veiculoPre || veiculos[0];
+    setManutVeiculoId(v?.id || '');
+    setManutTipo('PREVENTIVA');
+    setManutDescricao('');
+    setManutOficina('');
+    setManutValor('');
+    setManutKm(v ? String(v.kmAtual || 0) : '');
+    setManutProximoKm(
+      v ? String((v.kmAtual || 0) + intervaloRevisaoKm(v.tipo)) : ''
+    );
+    setManutStatus('CONCLUIDA');
+    setManutGerarConta(true);
+    setModalManutAberto(true);
+  };
+
   const handleProcessarDocumento = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
     if (!file) return;
@@ -107,53 +234,52 @@ export const GestaoVeiculos: React.FC<Props> = ({
     setOcrSuccessMsg('');
 
     try {
-      const reader = new FileReader();
-      reader.onload = async (evt) => {
-        const base64Data = evt.target?.result as string;
-        if (!base64Data) {
-          throw new Error('Falha ao ler arquivo do documento');
-        }
+      const base64Data = await new Promise<string>((resolve, reject) => {
+        const reader = new FileReader();
+        reader.onerror = () => reject(new Error('Falha ao ler arquivo do documento'));
+        reader.onload = (evt) => resolve(String(evt.target?.result || ''));
+        reader.readAsDataURL(file);
+      });
 
-        const res = await fetch('/api/ocr/veiculo', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ imageBase64: base64Data, mimeType: file.type }),
-        });
+      if (!base64Data) throw new Error('Falha ao ler arquivo do documento');
 
-        const data = await res.json();
-        if (!res.ok || !data.success) {
-          throw new Error(data.error || data.message || 'Erro ao processar documento');
-        }
+      const res = await fetch('/api/ocr/veiculo', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ imageBase64: base64Data, mimeType: file.type }),
+      });
 
-        const d = data.dados || {};
-        if (!isModalOpen) {
-          abrirModalNovo();
-        }
+      const data = await res.json();
+      if (!res.ok || !data.success) {
+        throw new Error(data.error || data.message || 'Erro ao processar documento');
+      }
 
-        if (d.placa) setPlaca(d.placa.toUpperCase().replace(/[^A-Z0-9]/g, ''));
-        if (d.modelo) setModelo(d.modelo);
-        if (d.tipo && ['MOTO', 'CARRO', 'TRICICLO', 'CAMINHAO', 'OUTRO'].includes(d.tipo)) {
-          setTipo(d.tipo as TipoVeiculo);
-        }
-        if (d.ano) setAno(String(d.ano));
-        if (d.cor) setCor(d.cor);
+      const d = data.dados || {};
+      if (!isModalOpen) abrirModalNovo();
 
-        let obsComp = [];
-        if (d.renavam) obsComp.push(`RENAVAM: ${d.renavam}`);
-        if (d.chassi) obsComp.push(`Chassi: ${d.chassi}`);
-        if (d.observacoes) obsComp.push(d.observacoes);
+      if (d.placa) setPlaca(String(d.placa).toUpperCase().replace(/[^A-Z0-9]/g, ''));
+      if (d.modelo) setModelo(d.modelo);
+      if (d.tipo && ['MOTO', 'CARRO', 'TRICICLO', 'CAMINHAO', 'OUTRO'].includes(d.tipo)) {
+        setTipo(d.tipo as TipoVeiculo);
+      }
+      if (d.ano) setAno(String(d.ano));
+      if (d.cor) setCor(d.cor);
 
-        if (obsComp.length > 0) {
-          setObservacoes((prev) => (prev ? `${prev} | ${obsComp.join(' - ')}` : obsComp.join(' - ')));
-        }
+      const obsComp: string[] = [];
+      if (d.renavam) obsComp.push(`RENAVAM: ${d.renavam}`);
+      if (d.chassi) obsComp.push(`Chassi: ${d.chassi}`);
+      if (d.observacoes) obsComp.push(d.observacoes);
 
-        setOcrSuccessMsg('Documento lido com sucesso pela IA! Verifique os dados abaixo.');
-      };
+      if (obsComp.length > 0) {
+        setObservacoes((prev) => (prev ? `${prev} | ${obsComp.join(' - ')}` : obsComp.join(' - ')));
+      }
 
-      reader.readAsDataURL(file);
+      setOcrSuccessMsg('Documento lido com sucesso pela IA! Verifique os dados abaixo.');
     } catch (err: any) {
       console.error('Erro no OCR:', err);
-      setOcrErrorMsg('Não foi possível extrair os dados do documento: ' + (err.message || 'Erro desconhecido'));
+      setOcrErrorMsg(
+        'Não foi possível extrair os dados do documento: ' + (err.message || 'Erro desconhecido')
+      );
     } finally {
       setOcrLoading(false);
       if (fileInputRef.current) fileInputRef.current.value = '';
@@ -229,16 +355,122 @@ export const GestaoVeiculos: React.FC<Props> = ({
     }
   };
 
+  const handleSalvarAbastecimento = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!abastVeiculoId || !(Number(abastLitros) > 0) || !(Number(abastKm) > 0)) {
+      toast.aviso('Selecione o veículo e informe litros e odômetro válidos.');
+      return;
+    }
+    setSalvandoAbast(true);
+    try {
+      const res = await fetch('/api/frota/abastecimentos', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          veiculoId: abastVeiculoId,
+          litros: Number(abastLitros),
+          valorTotal: Number(abastValor) || 0,
+          kmOdometro: Number(abastKm),
+          posto: abastPosto.trim() || undefined,
+          entregadorNome: abastEntregadorNome.trim() || undefined,
+          gerarContaPagar: abastGerarConta,
+          pagoNaHora: abastPagoNaHora,
+        }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) throw new Error(data.error || 'Erro ao registrar abastecimento');
+
+      toast.sucesso(
+        data.consumoKml
+          ? `Abastecimento salvo! Consumo calculado: ${data.consumoKml} km/L.`
+          : 'Abastecimento registrado com sucesso!'
+      );
+      setModalAbastAberto(false);
+      await carregarDadosFrotaExtra();
+    } catch (err: any) {
+      toast.erro(err.message || 'Erro ao salvar abastecimento');
+    } finally {
+      setSalvandoAbast(false);
+    }
+  };
+
+  const handleSalvarManutencao = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!manutVeiculoId || !manutDescricao.trim()) {
+      toast.aviso('Selecione o veículo e informe a descrição da manutenção.');
+      return;
+    }
+    setSalvandoManut(true);
+    try {
+      const res = await fetch('/api/frota/manutencoes', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          veiculoId: manutVeiculoId,
+          tipo: manutTipo,
+          descricao: manutDescricao.trim(),
+          oficina: manutOficina.trim() || undefined,
+          valorTotal: Number(manutValor) || 0,
+          kmOdometro: Number(manutKm) || 0,
+          proximoKmRevisao: manutProximoKm ? Number(manutProximoKm) : undefined,
+          status: manutStatus,
+          gerarContaPagar: manutGerarConta,
+        }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) throw new Error(data.error || 'Erro ao registrar manutenção');
+
+      toast.sucesso('Manutenção registrada com sucesso!');
+      setModalManutAberto(false);
+      await carregarDadosFrotaExtra();
+    } catch (err: any) {
+      toast.erro(err.message || 'Erro ao salvar manutenção');
+    } finally {
+      setSalvandoManut(false);
+    }
+  };
+
+  const handleAtualizarStatusManutencao = async (
+    m: FrotaManutencao,
+    novoStatus: 'EM_ANDAMENTO' | 'CONCLUIDA'
+  ) => {
+    try {
+      const res = await fetch(`/api/frota/manutencoes/${m.id}`, {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ status: novoStatus }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) throw new Error(data.error || 'Erro ao atualizar manutenção');
+      toast.sucesso(
+        novoStatus === 'CONCLUIDA'
+          ? 'Manutenção concluída! Revisão do veículo atualizada.'
+          : 'Veículo marcado em manutenção.'
+      );
+      await carregarDadosFrotaExtra();
+    } catch (err: any) {
+      toast.erro(err.message || 'Erro ao atualizar status');
+    }
+  };
+
   const veiculosFiltrados = veiculos.filter((v) => {
     const termo = (buscaExterno !== undefined ? buscaExterno : busca).toLowerCase();
     const matchBusca =
-      v.placa.toLowerCase().includes(termo) ||
-      v.modelo.toLowerCase().includes(termo) ||
+      (v.placa || '').toLowerCase().includes(termo) ||
+      (v.modelo || '').toLowerCase().includes(termo) ||
       (v.cor && v.cor.toLowerCase().includes(termo));
     const matchTipo = filtroTipo === 'TODOS' || v.tipo === filtroTipo;
     const matchStatus = filtroStatus === 'TODOS' || v.status === filtroStatus;
     return matchBusca && matchTipo && matchStatus;
   });
+
+  const abastecimentosFiltrados = abastecimentos.filter(
+    (a) => filtroVeiculoExtra === 'TODOS' || a.veiculoId === filtroVeiculoExtra
+  );
+
+  const manutencoesFiltradas = manutencoes.filter(
+    (m) => filtroVeiculoExtra === 'TODOS' || m.veiculoId === filtroVeiculoExtra
+  );
 
   const getTipoIcon = (t: TipoVeiculo) => {
     switch (t) {
@@ -273,8 +505,8 @@ export const GestaoVeiculos: React.FC<Props> = ({
       case 'MANUTENCAO':
         return (
           <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-xs font-semibold bg-rose-100 text-rose-800 dark:bg-rose-950/80 dark:text-rose-300">
-            <Wrench className="w-3.5 h-3.5" />
-            Manutenção
+            <Lock className="w-3 h-3" />
+            Em Manutenção
           </span>
         );
       default:
@@ -284,7 +516,6 @@ export const GestaoVeiculos: React.FC<Props> = ({
 
   return (
     <div className="space-y-4 animate-fade-in">
-      {/* Hidden File Input for OCR */}
       <input
         type="file"
         ref={fileInputRef}
@@ -293,8 +524,21 @@ export const GestaoVeiculos: React.FC<Props> = ({
         className="hidden"
       />
 
-      {/* Ações Contextuais no TopBar */}
       <TopBarActions>
+        <button
+          onClick={() => abrirModalAbastecimento()}
+          className="px-3 py-1.5 bg-amber-600 hover:bg-amber-500 text-white text-xs font-bold rounded-xl shadow-xs transition-all flex items-center gap-1.5 active:scale-95 shrink-0 cursor-pointer"
+        >
+          <Fuel className="w-3.5 h-3.5" />
+          <span>Abastecer</span>
+        </button>
+        <button
+          onClick={() => abrirModalManutencao()}
+          className="px-3 py-1.5 bg-indigo-600 hover:bg-indigo-500 text-white text-xs font-bold rounded-xl shadow-xs transition-all flex items-center gap-1.5 active:scale-95 shrink-0 cursor-pointer"
+        >
+          <Wrench className="w-3.5 h-3.5" />
+          <span>Manutenção</span>
+        </button>
         <button
           onClick={abrirModalNovo}
           className="px-3 py-1.5 bg-blue-600 hover:bg-blue-500 text-white text-xs font-bold rounded-xl shadow-xs transition-all flex items-center gap-1.5 active:scale-95 shrink-0 cursor-pointer"
@@ -304,154 +548,476 @@ export const GestaoVeiculos: React.FC<Props> = ({
         </button>
       </TopBarActions>
 
-      {/* Filtros Secundários Rápidos */}
-      <div className="flex flex-wrap items-center justify-between gap-2.5 text-xs">
-        <div className="flex items-center gap-2">
-          <Filter className="w-3.5 h-3.5 text-slate-400 shrink-0" />
-          <select
-            value={filtroTipo}
-            onChange={(e) => setFiltroTipo(e.target.value)}
-            className="py-1 px-2.5 bg-slate-100 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-xl text-xs font-semibold text-slate-800 dark:text-slate-200 focus:outline-none"
-          >
-            <option value="TODOS">Todos os Tipos ({veiculos.length})</option>
-            <option value="MOTO">Motos</option>
-            <option value="CARRO">Carros / Furgões</option>
-            <option value="TRICICLO">Triciclos</option>
-            <option value="CAMINHAO">Caminhões</option>
-            <option value="OUTRO">Outros</option>
-          </select>
+      {/* Alertas Visuais de Revisão Vencida e Veículos Bloqueados em Manutenção */}
+      {(veiculosRevisaoVencida.length > 0 || veiculosEmManutencao.length > 0) && (
+        <div className="grid grid-cols-1 md:grid-cols-2 gap-2.5 text-xs">
+          {veiculosRevisaoVencida.length > 0 && (
+            <div className="p-3 rounded-xl bg-amber-50 dark:bg-amber-950/40 border border-amber-300 dark:border-amber-800 text-amber-900 dark:text-amber-200 flex items-start gap-2">
+              <AlertTriangle className="w-4 h-4 text-amber-600 shrink-0 mt-0.5" />
+              <div>
+                <div className="font-black">
+                  {veiculosRevisaoVencida.length} veículo(s) com revisão preventiva vencida
+                </div>
+                <div className="text-[11px] opacity-90">
+                  {veiculosRevisaoVencida
+                    .map(
+                      (v) =>
+                        `${v.modelo} (${v.placa}: +${avaliarRevisaoVeiculo(v).kmDesdeRevisao.toLocaleString('pt-BR')} km)`
+                    )
+                    .join(' • ')}
+                </div>
+              </div>
+            </div>
+          )}
 
+          {veiculosEmManutencao.length > 0 && (
+            <div className="p-3 rounded-xl bg-rose-50 dark:bg-rose-950/40 border border-rose-300 dark:border-rose-800 text-rose-900 dark:text-rose-200 flex items-start gap-2">
+              <ShieldAlert className="w-4 h-4 text-rose-600 shrink-0 mt-0.5" />
+              <div>
+                <div className="font-black">
+                  {veiculosEmManutencao.length} veículo(s) bloqueado(s) em manutenção
+                </div>
+                <div className="text-[11px] opacity-90">
+                  Bloqueados para abertura de novos turnos:{' '}
+                  {veiculosEmManutencao.map((v) => `${v.modelo} (${v.placa})`).join(', ')}
+                </div>
+              </div>
+            </div>
+          )}
+        </div>
+      )}
+
+      <TopBarTabs>
+        <SegmentedTabs<AbaFrota>
+          tabs={[
+            { id: 'VEICULOS', label: 'Veículos', badge: veiculos.length },
+            { id: 'ABASTECIMENTOS', label: 'Abastecimentos', badge: abastecimentos.length },
+            { id: 'MANUTENCOES', label: 'Manutenções', badge: manutencoes.length },
+          ]}
+          activeTab={abaAtiva}
+          onChange={setAbaAtiva}
+          variant="topbar"
+          size="sm"
+        />
+      </TopBarTabs>
+
+      {abaAtiva !== 'VEICULOS' && (
+        <div className="flex flex-wrap items-center justify-end gap-2">
           <select
-            value={filtroStatus}
-            onChange={(e) => setFiltroStatus(e.target.value)}
-            className="py-1 px-2.5 bg-slate-100 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-xl text-xs font-semibold text-slate-800 dark:text-slate-200 focus:outline-none"
+            value={filtroVeiculoExtra}
+            onChange={(e) => setFiltroVeiculoExtra(e.target.value)}
+            className="py-1.5 px-3 bg-slate-100 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-xl text-xs font-bold text-slate-800 dark:text-slate-200"
           >
-            <option value="TODOS">Todos os Status</option>
-            <option value="DISPONIVEL">Disponíveis</option>
-            <option value="EM_USO">Em Uso</option>
-            <option value="MANUTENCAO">Em Manutenção</option>
+            <option value="TODOS">Todos os Veículos</option>
+            {veiculos.map((v) => (
+              <option key={v.id} value={v.id}>
+                {v.modelo} ({v.placa})
+              </option>
+            ))}
           </select>
         </div>
+      )}
 
-        {ocrSuccessMsg && (
-          <span className="text-[11px] font-bold text-emerald-600 dark:text-emerald-400 flex items-center gap-1">
-            <CheckCircle2 className="w-3.5 h-3.5" /> {ocrSuccessMsg}
-          </span>
-        )}
-        {ocrErrorMsg && (
-          <span className="text-[11px] font-bold text-rose-600 dark:text-rose-400 flex items-center gap-1">
-            <AlertCircle className="w-3.5 h-3.5" /> {ocrErrorMsg}
-          </span>
-        )}
-      </div>
+      {/* ABA 1: VEÍCULOS */}
+      {abaAtiva === 'VEICULOS' && (
+        <>
+          <div className="flex flex-wrap items-center justify-between gap-2.5 text-xs">
+            <div className="flex items-center gap-2">
+              <Filter className="w-3.5 h-3.5 text-slate-400 shrink-0" />
+              <select
+                value={filtroTipo}
+                onChange={(e) => setFiltroTipo(e.target.value)}
+                className="py-1 px-2.5 bg-slate-100 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-xl text-xs font-semibold text-slate-800 dark:text-slate-200 focus:outline-none"
+              >
+                <option value="TODOS">Todos os Tipos ({veiculos.length})</option>
+                <option value="MOTO">Motos</option>
+                <option value="CARRO">Carros / Furgões</option>
+                <option value="TRICICLO">Triciclos</option>
+                <option value="CAMINHAO">Caminhões</option>
+                <option value="OUTRO">Outros</option>
+              </select>
 
-      {/* Grid of Vehicles */}
-      {veiculosFiltrados.length === 0 ? (
-        <div className="text-center py-12 bg-[#eaecf0] dark:bg-slate-900/90 rounded-2xl border border-slate-300 dark:border-slate-800 p-8 shadow-xs">
-          <Car className="w-12 h-12 text-slate-300 dark:text-slate-600 mx-auto mb-3" />
-          <p className="text-base font-bold text-slate-700 dark:text-slate-200">Nenhum veículo encontrado</p>
-          <p className="text-xs text-slate-500 dark:text-slate-400 mt-1">
-            Ajuste os filtros de pesquisa ou cadastre um novo veículo para a frota.
-          </p>
-        </div>
-      ) : (
-        <div className="bg-[#eaecf0] dark:bg-slate-900/90 rounded-2xl border border-slate-300 dark:border-slate-800 shadow-xs overflow-hidden">
-          <div className="overflow-x-auto">
-            <table className="w-full text-left border-collapse text-xs">
-              <thead>
-                <tr className="border-b border-slate-200 dark:border-slate-800 bg-slate-50/80 dark:bg-slate-800/60 text-[11px] font-bold uppercase tracking-wider text-slate-500 dark:text-slate-400 select-none">
-                  <th className="py-2 px-3">Veículo / Modelo</th>
-                  <th className="py-2 px-3">Placa</th>
-                  <th className="py-2 px-3">Tipo</th>
-                  <th className="py-2 px-3 text-center">Status</th>
-                  <th className="py-2 px-3 text-right">Odômetro Atual</th>
-                  <th className="py-2 px-3 text-right">Última Revisão</th>
-                  <th className="py-2 px-3">Ano / Cor</th>
-                  <th className="py-2 px-3 text-right">Ações</th>
-                </tr>
-              </thead>
-              <tbody className="divide-y divide-slate-100 dark:divide-slate-800/80 font-medium">
-                {veiculosFiltrados.map((v) => (
-                  <tr
-                    key={v.id}
-                    className="hover:bg-blue-50/40 dark:hover:bg-slate-800/40 transition-colors group"
-                  >
-                    <td className="py-1.5 px-3">
-                      <div className="flex items-center gap-2">
-                        <div className="p-1.5 bg-slate-100 dark:bg-slate-800 rounded-lg text-slate-600 dark:text-slate-300 shrink-0">
-                          {getTipoIcon(v.tipo)}
-                        </div>
-                        <div>
-                          <span className="font-bold text-slate-900 dark:text-white text-xs block">
-                            {v.modelo}
-                          </span>
-                          {v.observacoes && (
-                            <span className="text-[10px] text-slate-400 italic block truncate max-w-xs">
-                              {v.observacoes}
+              <select
+                value={filtroStatus}
+                onChange={(e) => setFiltroStatus(e.target.value)}
+                className="py-1 px-2.5 bg-slate-100 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-xl text-xs font-semibold text-slate-800 dark:text-slate-200 focus:outline-none"
+              >
+                <option value="TODOS">Todos os Status</option>
+                <option value="DISPONIVEL">Disponíveis</option>
+                <option value="EM_USO">Em Uso</option>
+                <option value="MANUTENCAO">Em Manutenção</option>
+              </select>
+            </div>
+
+            {ocrSuccessMsg && (
+              <span className="text-[11px] font-bold text-emerald-600 dark:text-emerald-400 flex items-center gap-1">
+                <CheckCircle2 className="w-3.5 h-3.5" /> {ocrSuccessMsg}
+              </span>
+            )}
+            {ocrErrorMsg && (
+              <span className="text-[11px] font-bold text-rose-600 dark:text-rose-400 flex items-center gap-1">
+                <AlertCircle className="w-3.5 h-3.5" /> {ocrErrorMsg}
+              </span>
+            )}
+          </div>
+
+          {veiculosFiltrados.length === 0 ? (
+            <div className="text-center py-12 bg-[#eaecf0] dark:bg-slate-900/90 rounded-2xl border border-slate-300 dark:border-slate-800 p-8 shadow-xs">
+              <Car className="w-12 h-12 text-slate-300 dark:text-slate-600 mx-auto mb-3" />
+              <p className="text-base font-bold text-slate-700 dark:text-slate-200">
+                Nenhum veículo encontrado
+              </p>
+              <p className="text-xs text-slate-500 dark:text-slate-400 mt-1">
+                Ajuste os filtros de pesquisa ou cadastre um novo veículo para a frota.
+              </p>
+            </div>
+          ) : (
+            <div className="bg-[#eaecf0] dark:bg-slate-900/90 rounded-2xl border border-slate-300 dark:border-slate-800 shadow-xs overflow-hidden">
+              <div className="overflow-x-auto">
+                <table className="w-full text-left border-collapse text-xs">
+                  <thead>
+                    <tr className="border-b border-slate-200 dark:border-slate-800 bg-slate-50/80 dark:bg-slate-800/60 text-[11px] font-bold uppercase tracking-wider text-slate-500 dark:text-slate-400 select-none">
+                      <th className="py-2 px-3">Veículo / Modelo</th>
+                      <th className="py-2 px-3">Placa</th>
+                      <th className="py-2 px-3">Tipo</th>
+                      <th className="py-2 px-3 text-center">Status</th>
+                      <th className="py-2 px-3 text-right">Odômetro Atual</th>
+                      <th className="py-2 px-3 text-right">Revisão</th>
+                      <th className="py-2 px-3">Ano / Cor</th>
+                      <th className="py-2 px-3">Cadastro</th>
+                      <th className="py-2 px-3 text-right">Ações</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-slate-100 dark:divide-slate-800/80 font-medium">
+                    {veiculosFiltrados.map((v) => {
+                      const rev = avaliarRevisaoVeiculo(v);
+                      return (
+                        <tr
+                          key={v.id}
+                          className="hover:bg-blue-50/40 dark:hover:bg-slate-800/40 transition-colors group"
+                        >
+                          <td className="py-1.5 px-3">
+                            <div className="flex items-center gap-2">
+                              <div className="p-1.5 bg-slate-100 dark:bg-slate-800 rounded-lg text-slate-600 dark:text-slate-300 shrink-0">
+                                {getTipoIcon(v.tipo)}
+                              </div>
+                              <div>
+                                <span className="font-bold text-slate-900 dark:text-white text-xs block">
+                                  {v.modelo}
+                                </span>
+                                {v.observacoes && (
+                                  <span className="text-[10px] text-slate-400 italic block truncate max-w-xs">
+                                    {v.observacoes}
+                                  </span>
+                                )}
+                              </div>
+                            </div>
+                          </td>
+                          <td className="py-1.5 px-3">
+                            <span className="font-mono text-xs font-bold text-slate-700 dark:text-slate-200 bg-slate-100 dark:bg-slate-800 px-2 py-0.5 rounded border border-slate-300 dark:border-slate-700">
+                              {v.placa}
                             </span>
-                          )}
-                        </div>
-                      </div>
-                    </td>
-                    <td className="py-1.5 px-3">
-                      <span className="font-mono text-xs font-bold text-slate-700 dark:text-slate-200 bg-slate-100 dark:bg-slate-800 px-2 py-0.5 rounded border border-slate-300 dark:border-slate-700">
-                        {v.placa}
-                      </span>
-                    </td>
-                    <td className="py-1.5 px-3">
-                      <span className="text-slate-600 dark:text-slate-300 font-semibold">{v.tipo}</span>
-                    </td>
-                    <td className="py-1.5 px-3 text-center">
-                      {getStatusBadge(v.status)}
-                    </td>
-                    <td className="py-1.5 px-3 text-right">
-                      <span className="font-black text-slate-900 dark:text-white text-xs">
-                        {v.kmAtual.toLocaleString('pt-BR')} km
-                      </span>
-                    </td>
-                    <td className="py-1.5 px-3 text-right">
-                      {v.kmUltimaRevisao !== undefined ? (
-                        <span className="text-slate-600 dark:text-slate-300 text-xs">
-                          {v.kmUltimaRevisao.toLocaleString('pt-BR')} km
-                        </span>
-                      ) : (
-                        <span className="text-slate-400 text-[11px]">—</span>
-                      )}
-                    </td>
-                    <td className="py-1.5 px-3">
-                      <span className="text-slate-600 dark:text-slate-300 text-xs">
-                        {v.ano || 'N/I'} • {v.cor || 'N/I'}
-                      </span>
-                    </td>
-                    <td className="py-1.5 px-3 text-right">
-                      <div className="flex items-center justify-end gap-1">
-                        <button
-                          onClick={() => abrirModalEdicao(v)}
-                          title="Editar veículo"
-                          className="p-1.5 rounded-lg text-blue-600 hover:bg-blue-50 dark:hover:bg-blue-950/40 transition-colors"
-                        >
-                          <Edit2 className="w-3.5 h-3.5" />
-                        </button>
-                        <button
-                          onClick={() => handleExcluir(v)}
-                          title="Excluir veículo"
-                          className="p-1.5 rounded-lg text-rose-500 hover:bg-rose-50 dark:hover:bg-rose-950/40 transition-colors"
-                        >
-                          <Trash2 className="w-3.5 h-3.5" />
-                        </button>
-                      </div>
-                    </td>
-                  </tr>
-                ))}
-              </tbody>
-            </table>
+                          </td>
+                          <td className="py-1.5 px-3">
+                            <span className="text-slate-600 dark:text-slate-300 font-semibold">
+                              {v.tipo}
+                            </span>
+                          </td>
+                          <td className="py-1.5 px-3 text-center">{getStatusBadge(v.status)}</td>
+                          <td className="py-1.5 px-3 text-right">
+                            <span className="font-black text-slate-900 dark:text-white text-xs">
+                              {Number(v.kmAtual || 0).toLocaleString('pt-BR')} km
+                            </span>
+                          </td>
+                          <td className="py-1.5 px-3 text-right">
+                            <div className="flex flex-col items-end gap-0.5">
+                              <span className="text-slate-600 dark:text-slate-300 text-xs">
+                                {v.kmUltimaRevisao !== undefined
+                                  ? `${v.kmUltimaRevisao.toLocaleString('pt-BR')} km`
+                                  : '0 km'}
+                              </span>
+                              {rev.vencida ? (
+                                <span className="px-1.5 py-0.5 rounded bg-rose-100 text-rose-800 font-black text-[9px]">
+                                  ⚠️ Vencida (+{rev.kmDesdeRevisao.toLocaleString('pt-BR')} km)
+                                </span>
+                              ) : rev.alertaProximo ? (
+                                <span className="px-1.5 py-0.5 rounded bg-amber-100 text-amber-800 font-bold text-[9px]">
+                                  Revisão próxima ({rev.kmDesdeRevisao.toLocaleString('pt-BR')}/{rev.intervalo.toLocaleString('pt-BR')})
+                                </span>
+                              ) : (
+                                <span className="text-[10px] text-emerald-600 font-semibold">
+                                  Em dia
+                                </span>
+                              )}
+                            </div>
+                          </td>
+                          <td className="py-1.5 px-3">
+                            <span className="text-slate-600 dark:text-slate-300 text-xs">
+                              {v.ano || 'N/I'} • {v.cor || 'N/I'}
+                            </span>
+                          </td>
+                          <td className="py-1.5 px-3 whitespace-nowrap text-slate-600 dark:text-slate-300">
+                            {formatarDataHora(v.criadoEm)}
+                          </td>
+                          <td className="py-1.5 px-3 text-right">
+                            <div className="flex items-center justify-end gap-1">
+                              <button
+                                onClick={() => abrirModalAbastecimento(v)}
+                                title="Registrar abastecimento"
+                                className="p-1.5 rounded-lg text-amber-600 hover:bg-amber-50 dark:hover:bg-amber-950/40 transition-colors cursor-pointer"
+                              >
+                                <Fuel className="w-3.5 h-3.5" />
+                              </button>
+                              <button
+                                onClick={() => abrirModalManutencao(v)}
+                                title="Registrar manutenção"
+                                className="p-1.5 rounded-lg text-indigo-600 hover:bg-indigo-50 dark:hover:bg-indigo-950/40 transition-colors cursor-pointer"
+                              >
+                                <Wrench className="w-3.5 h-3.5" />
+                              </button>
+                              <button
+                                onClick={() => abrirModalEdicao(v)}
+                                title="Editar veículo"
+                                className="p-1.5 rounded-lg text-blue-600 hover:bg-blue-50 dark:hover:bg-blue-950/40 transition-colors cursor-pointer"
+                              >
+                                <Edit2 className="w-3.5 h-3.5" />
+                              </button>
+                              <button
+                                onClick={() => handleExcluir(v)}
+                                title="Excluir veículo"
+                                className="p-1.5 rounded-lg text-rose-500 hover:bg-rose-50 dark:hover:bg-rose-950/40 transition-colors cursor-pointer"
+                              >
+                                <Trash2 className="w-3.5 h-3.5" />
+                              </button>
+                            </div>
+                          </td>
+                        </tr>
+                      );
+                    })}
+                  </tbody>
+                </table>
+              </div>
+
+              <div className="py-2 px-3.5 border-t border-slate-200 dark:border-slate-800 bg-slate-50/50 dark:bg-slate-800/40 flex flex-col sm:flex-row items-center justify-between text-xs text-slate-500 dark:text-slate-400 gap-2">
+                <span>
+                  Mostrando <strong>{veiculosFiltrados.length}</strong> de{' '}
+                  <strong>{veiculos.length}</strong> veículos cadastrados
+                </span>
+              </div>
+            </div>
+          )}
+        </>
+      )}
+
+      {/* ABA 2: ABASTECIMENTOS */}
+      {abaAtiva === 'ABASTECIMENTOS' && (
+        <div className="bg-[#eaecf0] dark:bg-slate-900/90 rounded-2xl border border-slate-300 dark:border-slate-800 shadow-xs overflow-hidden">
+          <div className="p-3 border-b border-slate-200 dark:border-slate-800 flex items-center justify-between">
+            <div>
+              <h3 className="font-black text-slate-900 dark:text-white text-sm">
+                Histórico de Abastecimentos & Consumo (km/L)
+              </h3>
+              <p className="text-[11px] text-slate-500">
+                Atualiza odômetro do veículo e gera despesa na categoria FROTA em Contas a Pagar
+              </p>
+            </div>
+            <button
+              type="button"
+              onClick={() => abrirModalAbastecimento()}
+              className="px-3 py-1.5 rounded-xl bg-amber-600 hover:bg-amber-500 text-white font-bold text-xs flex items-center gap-1.5 cursor-pointer"
+            >
+              <Plus className="w-3.5 h-3.5" />
+              <span>Lançar Abastecimento</span>
+            </button>
           </div>
 
-          <div className="py-2 px-3.5 border-t border-slate-200 dark:border-slate-800 bg-slate-50/50 dark:bg-slate-800/40 flex flex-col sm:flex-row items-center justify-between text-xs text-slate-500 dark:text-slate-400 gap-2">
-            <span>
-              Mostrando <strong>{veiculosFiltrados.length}</strong> de <strong>{veiculos.length}</strong> veículos cadastrados
-            </span>
+          {carregandoFrotaExtra ? (
+            <div className="py-10 text-center text-xs text-slate-500">Carregando abastecimentos...</div>
+          ) : abastecimentosFiltrados.length === 0 ? (
+            <div className="py-12 text-center text-xs text-slate-500">
+              <Fuel className="w-10 h-10 mx-auto mb-2 opacity-30" />
+              Nenhum abastecimento registrado até o momento.
+            </div>
+          ) : (
+            <div className="overflow-x-auto">
+              <table className="w-full text-left border-collapse text-xs">
+                <thead>
+                  <tr className="bg-slate-50 dark:bg-slate-800/60 border-b border-slate-200 dark:border-slate-800 text-[10px] font-bold uppercase text-slate-500">
+                    <th className="py-2 px-3">Data</th>
+                    <th className="py-2 px-3">Veículo / Placa</th>
+                    <th className="py-2 px-3">Posto / Motorista</th>
+                    <th className="py-2 px-3 text-right">Odômetro</th>
+                    <th className="py-2 px-3 text-right">Litros</th>
+                    <th className="py-2 px-3 text-right">Consumo</th>
+                    <th className="py-2 px-3 text-right">Valor Total</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-slate-200 dark:divide-slate-800">
+                  {abastecimentosFiltrados.map((a) => (
+                    <tr key={a.id} className="hover:bg-slate-50/70 dark:hover:bg-slate-800/40">
+                      <td className="py-2 px-3 whitespace-nowrap font-mono text-[11px]">
+                        {formatarDataHora(a.dataAbastecimento)}
+                      </td>
+                      <td className="py-2 px-3 font-bold text-slate-900 dark:text-white">
+                        {a.veiculoPlaca}
+                      </td>
+                      <td className="py-2 px-3 text-slate-600 dark:text-slate-300">
+                        {a.posto || 'Posto não informado'}
+                        {a.entregadorNome ? ` • ${a.entregadorNome}` : ''}
+                      </td>
+                      <td className="py-2 px-3 text-right font-mono">
+                        {a.kmOdometro.toLocaleString('pt-BR')} km
+                      </td>
+                      <td className="py-2 px-3 text-right font-mono">
+                        {Number(a.litros).toFixed(2)} L
+                      </td>
+                      <td className="py-2 px-3 text-right">
+                        {a.consumoKml ? (
+                          <span className="px-2 py-0.5 rounded-full bg-emerald-100 text-emerald-800 font-black font-mono text-[10px]">
+                            {a.consumoKml.toFixed(2)} km/L
+                          </span>
+                        ) : (
+                          <span className="text-slate-400">—</span>
+                        )}
+                      </td>
+                      <td className="py-2 px-3 text-right font-black font-mono text-slate-900 dark:text-white">
+                        {formatarMoeda(a.valorTotal)}
+                        {a.contaPagarId && (
+                          <span className="block text-[9px] text-blue-600 font-sans">
+                            Conta FROTA vinculada
+                          </span>
+                        )}
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          )}
+        </div>
+      )}
+
+      {/* ABA 3: MANUTENÇÕES PREVENTIVAS */}
+      {abaAtiva === 'MANUTENCOES' && (
+        <div className="bg-[#eaecf0] dark:bg-slate-900/90 rounded-2xl border border-slate-300 dark:border-slate-800 shadow-xs overflow-hidden">
+          <div className="p-3 border-b border-slate-200 dark:border-slate-800 flex items-center justify-between">
+            <div>
+              <h3 className="font-black text-slate-900 dark:text-white text-sm">
+                Manutenções Preventivas & Corretivas
+              </h3>
+              <p className="text-[11px] text-slate-500">
+                Ao concluir uma manutenção, o sistema atualiza automaticamente o KM da última revisão do veículo
+              </p>
+            </div>
+            <button
+              type="button"
+              onClick={() => abrirModalManutencao()}
+              className="px-3 py-1.5 rounded-xl bg-indigo-600 hover:bg-indigo-500 text-white font-bold text-xs flex items-center gap-1.5 cursor-pointer"
+            >
+              <Plus className="w-3.5 h-3.5" />
+              <span>Nova Manutenção</span>
+            </button>
           </div>
+
+          {carregandoFrotaExtra ? (
+            <div className="py-10 text-center text-xs text-slate-500">Carregando manutenções...</div>
+          ) : manutencoesFiltradas.length === 0 ? (
+            <div className="py-12 text-center text-xs text-slate-500">
+              <Wrench className="w-10 h-10 mx-auto mb-2 opacity-30" />
+              Nenhuma manutenção registrada até o momento.
+            </div>
+          ) : (
+            <div className="overflow-x-auto">
+              <table className="w-full text-left border-collapse text-xs">
+                <thead>
+                  <tr className="bg-slate-50 dark:bg-slate-800/60 border-b border-slate-200 dark:border-slate-800 text-[10px] font-bold uppercase text-slate-500">
+                    <th className="py-2 px-3">Data</th>
+                    <th className="py-2 px-3">Veículo</th>
+                    <th className="py-2 px-3">Tipo / Descrição</th>
+                    <th className="py-2 px-3 text-right">Odômetro / Próx.</th>
+                    <th className="py-2 px-3 text-center">Status</th>
+                    <th className="py-2 px-3 text-right">Valor</th>
+                    <th className="py-2 px-3 text-right">Ações</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-slate-200 dark:divide-slate-800">
+                  {manutencoesFiltradas.map((m) => (
+                    <tr key={m.id} className="hover:bg-slate-50/70 dark:hover:bg-slate-800/40">
+                      <td className="py-2 px-3 whitespace-nowrap font-mono text-[11px]">
+                        {formatarDataHora(m.dataManutencao)}
+                      </td>
+                      <td className="py-2 px-3 font-bold text-slate-900 dark:text-white">
+                        {m.veiculoPlaca}
+                      </td>
+                      <td className="py-2 px-3">
+                        <span
+                          className={`px-1.5 py-0.5 rounded text-[9px] font-black mr-1.5 ${
+                            m.tipo === 'PREVENTIVA'
+                              ? 'bg-blue-100 text-blue-800'
+                              : 'bg-rose-100 text-rose-800'
+                          }`}
+                        >
+                          {m.tipo}
+                        </span>
+                        <span className="font-semibold text-slate-800 dark:text-slate-200">
+                          {m.descricao}
+                        </span>
+                        {m.oficina && (
+                          <span className="block text-[10px] text-slate-500">
+                            Oficina: {m.oficina}
+                          </span>
+                        )}
+                      </td>
+                      <td className="py-2 px-3 text-right font-mono">
+                        <div>{m.kmOdometro.toLocaleString('pt-BR')} km</div>
+                        {m.proximoKmRevisao && (
+                          <span className="text-[10px] text-slate-500">
+                            Próx: {m.proximoKmRevisao.toLocaleString('pt-BR')} km
+                          </span>
+                        )}
+                      </td>
+                      <td className="py-2 px-3 text-center">
+                        <span
+                          className={`px-2 py-0.5 rounded-full text-[10px] font-black ${
+                            m.status === 'CONCLUIDA'
+                              ? 'bg-emerald-100 text-emerald-800'
+                              : m.status === 'EM_ANDAMENTO'
+                              ? 'bg-rose-100 text-rose-800'
+                              : 'bg-amber-100 text-amber-800'
+                          }`}
+                        >
+                          {m.status}
+                        </span>
+                      </td>
+                      <td className="py-2 px-3 text-right font-black font-mono text-slate-900 dark:text-white">
+                        {formatarMoeda(m.valorTotal)}
+                      </td>
+                      <td className="py-2 px-3 text-right whitespace-nowrap">
+                        {m.status === 'AGENDADA' && (
+                          <button
+                            type="button"
+                            onClick={() => handleAtualizarStatusManutencao(m, 'EM_ANDAMENTO')}
+                            className="px-2 py-1 rounded bg-amber-600 hover:bg-amber-500 text-white font-bold text-[10px] mr-1 cursor-pointer"
+                          >
+                            Iniciar
+                          </button>
+                        )}
+                        {m.status !== 'CONCLUIDA' && (
+                          <button
+                            type="button"
+                            onClick={() => handleAtualizarStatusManutencao(m, 'CONCLUIDA')}
+                            className="px-2 py-1 rounded bg-emerald-600 hover:bg-emerald-500 text-white font-bold text-[10px] cursor-pointer"
+                          >
+                            Concluir
+                          </button>
+                        )}
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          )}
         </div>
       )}
 
@@ -473,14 +1039,15 @@ export const GestaoVeiculos: React.FC<Props> = ({
             </div>
 
             <form onSubmit={handleSubmit} className="p-6 space-y-4">
-              {/* OCR Document Import Banner inside Modal */}
               <div className="bg-slate-50 dark:bg-slate-900/80 border border-dashed border-blue-300 dark:border-blue-700 rounded-xl p-3.5 flex items-center justify-between gap-3">
                 <div className="flex items-center gap-2.5">
                   <div className="p-2 bg-blue-100 dark:bg-blue-900/50 text-blue-600 dark:text-blue-400 rounded-lg">
                     <Sparkles className="w-4 h-4" />
                   </div>
                   <div>
-                    <h4 className="text-xs font-bold text-slate-800 dark:text-slate-200">Importar Documento (CRLV)</h4>
+                    <h4 className="text-xs font-bold text-slate-800 dark:text-slate-200">
+                      Importar Documento (CRLV)
+                    </h4>
                     <p className="text-[11px] text-slate-500 dark:text-slate-400">
                       Envie foto ou PDF do documento para preencher a placa, modelo e tipo via IA.
                     </p>
@@ -520,6 +1087,7 @@ export const GestaoVeiculos: React.FC<Props> = ({
                   <span>{ocrErrorMsg}</span>
                 </div>
               )}
+
               <div className="grid grid-cols-2 gap-4">
                 <div>
                   <label className="block text-xs font-semibold text-slate-700 dark:text-slate-300 mb-1">
@@ -548,7 +1116,7 @@ export const GestaoVeiculos: React.FC<Props> = ({
                     <option value="CARRO">Carro / Furgão</option>
                     <option value="TRICICLO">Triciclo</option>
                     <option value="CAMINHAO">Caminhão</option>
-                    <option value="OUTRO">Outro</option>
+                    <option value="OUTRO">Outro / Bicicleta</option>
                   </select>
                 </div>
               </div>
@@ -560,7 +1128,9 @@ export const GestaoVeiculos: React.FC<Props> = ({
                   </label>
                   {marcasFipe.length > 0 && (
                     <span className="text-[10px] text-blue-600 dark:text-blue-400 font-bold">
-                      {carregandoMarcasFipe ? 'Carregando FIPE...' : `Tabela FIPE: ${marcasFipe.length} marcas`}
+                      {carregandoMarcasFipe
+                        ? 'Carregando FIPE...'
+                        : `Tabela FIPE: ${marcasFipe.length} marcas`}
                     </span>
                   )}
                 </div>
@@ -681,6 +1251,316 @@ export const GestaoVeiculos: React.FC<Props> = ({
                   className="px-5 py-2 bg-blue-600 hover:bg-blue-700 text-white text-sm font-semibold rounded-xl shadow-sm transition-all"
                 >
                   {loading ? 'Salvando...' : veiculoEditando ? 'Atualizar' : 'Salvar Veículo'}
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
+
+      {/* Modal Lançar Abastecimento */}
+      {modalAbastAberto && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-900/60 backdrop-blur-sm">
+          <div className="bg-white dark:bg-slate-900 rounded-2xl shadow-xl w-full max-w-md border border-slate-200 dark:border-slate-700 overflow-hidden">
+            <div className="flex items-center justify-between p-4 border-b border-slate-200 dark:border-slate-800">
+              <h3 className="font-black text-slate-900 dark:text-white flex items-center gap-2">
+                <Fuel className="w-4 h-4 text-amber-600" />
+                <span>Registrar Abastecimento</span>
+              </h3>
+              <button onClick={() => setModalAbastAberto(false)} className="text-slate-400">
+                <X className="w-5 h-5" />
+              </button>
+            </div>
+            <form onSubmit={handleSalvarAbastecimento} className="p-4 space-y-3 text-xs">
+              <div>
+                <label className="font-bold text-slate-700 dark:text-slate-300 block mb-1">
+                  Veículo *
+                </label>
+                <select
+                  value={abastVeiculoId}
+                  onChange={(e) => {
+                    const id = e.target.value;
+                    setAbastVeiculoId(id);
+                    const v = veiculos.find((x) => x.id === id);
+                    if (v) setAbastKm(String(v.kmAtual || 0));
+                  }}
+                  className="w-full px-3 py-2 rounded-lg border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-800"
+                >
+                  {veiculos.map((v) => (
+                    <option key={v.id} value={v.id}>
+                      {v.modelo} ({v.placa}) • {v.kmAtual} km
+                    </option>
+                  ))}
+                </select>
+              </div>
+              <div className="grid grid-cols-3 gap-2">
+                <div>
+                  <label className="font-bold text-slate-700 dark:text-slate-300 block mb-1">
+                    Litros *
+                  </label>
+                  <input
+                    type="number"
+                    step="0.01"
+                    required
+                    value={abastLitros}
+                    onChange={(e) => setAbastLitros(e.target.value)}
+                    placeholder="12.5"
+                    className="w-full px-2.5 py-1.5 rounded-lg border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 font-mono"
+                  />
+                </div>
+                <div>
+                  <label className="font-bold text-slate-700 dark:text-slate-300 block mb-1">
+                    Valor (R$) *
+                  </label>
+                  <input
+                    type="number"
+                    step="0.01"
+                    required
+                    value={abastValor}
+                    onChange={(e) => setAbastValor(e.target.value)}
+                    placeholder="75.00"
+                    className="w-full px-2.5 py-1.5 rounded-lg border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 font-mono"
+                  />
+                </div>
+                <div>
+                  <label className="font-bold text-slate-700 dark:text-slate-300 block mb-1">
+                    Odômetro (KM) *
+                  </label>
+                  <input
+                    type="number"
+                    required
+                    value={abastKm}
+                    onChange={(e) => setAbastKm(e.target.value)}
+                    className="w-full px-2.5 py-1.5 rounded-lg border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 font-mono"
+                  />
+                </div>
+              </div>
+              <div className="grid grid-cols-2 gap-2">
+                <div>
+                  <label className="font-bold text-slate-700 dark:text-slate-300 block mb-1">
+                    Posto
+                  </label>
+                  <input
+                    type="text"
+                    value={abastPosto}
+                    onChange={(e) => setAbastPosto(e.target.value)}
+                    placeholder="Ex: Posto Shell Centro"
+                    className="w-full px-2.5 py-1.5 rounded-lg border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-800"
+                  />
+                </div>
+                <div>
+                  <label className="font-bold text-slate-700 dark:text-slate-300 block mb-1">
+                    Entregador / Motorista
+                  </label>
+                  <input
+                    type="text"
+                    value={abastEntregadorNome}
+                    onChange={(e) => setAbastEntregadorNome(e.target.value)}
+                    placeholder="Opcional"
+                    className="w-full px-2.5 py-1.5 rounded-lg border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-800"
+                  />
+                </div>
+              </div>
+              <label className="flex items-center gap-2 font-bold text-slate-700 dark:text-slate-300 cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={abastGerarConta}
+                  onChange={(e) => setAbastGerarConta(e.target.checked)}
+                />
+                <span>Lançar despesa em Contas a Pagar (categoria FROTA)</span>
+              </label>
+              {abastGerarConta && (
+                <label className="flex items-center gap-2 text-slate-600 dark:text-slate-400 cursor-pointer pl-5">
+                  <input
+                    type="checkbox"
+                    checked={abastPagoNaHora}
+                    onChange={(e) => setAbastPagoNaHora(e.target.checked)}
+                  />
+                  <span>Já pago no ato (marcar como PAGA)</span>
+                </label>
+              )}
+              <div className="flex justify-end gap-2 pt-3 border-t border-slate-200 dark:border-slate-800">
+                <button
+                  type="button"
+                  onClick={() => setModalAbastAberto(false)}
+                  className="px-3 py-1.5 rounded-lg bg-slate-100 dark:bg-slate-800 font-bold"
+                >
+                  Cancelar
+                </button>
+                <button
+                  type="submit"
+                  disabled={salvandoAbast}
+                  className="px-4 py-1.5 rounded-lg bg-amber-600 hover:bg-amber-500 text-white font-bold cursor-pointer"
+                >
+                  {salvandoAbast ? 'Salvando...' : 'Salvar Abastecimento'}
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
+
+      {/* Modal Lançar Manutenção */}
+      {modalManutAberto && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-900/60 backdrop-blur-sm">
+          <div className="bg-white dark:bg-slate-900 rounded-2xl shadow-xl w-full max-w-md border border-slate-200 dark:border-slate-700 overflow-hidden">
+            <div className="flex items-center justify-between p-4 border-b border-slate-200 dark:border-slate-800">
+              <h3 className="font-black text-slate-900 dark:text-white flex items-center gap-2">
+                <Wrench className="w-4 h-4 text-indigo-600" />
+                <span>Registrar Manutenção</span>
+              </h3>
+              <button onClick={() => setModalManutAberto(false)} className="text-slate-400">
+                <X className="w-5 h-5" />
+              </button>
+            </div>
+            <form onSubmit={handleSalvarManutencao} className="p-4 space-y-3 text-xs">
+              <div className="grid grid-cols-2 gap-2">
+                <div>
+                  <label className="font-bold text-slate-700 dark:text-slate-300 block mb-1">
+                    Veículo *
+                  </label>
+                  <select
+                    value={manutVeiculoId}
+                    onChange={(e) => {
+                      const id = e.target.value;
+                      setManutVeiculoId(id);
+                      const v = veiculos.find((x) => x.id === id);
+                      if (v) {
+                        setManutKm(String(v.kmAtual || 0));
+                        setManutProximoKm(
+                          String((v.kmAtual || 0) + intervaloRevisaoKm(v.tipo))
+                        );
+                      }
+                    }}
+                    className="w-full px-2.5 py-1.5 rounded-lg border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-800"
+                  >
+                    {veiculos.map((v) => (
+                      <option key={v.id} value={v.id}>
+                        {v.modelo} ({v.placa})
+                      </option>
+                    ))}
+                  </select>
+                </div>
+                <div>
+                  <label className="font-bold text-slate-700 dark:text-slate-300 block mb-1">
+                    Tipo *
+                  </label>
+                  <select
+                    value={manutTipo}
+                    onChange={(e) =>
+                      setManutTipo(e.target.value as 'PREVENTIVA' | 'CORRETIVA')
+                    }
+                    className="w-full px-2.5 py-1.5 rounded-lg border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-800"
+                  >
+                    <option value="PREVENTIVA">Preventiva</option>
+                    <option value="CORRETIVA">Corretiva</option>
+                  </select>
+                </div>
+              </div>
+              <div>
+                <label className="font-bold text-slate-700 dark:text-slate-300 block mb-1">
+                  Descrição do Serviço *
+                </label>
+                <input
+                  type="text"
+                  required
+                  value={manutDescricao}
+                  onChange={(e) => setManutDescricao(e.target.value)}
+                  placeholder="Ex: Troca de óleo, relação e pastilha de freio"
+                  className="w-full px-2.5 py-1.5 rounded-lg border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-800"
+                />
+              </div>
+              <div className="grid grid-cols-3 gap-2">
+                <div>
+                  <label className="font-bold text-slate-700 dark:text-slate-300 block mb-1">
+                    Valor (R$)
+                  </label>
+                  <input
+                    type="number"
+                    step="0.01"
+                    value={manutValor}
+                    onChange={(e) => setManutValor(e.target.value)}
+                    placeholder="180.00"
+                    className="w-full px-2.5 py-1.5 rounded-lg border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 font-mono"
+                  />
+                </div>
+                <div>
+                  <label className="font-bold text-slate-700 dark:text-slate-300 block mb-1">
+                    Odômetro (KM)
+                  </label>
+                  <input
+                    type="number"
+                    value={manutKm}
+                    onChange={(e) => setManutKm(e.target.value)}
+                    className="w-full px-2.5 py-1.5 rounded-lg border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 font-mono"
+                  />
+                </div>
+                <div>
+                  <label className="font-bold text-slate-700 dark:text-slate-300 block mb-1">
+                    Próx. Revisão
+                  </label>
+                  <input
+                    type="number"
+                    value={manutProximoKm}
+                    onChange={(e) => setManutProximoKm(e.target.value)}
+                    className="w-full px-2.5 py-1.5 rounded-lg border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 font-mono"
+                  />
+                </div>
+              </div>
+              <div className="grid grid-cols-2 gap-2">
+                <div>
+                  <label className="font-bold text-slate-700 dark:text-slate-300 block mb-1">
+                    Oficina
+                  </label>
+                  <input
+                    type="text"
+                    value={manutOficina}
+                    onChange={(e) => setManutOficina(e.target.value)}
+                    placeholder="Ex: Oficina Moto Express"
+                    className="w-full px-2.5 py-1.5 rounded-lg border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-800"
+                  />
+                </div>
+                <div>
+                  <label className="font-bold text-slate-700 dark:text-slate-300 block mb-1">
+                    Status
+                  </label>
+                  <select
+                    value={manutStatus}
+                    onChange={(e) =>
+                      setManutStatus(
+                        e.target.value as 'AGENDADA' | 'EM_ANDAMENTO' | 'CONCLUIDA'
+                      )
+                    }
+                    className="w-full px-2.5 py-1.5 rounded-lg border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-800"
+                  >
+                    <option value="CONCLUIDA">Concluída (Atualiza revisão)</option>
+                    <option value="EM_ANDAMENTO">Em Andamento (Bloqueia veículo)</option>
+                    <option value="AGENDADA">Agendada</option>
+                  </select>
+                </div>
+              </div>
+              <label className="flex items-center gap-2 font-bold text-slate-700 dark:text-slate-300 cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={manutGerarConta}
+                  onChange={(e) => setManutGerarConta(e.target.checked)}
+                />
+                <span>Lançar despesa em Contas a Pagar (categoria FROTA)</span>
+              </label>
+              <div className="flex justify-end gap-2 pt-3 border-t border-slate-200 dark:border-slate-800">
+                <button
+                  type="button"
+                  onClick={() => setModalManutAberto(false)}
+                  className="px-3 py-1.5 rounded-lg bg-slate-100 dark:bg-slate-800 font-bold"
+                >
+                  Cancelar
+                </button>
+                <button
+                  type="submit"
+                  disabled={salvandoManut}
+                  className="px-4 py-1.5 rounded-lg bg-indigo-600 hover:bg-indigo-500 text-white font-bold cursor-pointer"
+                >
+                  {salvandoManut ? 'Salvando...' : 'Salvar Manutenção'}
                 </button>
               </div>
             </form>

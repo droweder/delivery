@@ -28,6 +28,7 @@ import {
   Phone,
   Plus,
   Power,
+  Receipt,
   RefreshCw,
   Search,
   Send,
@@ -45,6 +46,7 @@ import {
 import {
   BillingEvento,
   Empresa,
+  FaturaSaas,
   ModuloSistema,
   PlanoEmpresa,
   SolicitacaoUpgrade,
@@ -96,10 +98,32 @@ export const SuperAdminHub: React.FC<SuperAdminHubProps> = ({
 }) => {
   const { toast, confirmDialog, priorityAlert } = useFeedback();
 
-  type VisaoSuperAdmin = 'empresas' | 'upgrades' | 'billing' | 'permissoes';
+  type VisaoSuperAdmin = 'empresas' | 'upgrades' | 'faturas' | 'billing' | 'permissoes';
   const [visaoHub, setVisaoHub] = useState<VisaoSuperAdmin>('empresas');
   const [solicitacoesUpgrade, setSolicitacoesUpgrade] = useState<SolicitacaoUpgrade[]>([]);
   const [billingEventos, setBillingEventos] = useState<BillingEvento[]>([]);
+  const [faturasSaas, setFaturasSaas] = useState<FaturaSaas[]>([]);
+  const [resumoFaturas, setResumoFaturas] = useState<{
+    totalRecebido: number;
+    totalPendente: number;
+    totalAtrasado: number;
+    qtdAtrasadas: number;
+    qtdPendentes: number;
+  }>({ totalRecebido: 0, totalPendente: 0, totalAtrasado: 0, qtdAtrasadas: 0, qtdPendentes: 0 });
+  const [filtroStatusFatura, setFiltroStatusFatura] = useState<string>('TODOS');
+  const [diasCarenciaDunning, setDiasCarenciaDunning] = useState<number>(5);
+  const [suspenderAposCarencia, setSuspenderAposCarencia] = useState<boolean>(true);
+  const [executandoDunning, setExecutandoDunning] = useState<boolean>(false);
+  const [confirmandoFaturaId, setConfirmandoFaturaId] = useState<string | null>(null);
+  const [metricasSaas, setMetricasSaas] = useState<{
+    totalPedidosRealizados: number;
+    pedidosPorEmpresa: Record<string, number>;
+    mrrBruto: number;
+    mrrLiquido: number;
+    trialsAtivos: number;
+    trialsConvertidos: number;
+    taxaConversaoTrials: number;
+  } | null>(null);
   const [webhookConfigurado, setWebhookConfigurado] = useState(false);
   const [carregandoComercializacao, setCarregandoComercializacao] = useState(false);
   const [processandoUpgradeId, setProcessandoUpgradeId] = useState<string | null>(null);
@@ -107,9 +131,11 @@ export const SuperAdminHub: React.FC<SuperAdminHubProps> = ({
   const carregarComercializacao = async () => {
     try {
       setCarregandoComercializacao(true);
-      const [resUp, resBil] = await Promise.all([
+      const [resUp, resBil, resFat, resMet] = await Promise.all([
         fetch('/api/superadmin/solicitacoes-upgrade'),
         fetch('/api/superadmin/billing-eventos'),
+        fetch('/api/superadmin/faturas'),
+        fetch('/api/superadmin/metricas'),
       ]);
       if (resUp.ok) {
         const dataUp = await resUp.json();
@@ -120,10 +146,78 @@ export const SuperAdminHub: React.FC<SuperAdminHubProps> = ({
         setWebhookConfigurado(Boolean(dataBil?.webhookConfigurado));
         if (Array.isArray(dataBil?.eventos)) setBillingEventos(dataBil.eventos);
       }
+      if (resFat.ok) {
+        const dataFat = await resFat.json();
+        if (Array.isArray(dataFat?.faturas)) setFaturasSaas(dataFat.faturas);
+        if (dataFat?.resumo) setResumoFaturas(dataFat.resumo);
+      }
+      if (resMet.ok) {
+        const dataMet = await resMet.json();
+        if (dataMet && typeof dataMet.totalPedidosRealizados === 'number') {
+          setMetricasSaas(dataMet);
+        }
+      }
     } catch {
       // Silencioso em offline/cold start
     } finally {
       setCarregandoComercializacao(false);
+    }
+  };
+
+  const handleConfirmarFaturaSaas = async (fat: FaturaSaas) => {
+    const ok = await confirmDialog({
+      titulo: 'Confirmar Pagamento da Fatura?',
+      mensagem: `Dar baixa na fatura ${fat.competencia} de "${fat.empresaNome}" (R$ ${fat.valor.toFixed(2).replace('.', ',')}), renovar o vencimento (+30 dias) e ativar a assinatura?`,
+      textoConfirmar: 'Confirmar Pagamento',
+      variante: 'padrao',
+    });
+    if (!ok) return;
+
+    try {
+      setConfirmandoFaturaId(fat.id);
+      const res = await fetch(`/api/superadmin/faturas/${fat.id}/confirmar`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({}),
+      });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error || 'Erro ao confirmar fatura.');
+      toast.sucesso(
+        data.upgradeAplicado
+          ? `Fatura paga, vencimento renovado e upgrade aplicado em ${fat.empresaNome}!`
+          : `Pagamento confirmado e vencimento renovado para ${fat.empresaNome}!`
+      );
+      await carregarComercializacao();
+      onRecarregar();
+    } catch (e: any) {
+      toast.erro(e.message || 'Falha ao confirmar fatura.');
+    } finally {
+      setConfirmandoFaturaId(null);
+    }
+  };
+
+  const handleExecutarDunning = async () => {
+    try {
+      setExecutandoDunning(true);
+      const res = await fetch('/api/superadmin/dunning-verificar', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          diasCarencia: diasCarenciaDunning,
+          suspenderAposCarencia,
+        }),
+      });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error || 'Erro ao executar verificação de inadimplência.');
+      toast.sucesso(
+        `Dunning concluído: ${data.faturasMarcadasAtrasadas} fatura(s) atrasada(s), ${data.empresasEmAtraso} em atraso, ${data.empresasSuspensas} suspensa(s).`
+      );
+      await carregarComercializacao();
+      onRecarregar();
+    } catch (e: any) {
+      toast.erro(e.message || 'Erro no dunning.');
+    } finally {
+      setExecutandoDunning(false);
     }
   };
 
@@ -225,8 +319,8 @@ export const SuperAdminHub: React.FC<SuperAdminHubProps> = ({
   const [formAdminNome, setFormAdminNome] = useState('');
   const [formAdminLogin, setFormAdminLogin] = useState('');
   const [formAdminEmail, setFormAdminEmail] = useState('');
-  const [formAdminSenha, setFormAdminSenha] = useState('Admin@123');
-  const [formAdminPin, setFormAdminPin] = useState('1234');
+  const [formAdminSenha, setFormAdminSenha] = useState('');
+  const [formAdminPin, setFormAdminPin] = useState('');
   const [formAdminTelefone, setFormAdminTelefone] = useState('');
   const [mostrarSenhaAdmin, setMostrarSenhaAdmin] = useState(false);
   const [carregandoAdminEdicao, setCarregandoAdminEdicao] = useState(false);
@@ -300,14 +394,14 @@ export const SuperAdminHub: React.FC<SuperAdminHubProps> = ({
     setFormObservacoes('');
     setFormModulosAtivos([...PLANOS_PRESETS.PRO.modulos]);
     
-    // Reset Admin Inicial
+    // Reset Admin Inicial com senha forte gerada aleatoriamente
     setFormAdminNome('');
     setFormAdminLogin('');
     setFormAdminEmail('');
-    setFormAdminSenha('Admin@123');
-    setFormAdminPin('1234');
+    setFormAdminSenha(gerarSenhaForte());
+    setFormAdminPin(Math.floor(1000 + Math.random() * 9000).toString());
     setFormAdminTelefone('');
-    setMostrarSenhaAdmin(false);
+    setMostrarSenhaAdmin(true);
 
     setCnpjInfo(null);
     setErroCnpj(null);
@@ -347,7 +441,7 @@ export const SuperAdminHub: React.FC<SuperAdminHubProps> = ({
     setFormAdminLogin(emailSugestao);
     setFormAdminEmail(emailSugestao);
     setFormAdminSenha(''); // Vazio por padrão na edição: indica manter a mesma se não preenchido
-    setFormAdminPin('1234');
+    setFormAdminPin('');
     setFormAdminTelefone(emp.telefone || '');
     setMostrarSenhaAdmin(false);
 
@@ -521,22 +615,29 @@ export const SuperAdminHub: React.FC<SuperAdminHubProps> = ({
       };
 
       if (!empresaEditando) {
+        const senhaGerada = formAdminSenha.trim() || gerarSenhaForte();
+        if (senhaGerada.length < 6) {
+          throw new Error('A senha inicial do administrador deve conter pelo menos 6 caracteres.');
+        }
         payload.adminInicial = {
           nome: formAdminNome.trim() || `Admin ${formNomeFantasia.trim()}`,
           login: emailAdminFinal,
           email: emailAdminFinal,
-          senha: formAdminSenha.trim() || 'Admin@123',
-          pinAcesso: formAdminPin.trim() || '1234',
+          senha: senhaGerada,
+          pinAcesso: formAdminPin.trim() || Math.floor(1000 + Math.random() * 9000).toString(),
           telefone: formAdminTelefone.trim() || formTelefone.trim(),
         };
       } else {
+        if (formAdminSenha.trim() && formAdminSenha.trim().length < 6) {
+          throw new Error('A nova senha do administrador deve conter pelo menos 6 caracteres.');
+        }
         // Na edição, envia dados do admin se houver alterações ou nova senha informada
         payload.adminData = {
           nome: formAdminNome.trim() || `Admin ${formNomeFantasia.trim()}`,
           login: emailAdminFinal,
           email: emailAdminFinal,
           senha: formAdminSenha.trim() || undefined, // undefined se vazio para não sobrescrever
-          pinAcesso: formAdminPin.trim() || '1234',
+          pinAcesso: formAdminPin.trim() || undefined,
           telefone: formAdminTelefone.trim() || formTelefone.trim(),
         };
       }
@@ -658,13 +759,24 @@ Em caso de dúvidas, estamos à disposição!`;
     return matchBusca && matchPlano && matchStatus;
   });
 
-  // Estatísticas do Painel
+  // Estatísticas do Painel (calculadas com dados reais do backend + empresas)
   const totalEmpresas = empresas.length;
   const empresasAtivas = empresas.filter((e) => e.status === 'ATIVO').length;
-  const mrrTotal = empresas
-    .filter((e) => e.status === 'ATIVO')
-    .reduce((acc, e) => acc + (e.valorMensalidade || 0), 0);
-  const totalPedidosSaaS = empresas.reduce((acc, e) => acc + (e.totalPedidosRealizados || 0), 0);
+  const mrrBrutoCalculado =
+    metricasSaas?.mrrBruto ??
+    empresas.filter((e) => e.status === 'ATIVO').reduce((acc, e) => acc + (e.valorMensalidade || 0), 0);
+  const mrrLiquidoCalculado =
+    metricasSaas?.mrrLiquido ??
+    empresas
+      .filter((e) => e.status === 'ATIVO' && e.assinaturaStatus !== 'TRIAL' && e.assinaturaStatus !== 'SUSPENSA')
+      .reduce((acc, e) => acc + (e.valorMensalidade || 0), 0);
+  const totalPedidosSaaS =
+    metricasSaas?.totalPedidosRealizados ??
+    empresas.reduce((acc, e) => acc + (e.totalPedidosRealizados || 0), 0);
+  const trialsAtivosCount =
+    metricasSaas?.trialsAtivos ?? empresas.filter((e) => e.assinaturaStatus === 'TRIAL').length;
+  const taxaConversaoTrials = metricasSaas?.taxaConversaoTrials ?? 0;
+  const faturasEmAbertoOuAtraso = resumoFaturas.qtdAtrasadas + resumoFaturas.qtdPendentes;
 
   return (
     <div className="min-h-screen bg-slate-950 text-slate-100 flex flex-col font-sans selection:bg-amber-500 selection:text-slate-950">
@@ -765,13 +877,15 @@ Em caso de dúvidas, estamos à disposição!`;
 
           <div className="p-4 bg-slate-900/90 border border-slate-800 rounded-2xl shadow-lg">
             <div className="flex items-center justify-between text-slate-400 mb-2">
-              <span className="text-xs font-bold uppercase tracking-wider">Faturamento SaaS (MRR)</span>
+              <span className="text-xs font-bold uppercase tracking-wider">MRR Líquido Real</span>
               <DollarSign className="w-4 h-4 text-emerald-400" />
             </div>
             <div className="text-2xl sm:text-3xl font-black text-emerald-400">
-              R$ {mrrTotal.toLocaleString('pt-BR', { minimumFractionDigits: 2 })}
+              R$ {mrrLiquidoCalculado.toLocaleString('pt-BR', { minimumFractionDigits: 2 })}
             </div>
-            <p className="text-[11px] text-slate-400 mt-1">Receita recorrente mensal</p>
+            <p className="text-[11px] text-slate-400 mt-1">
+              Bruto: R$ {mrrBrutoCalculado.toLocaleString('pt-BR', { minimumFractionDigits: 2 })} (exclui trials)
+            </p>
           </div>
 
           <div className="p-4 bg-slate-900/90 border border-slate-800 rounded-2xl shadow-lg">
@@ -782,19 +896,23 @@ Em caso de dúvidas, estamos à disposição!`;
             <div className="text-2xl sm:text-3xl font-black text-amber-300">
               {totalPedidosSaaS.toLocaleString('pt-BR')}
             </div>
-            <p className="text-[11px] text-slate-400 mt-1">Total acumulado na plataforma</p>
+            <p className="text-[11px] text-slate-400 mt-1">Pedidos reais válidos na plataforma</p>
           </div>
 
           <div className="p-4 bg-slate-900/90 border border-slate-800 rounded-2xl shadow-lg">
             <div className="flex items-center justify-between text-slate-400 mb-2">
-              <span className="text-xs font-bold uppercase tracking-wider">Status da Infra</span>
+              <span className="text-xs font-bold uppercase tracking-wider">Conversão Trials & Risco</span>
               <ShieldCheck className="w-4 h-4 text-purple-400" />
             </div>
-            <div className="text-sm font-black text-white flex items-center gap-1.5">
-              <span className="w-2.5 h-2.5 rounded-full bg-emerald-400 animate-pulse"></span>
-              <span>Supabase + Vercel Ready</span>
+            <div className="text-2xl sm:text-3xl font-black text-purple-300">
+              {taxaConversaoTrials}%
             </div>
-            <p className="text-[11px] text-purple-300 mt-1">RLS & Multi-Tenant Isolado</p>
+            <p className="text-[11px] text-slate-300 mt-1">
+              {trialsAtivosCount} em trial •{' '}
+              <span className={resumoFaturas.qtdAtrasadas > 0 ? 'text-rose-400 font-bold' : 'text-emerald-400'}>
+                {resumoFaturas.qtdAtrasadas} fatura(s) atrasada(s)
+              </span>
+            </p>
           </div>
         </div>
 
@@ -837,6 +955,31 @@ Em caso de dúvidas, estamos à disposição!`;
           <button
             type="button"
             onClick={() => {
+              setVisaoHub('faturas');
+              carregarComercializacao();
+            }}
+            className={`px-3.5 py-2 rounded-xl text-xs font-black flex items-center gap-2 transition-all cursor-pointer ${
+              visaoHub === 'faturas'
+                ? 'bg-amber-500 text-slate-950 shadow'
+                : 'text-slate-300 hover:text-white hover:bg-slate-800'
+            }`}
+          >
+            <Receipt className="w-3.5 h-3.5" />
+            <span>Faturas & Dunning</span>
+            {faturasEmAbertoOuAtraso > 0 && (
+              <span
+                className={`px-1.5 py-0.2 rounded-full text-[10px] font-black ${
+                  resumoFaturas.qtdAtrasadas > 0 ? 'bg-rose-600 text-white' : 'bg-blue-600 text-white'
+                }`}
+              >
+                {faturasEmAbertoOuAtraso}
+              </span>
+            )}
+          </button>
+
+          <button
+            type="button"
+            onClick={() => {
               setVisaoHub('billing');
               carregarComercializacao();
             }}
@@ -864,7 +1007,175 @@ Em caso de dúvidas, estamos à disposição!`;
           </button>
         </div>
 
-        {visaoHub === 'permissoes' && <MatrizPermissoes />}
+        {visaoHub === 'permissoes' && <MatrizPermissoes empresas={empresas} />}
+
+        {visaoHub === 'faturas' && (
+          <div className="bg-slate-900/90 border border-slate-800 rounded-2xl p-5 space-y-4">
+            <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-3">
+              <div>
+                <h3 className="text-sm font-black text-white flex items-center gap-2">
+                  <Receipt className="w-4 h-4 text-amber-400" />
+                  <span>Gestão de Faturas SaaS & Inadimplência (Dunning)</span>
+                </h3>
+                <p className="text-xs text-slate-400">
+                  Recebido:{' '}
+                  <strong className="text-emerald-400">
+                    R$ {resumoFaturas.totalRecebido.toFixed(2).replace('.', ',')}
+                  </strong>{' '}
+                  • Pendente:{' '}
+                  <strong className="text-amber-300">
+                    R$ {resumoFaturas.totalPendente.toFixed(2).replace('.', ',')}
+                  </strong>{' '}
+                  • Em atraso:{' '}
+                  <strong className="text-rose-400">
+                    R$ {resumoFaturas.totalAtrasado.toFixed(2).replace('.', ',')}
+                  </strong>
+                </p>
+              </div>
+
+              {/* Controles de Dunning */}
+              <div className="flex flex-wrap items-center gap-2 bg-slate-950 border border-slate-800 rounded-2xl p-2 text-xs">
+                <label className="flex items-center gap-1.5 text-slate-300">
+                  <span>Carência (dias):</span>
+                  <input
+                    type="number"
+                    min={0}
+                    max={60}
+                    value={diasCarenciaDunning}
+                    onChange={(e) => setDiasCarenciaDunning(Math.max(0, Number(e.target.value) || 0))}
+                    className="w-14 px-2 py-1 rounded-lg bg-slate-900 border border-slate-700 text-white text-center font-mono font-bold"
+                  />
+                </label>
+                <label className="flex items-center gap-1.5 text-slate-300 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={suspenderAposCarencia}
+                    onChange={(e) => setSuspenderAposCarencia(e.target.checked)}
+                    className="rounded border-slate-600"
+                  />
+                  <span>Suspender após carência</span>
+                </label>
+                <button
+                  type="button"
+                  disabled={executandoDunning}
+                  onClick={handleExecutarDunning}
+                  className="px-3 py-1.5 rounded-xl bg-rose-600 hover:bg-rose-500 disabled:opacity-50 text-white font-black flex items-center gap-1.5 cursor-pointer"
+                >
+                  {executandoDunning ? (
+                    <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                  ) : (
+                    <AlertTriangle className="w-3.5 h-3.5" />
+                  )}
+                  <span>Verificar Inadimplência</span>
+                </button>
+              </div>
+            </div>
+
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="flex items-center gap-1 bg-slate-950 p-1 rounded-xl border border-slate-800 text-xs">
+                {(['TODOS', 'PENDENTE', 'ATRASADA', 'PAGA'] as const).map((st) => (
+                  <button
+                    key={st}
+                    type="button"
+                    onClick={() => setFiltroStatusFatura(st)}
+                    className={`px-2.5 py-1 rounded-lg font-bold text-[11px] cursor-pointer ${
+                      filtroStatusFatura === st
+                        ? 'bg-amber-500 text-slate-950'
+                        : 'text-slate-400 hover:text-white'
+                    }`}
+                  >
+                    {st === 'TODOS' ? 'Todas' : st}
+                  </button>
+                ))}
+              </div>
+              <button
+                type="button"
+                onClick={carregarComercializacao}
+                className="px-3 py-1.5 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-200 text-xs font-bold border border-slate-700 flex items-center gap-1.5 cursor-pointer"
+              >
+                <RefreshCw className={`w-3.5 h-3.5 ${carregandoComercializacao ? 'animate-spin' : ''}`} />
+                <span>Atualizar</span>
+              </button>
+            </div>
+
+            {(() => {
+              const listaFiltrada = faturasSaas.filter(
+                (f) => filtroStatusFatura === 'TODOS' || f.status === filtroStatusFatura
+              );
+              if (listaFiltrada.length === 0) {
+                return (
+                  <div className="p-10 text-center border border-dashed border-slate-700 rounded-2xl text-slate-400 text-xs">
+                    Nenhuma fatura encontrada para o filtro selecionado.
+                  </div>
+                );
+              }
+              return (
+                <div className="overflow-x-auto">
+                  <table className="w-full text-left border-collapse text-xs">
+                    <thead>
+                      <tr className="border-b border-slate-800 bg-slate-800/60 text-[11px] font-bold uppercase tracking-wider text-slate-400">
+                        <th className="py-2 px-3">Empresa</th>
+                        <th className="py-2 px-3">Competência</th>
+                        <th className="py-2 px-3">Vencimento</th>
+                        <th className="py-2 px-3">Valor</th>
+                        <th className="py-2 px-3">Status</th>
+                        <th className="py-2 px-3 text-right">Ações</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-slate-800/80">
+                      {listaFiltrada.map((fat) => (
+                        <tr key={fat.id} className="hover:bg-slate-800/40">
+                          <td className="py-2.5 px-3 font-bold text-white">{fat.empresaNome}</td>
+                          <td className="py-2.5 px-3 font-mono text-slate-300">{fat.competencia}</td>
+                          <td className="py-2.5 px-3 font-mono text-slate-300">
+                            {new Date(`${fat.vencimento.slice(0, 10)}T12:00:00`).toLocaleDateString('pt-BR')}
+                          </td>
+                          <td className="py-2.5 px-3 font-black text-emerald-400">
+                            R$ {fat.valor.toFixed(2).replace('.', ',')}
+                          </td>
+                          <td className="py-2.5 px-3">
+                            <span
+                              className={`px-2 py-0.5 rounded-full text-[10px] font-black border ${
+                                fat.status === 'PAGA'
+                                  ? 'bg-emerald-500/20 text-emerald-300 border-emerald-500/40'
+                                  : fat.status === 'ATRASADA'
+                                  ? 'bg-rose-500/20 text-rose-300 border-rose-500/40'
+                                  : 'bg-amber-500/20 text-amber-300 border-amber-500/40'
+                              }`}
+                            >
+                              {fat.status}
+                            </span>
+                          </td>
+                          <td className="py-2.5 px-3 text-right">
+                            {fat.status !== 'PAGA' && fat.status !== 'CANCELADA' ? (
+                              <button
+                                type="button"
+                                disabled={confirmandoFaturaId === fat.id}
+                                onClick={() => handleConfirmarFaturaSaas(fat)}
+                                className="px-3 py-1.5 rounded-xl bg-emerald-600 hover:bg-emerald-500 disabled:opacity-50 text-white font-black text-[11px] inline-flex items-center gap-1 cursor-pointer"
+                              >
+                                {confirmandoFaturaId === fat.id ? (
+                                  <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                                ) : (
+                                  <Check className="w-3.5 h-3.5" />
+                                )}
+                                <span>Confirmar Pagamento</span>
+                              </button>
+                            ) : (
+                              <span className="text-[11px] text-slate-400">
+                                {fat.pagoEm ? `Pago ${new Date(fat.pagoEm).toLocaleDateString('pt-BR')}` : 'Quitada'}
+                              </span>
+                            )}
+                          </td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+              );
+            })()}
+          </div>
+        )}
 
         {visaoHub === 'upgrades' && (
           <div className="bg-slate-900/90 border border-slate-800 rounded-2xl p-5 space-y-4">
@@ -1202,6 +1513,22 @@ Em caso de dúvidas, estamos à disposição!`;
                           <span className="px-2 py-0.5 rounded-full text-[9px] font-bold bg-slate-800 text-sky-300 border border-slate-700">
                             {resolverModulosAtivosEmpresa(emp).length}/{CATALOGO_MODULOS.length} módulos
                           </span>
+
+                          {emp.assinaturaStatus && (
+                            <span
+                              className={`px-2 py-0.5 rounded-full text-[9px] font-black uppercase border ${
+                                emp.assinaturaStatus === 'TRIAL'
+                                  ? 'bg-amber-500/20 text-amber-300 border-amber-500/40'
+                                  : emp.assinaturaStatus === 'ATRASADA'
+                                  ? 'bg-orange-500/20 text-orange-300 border-orange-500/40'
+                                  : emp.assinaturaStatus === 'SUSPENSA'
+                                  ? 'bg-rose-500/20 text-rose-300 border-rose-500/40'
+                                  : 'bg-emerald-500/15 text-emerald-300 border-emerald-500/30'
+                              }`}
+                            >
+                              {emp.assinaturaStatus}
+                            </span>
+                          )}
                         </div>
                       </div>
 
@@ -1228,7 +1555,7 @@ Em caso de dúvidas, estamos à disposição!`;
                       </div>
 
                       {/* Métricas do Tenant */}
-                      <div className="grid grid-cols-2 gap-2 my-3 p-2.5 bg-slate-950/60 rounded-xl border border-slate-800/60 text-center">
+                      <div className="grid grid-cols-3 gap-2 my-3 p-2.5 bg-slate-950/60 rounded-xl border border-slate-800/60 text-center">
                         <div>
                           <div className="text-[10px] text-slate-500 font-bold uppercase">Mensalidade</div>
                           <div className="text-sm font-black text-emerald-400">
@@ -1236,9 +1563,15 @@ Em caso de dúvidas, estamos à disposição!`;
                           </div>
                         </div>
                         <div>
+                          <div className="text-[10px] text-slate-500 font-bold uppercase">Pedidos</div>
+                          <div className="text-sm font-black text-amber-300">
+                            {(metricasSaas?.pedidosPorEmpresa?.[emp.id] ?? emp.totalPedidosRealizados ?? 0).toLocaleString('pt-BR')}
+                          </div>
+                        </div>
+                        <div>
                           <div className="text-[10px] text-slate-500 font-bold uppercase">Limites</div>
-                          <div className="text-xs font-bold text-slate-300">
-                            {emp.limiteUsuarios || 10} users • {emp.limitePedidosMes || 5000} ped/mês
+                          <div className="text-[11px] font-bold text-slate-300">
+                            {emp.limiteUsuarios || 10} usr • {emp.limitePedidosMes || 5000} ped
                           </div>
                         </div>
                       </div>
@@ -1980,7 +2313,7 @@ Em caso de dúvidas, estamos à disposição!`;
                           maxLength={6}
                           value={formAdminPin}
                           onChange={(e) => setFormAdminPin(e.target.value.replace(/\D/g, ''))}
-                          placeholder="1234"
+                          placeholder="PIN de 4-6 dígitos (vazio p/ manter)"
                           className="w-full px-3 py-2 bg-slate-900 border border-slate-700 rounded-xl text-white text-xs focus:outline-none focus:ring-2 focus:ring-amber-500 font-mono font-bold text-center tracking-widest"
                         />
                       </div>

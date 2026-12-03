@@ -1,14 +1,18 @@
-import React from 'react';
+import React, { useState } from 'react';
 import {
   ChevronRight,
   X,
   LogOut,
   Crown,
   PinOff,
+  KeyRound,
+  UserCheck,
+  Loader2,
 } from 'lucide-react';
 import { MainTab, Usuario } from '../types';
 import { MODULE_GROUPS, MODULE_TABS, ModuleMenuGroup } from '../config/moduleRegistry';
 import { useModules } from '../contexts/TenantContext';
+import { useFeedback } from './FeedbackSystem';
 
 interface SidebarProps {
   activeTab: MainTab;
@@ -63,6 +67,11 @@ export const Sidebar: React.FC<SidebarProps> = ({
   setMobileOpen,
 }) => {
   const { hasModule } = useModules();
+  const { toast } = useFeedback();
+  const [modalPinAberto, setModalPinAberto] = useState(false);
+  const [pinOperador, setPinOperador] = useState('');
+  const [autenticandoPin, setAutenticandoPin] = useState(false);
+  const [erroPin, setErroPin] = useState<string | null>(null);
 
   const isPinned = !collapsedProp;
   const isExpanded = mobileOpen || isPinned;
@@ -92,7 +101,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
       icon: def.icon,
       group: def.group,
       descricao: def.descricao,
-      permitido,
+      permitido: permitido && !def.hiddenInMenu,
     };
   });
 
@@ -103,6 +112,55 @@ export const Sidebar: React.FC<SidebarProps> = ({
   const handleSelectTab = (tab: MainTab) => {
     setActiveTab(tab);
     setMobileOpen(false);
+  };
+
+  const menuAtivo = (id: MainTab) => {
+    if (id === 'cad_colaboradores') {
+      return activeTab === 'cad_colaboradores' || activeTab === 'cad_usuarios' || activeTab === 'cad_cargos';
+    }
+    return activeTab === id;
+  };
+
+  const abrirTrocaOperador = () => {
+    setPinOperador('');
+    setErroPin(null);
+    setModalPinAberto(true);
+    setMobileOpen(false);
+  };
+
+  const handleTrocarOperadorPin = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const pinLimpo = pinOperador.trim();
+    if (!pinLimpo) {
+      setErroPin('Informe o PIN do operador.');
+      return;
+    }
+
+    setAutenticandoPin(true);
+    setErroPin(null);
+    try {
+      const res = await fetch('/api/usuarios/login-pin', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ pin: pinLimpo }),
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        throw new Error(data.error || 'PIN inválido ou operador inativo.');
+      }
+
+      if (data.token) localStorage.setItem('delivery_auth_token', data.token);
+      if (data.usuario) localStorage.setItem('delivery_auth_user', JSON.stringify(data.usuario));
+
+      setModalPinAberto(false);
+      setPinOperador('');
+      toast.sucesso(`Operador alternado para ${data.usuario?.nome || 'novo usuário'}!`);
+      window.setTimeout(() => window.location.reload(), 350);
+    } catch (err: any) {
+      setErroPin(err?.message || 'Não foi possível validar o PIN.');
+    } finally {
+      setAutenticandoPin(false);
+    }
   };
 
   const navContent = (
@@ -197,7 +255,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
 
               <div className="space-y-1">
                 {itensDoGrupo.map((item) => {
-                  const isActive = activeTab === item.id;
+                  const isActive = menuAtivo(item.id);
                   const Icon = item.icon;
 
                   return (
@@ -289,15 +347,25 @@ export const Sidebar: React.FC<SidebarProps> = ({
               )}
             </div>
 
-            {onLogout && (
+            <div className="flex items-center gap-1 shrink-0">
               <button
-                onClick={onLogout}
-                title="Sair do sistema"
-                className="p-1.5 rounded-xl text-slate-400 hover:text-rose-400 hover:bg-rose-950/50 transition-colors shrink-0 cursor-pointer"
+                type="button"
+                onClick={abrirTrocaOperador}
+                title="Trocar operador"
+                className="p-1.5 rounded-xl text-slate-300 hover:text-amber-300 hover:bg-white/10 transition-colors shrink-0 cursor-pointer"
               >
-                <LogOut className="w-4 h-4" />
+                <KeyRound className="w-4 h-4" />
               </button>
-            )}
+              {onLogout && (
+                <button
+                  onClick={onLogout}
+                  title="Sair do sistema"
+                  className="p-1.5 rounded-xl text-slate-400 hover:text-rose-400 hover:bg-rose-950/50 transition-colors shrink-0 cursor-pointer"
+                >
+                  <LogOut className="w-4 h-4" />
+                </button>
+              )}
+            </div>
           </div>
         )}
       </div>
@@ -306,6 +374,68 @@ export const Sidebar: React.FC<SidebarProps> = ({
 
   return (
     <>
+      {modalPinAberto && (
+        <div className="fixed inset-0 z-[60] bg-slate-950/75 backdrop-blur-xs flex items-center justify-center p-4">
+          <div className="bg-slate-900 border border-slate-700 rounded-2xl max-w-xs w-full p-5 shadow-2xl space-y-4">
+            <div className="flex items-center justify-between">
+              <div className="flex items-center gap-2">
+                <div className="p-2 rounded-xl bg-amber-500/20 text-amber-400 border border-amber-500/30">
+                  <UserCheck className="w-4 h-4" />
+                </div>
+                <div>
+                  <h3 className="text-sm font-black text-white">Troca rápida por PIN</h3>
+                  <p className="text-[11px] text-slate-400">Alternar o operador deste terminal</p>
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={() => setModalPinAberto(false)}
+                className="p-1 rounded-lg text-slate-400 hover:text-white hover:bg-slate-800 cursor-pointer"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            {erroPin && (
+              <div className="p-2.5 rounded-xl bg-rose-950/60 border border-rose-800 text-rose-200 text-xs font-semibold">
+                {erroPin}
+              </div>
+            )}
+
+            <form onSubmit={handleTrocarOperadorPin} className="space-y-3">
+              <label className="block text-xs font-bold text-slate-300">PIN de acesso do operador</label>
+              <input
+                type="password"
+                inputMode="numeric"
+                autoFocus
+                maxLength={10}
+                value={pinOperador}
+                onChange={(e) => setPinOperador(e.target.value.replace(/\D/g, ''))}
+                placeholder="Digite o PIN"
+                className="w-full px-3.5 py-2.5 rounded-xl bg-slate-950 border border-slate-700 text-white text-center font-mono text-base font-black tracking-[0.35em] focus:outline-none focus:ring-2 focus:ring-amber-500"
+              />
+              <div className="flex items-center justify-end gap-2 pt-1">
+                <button
+                  type="button"
+                  onClick={() => setModalPinAberto(false)}
+                  className="px-3.5 py-2 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-300 text-xs font-bold cursor-pointer"
+                >
+                  Cancelar
+                </button>
+                <button
+                  type="submit"
+                  disabled={autenticandoPin}
+                  className="px-4 py-2 rounded-xl bg-amber-500 hover:bg-amber-400 text-slate-950 text-xs font-black flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
+                >
+                  {autenticandoPin ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <KeyRound className="w-3.5 h-3.5" />}
+                  <span>{autenticandoPin ? 'Validando...' : 'Alternar'}</span>
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
+
       {/* Desktop Sidebar (Sticky quando fixada, Overlay quando desafixada para evitar layout shift) */}
       <aside
         className={`hidden lg:block top-0 h-screen shrink-0 z-40 ${

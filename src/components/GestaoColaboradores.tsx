@@ -99,6 +99,25 @@ export const GestaoColaboradores: React.FC<Props> = ({
   const [status, setStatus] = useState<'ATIVO' | 'INATIVO' | 'AFASTADO'>('ATIVO');
   const [observacoes, setObservacoes] = useState('');
 
+  const getRolePorNome = (nomeCargo: string) =>
+    rolesDisponiveis.find((r) => r.name.trim().toLowerCase() === nomeCargo.trim().toLowerCase());
+
+  const isCargoLotadoParaColaborador = (nomeCargo: string): boolean => {
+    if (status !== 'ATIVO') return false;
+    const role = getRolePorNome(nomeCargo);
+    if (!role) return false;
+    const mesmoCargoAtivoEdicao = Boolean(
+      colabEditando &&
+        colabEditando.status === 'ATIVO' &&
+        (colabEditando.cargo || '').trim().toLowerCase() === role.name.trim().toLowerCase()
+    );
+    if (mesmoCargoAtivoEdicao) return false;
+    const ocupadas = role.vagasOcupadas ?? 0;
+    const total = role.quantidadeVagas || 1;
+    const disp = role.vagasDisponiveis ?? Math.max(0, total - ocupadas);
+    return disp <= 0;
+  };
+
   const abrirModalNovo = () => {
     setColabEditando(null);
     setNome('');
@@ -115,7 +134,11 @@ export const GestaoColaboradores: React.FC<Props> = ({
     setDataNascimento('');
     setDataAdmissao(new Date().toISOString().split('T')[0]);
     setDataDemissao('');
-    setCargo('Entregador de Rota');
+    const primeiroComVaga = rolesDisponiveis.find((r) => {
+      const disp = r.vagasDisponiveis ?? Math.max(0, (r.quantidadeVagas || 1) - (r.vagasOcupadas ?? 0));
+      return disp > 0;
+    });
+    setCargo(primeiroComVaga?.name || 'Entregador de Rota');
     setUsuarioIdVinculado('');
     setStatus('ATIVO');
     setObservacoes('');
@@ -206,6 +229,18 @@ export const GestaoColaboradores: React.FC<Props> = ({
     e.preventDefault();
     if (!nome.trim() || !telefone.trim()) {
       toast.aviso('Nome e Telefone são obrigatórios!');
+      return;
+    }
+
+    if (isCargoLotadoParaColaborador(cargo)) {
+      const roleLotado = getRolePorNome(cargo);
+      const total = roleLotado?.quantidadeVagas || 1;
+      const ocupadas = roleLotado?.vagasOcupadas ?? total;
+      await priorityAlert({
+        titulo: 'Cargo Sem Vagas Disponíveis',
+        mensagem: `O cargo "${cargo}" está lotado (${ocupadas}/${total} vagas ocupadas). Selecione outro cargo com vaga livre ou amplie o limite de vagas em Cargos & Ocupação.`,
+        nivel: 'alerta',
+      });
       return;
     }
 
@@ -679,29 +714,47 @@ export const GestaoColaboradores: React.FC<Props> = ({
                         Cargo / Função Padrão
                       </label>
                       {rolesDisponiveis.length > 0 ? (
-                        <select
-                          value={rolesDisponiveis.some((r) => r.name === cargo) ? cargo : '__CUSTOM__'}
-                          onChange={(e) => {
-                            if (e.target.value !== '__CUSTOM__') {
-                              setCargo(e.target.value);
-                            }
-                          }}
-                          className="w-full px-3 py-1.5 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 rounded-lg text-xs font-medium text-slate-900 dark:text-white focus:outline-none focus:ring-2 focus:ring-blue-500"
-                        >
-                          {rolesDisponiveis.map((r) => {
-                            const ocupadas = r.vagasOcupadas ?? 0;
-                            const total = r.quantidadeVagas || 1;
-                            const disp = Math.max(0, total - ocupadas);
-                            return (
-                              <option key={r.id} value={r.name}>
-                                {r.name} ({r.department || 'Geral'}) — {disp > 0 ? `${disp} vaga(s) livre(s)` : 'Lotado'} [{ocupadas}/{total}]
-                              </option>
-                            );
-                          })}
-                          {!rolesDisponiveis.some((r) => r.name === cargo) && cargo && (
-                            <option value="__CUSTOM__">{cargo} (Personalizado)</option>
+                        <div className="space-y-1.5">
+                          <select
+                            value={rolesDisponiveis.some((r) => r.name === cargo) ? cargo : '__CUSTOM__'}
+                            onChange={(e) => {
+                              const val = e.target.value;
+                              if (val === '__CUSTOM__') return;
+                              if (isCargoLotadoParaColaborador(val)) {
+                                toast.aviso(`O cargo "${val}" não possui vagas disponíveis.`);
+                                return;
+                              }
+                              setCargo(val);
+                            }}
+                            className={`w-full px-3 py-1.5 bg-white dark:bg-slate-900 border rounded-lg text-xs font-medium text-slate-900 dark:text-white focus:outline-none focus:ring-2 ${
+                              isCargoLotadoParaColaborador(cargo)
+                                ? 'border-rose-500 focus:ring-rose-500'
+                                : 'border-slate-200 dark:border-slate-700 focus:ring-blue-500'
+                            }`}
+                          >
+                            {rolesDisponiveis.map((r) => {
+                              const ocupadas = r.vagasOcupadas ?? 0;
+                              const total = r.quantidadeVagas || 1;
+                              const disp = r.vagasDisponiveis ?? Math.max(0, total - ocupadas);
+                              const lotado = isCargoLotadoParaColaborador(r.name);
+                              return (
+                                <option key={r.id} value={r.name} disabled={lotado}>
+                                  {r.name} ({r.department || 'Geral'}) —{' '}
+                                  {disp > 0 ? `${disp} vaga(s) livre(s)` : 'LOTADO (sem vagas)'} [{ocupadas}/{total}]
+                                </option>
+                              );
+                            })}
+                            {!rolesDisponiveis.some((r) => r.name === cargo) && cargo && (
+                              <option value="__CUSTOM__">{cargo} (Personalizado)</option>
+                            )}
+                          </select>
+                          {isCargoLotadoParaColaborador(cargo) && (
+                            <p className="text-[10px] font-bold text-rose-600 dark:text-rose-400 flex items-center gap-1">
+                              <AlertCircle className="w-3 h-3 shrink-0" />
+                              <span>Cargo sem vagas disponíveis. Escolha outro ou ajuste as vagas em Cargos & Ocupação.</span>
+                            </p>
                           )}
-                        </select>
+                        </div>
                       ) : (
                         <input
                           type="text"

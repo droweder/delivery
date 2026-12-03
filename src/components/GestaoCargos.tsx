@@ -26,6 +26,7 @@ import {
   Usuario,
 } from '../types';
 import { useFeedback } from './FeedbackSystem';
+import { TopBarActions } from './TopBarPortal';
 
 interface Props {
   usuarios: Usuario[];
@@ -108,6 +109,68 @@ function formatDateTimeBr(iso?: string | null): string {
     hour: '2-digit',
     minute: '2-digit',
   });
+}
+
+function getVigenciaBadge(
+  endDate?: string | null,
+  assignmentType?: AssignmentType
+): { label: string; className: string } {
+  if (!endDate) {
+    if (assignmentType === 'interino') {
+      return {
+        label: 'Interino vigente (sem prazo final)',
+        className: 'bg-amber-50 text-amber-800 border-amber-200 dark:bg-amber-950/40 dark:text-amber-300 dark:border-amber-800/60',
+      };
+    }
+    if (assignmentType === 'transicao') {
+      return {
+        label: 'Transição aberta (sem prazo final)',
+        className: 'bg-blue-50 text-blue-800 border-blue-200 dark:bg-blue-950/40 dark:text-blue-300 dark:border-blue-800/60',
+      };
+    }
+    return {
+      label: 'Vigente (indeterminado)',
+      className: 'bg-emerald-50 text-emerald-700 border-emerald-200 dark:bg-emerald-950/40 dark:text-emerald-300 dark:border-emerald-800/60',
+    };
+  }
+
+  const endMs = new Date(endDate).getTime();
+  if (!Number.isFinite(endMs)) {
+    return {
+      label: `Até ${endDate}`,
+      className: 'bg-slate-100 text-slate-700 border-slate-200',
+    };
+  }
+
+  const diffMs = endMs - Date.now();
+  const dataCurta = new Date(endMs).toLocaleString('pt-BR', {
+    day: '2-digit',
+    month: '2-digit',
+    hour: '2-digit',
+    minute: '2-digit',
+  });
+
+  if (diffMs <= 0) {
+    return {
+      label: `Expirado em ${dataCurta}`,
+      className: 'bg-rose-100 text-rose-800 border-rose-300 dark:bg-rose-950/60 dark:text-rose-300 dark:border-rose-800',
+    };
+  }
+
+  const diasRestantes = Math.ceil(diffMs / 86400000);
+  if (diffMs <= 3 * 86400000) {
+    const horasRestantes = Math.max(1, Math.ceil(diffMs / 3600000));
+    const tempo = diffMs < 86400000 ? `${horasRestantes}h` : `${diasRestantes}d`;
+    return {
+      label: `Expira em ${tempo} (${dataCurta})`,
+      className: 'bg-amber-100 text-amber-800 border-amber-300 dark:bg-amber-950/60 dark:text-amber-300 dark:border-amber-700',
+    };
+  }
+
+  return {
+    label: `Vigente até ${dataCurta}`,
+    className: 'bg-sky-50 text-sky-700 border-sky-200 dark:bg-sky-950/40 dark:text-sky-300 dark:border-sky-800/60',
+  };
 }
 
 function toLocalDateTimeInput(d = new Date()): string {
@@ -256,11 +319,57 @@ export const GestaoCargos: React.FC<Props> = ({ usuarios, usuarioLogado, buscaEx
       const res = await fetch(`/api/roles/${r.id}/assignments`);
       if (!res.ok) throw new Error('Falha ao carregar linha do tempo');
       const data = await res.json();
-      setTimeline(Array.isArray(data.timeline) ? data.timeline : []);
+      const apiTimeline: UserRoleAssignment[] = Array.isArray(data.timeline) ? data.timeline : [];
+      const idsExistentes = new Set(apiTimeline.map((a) => a.id));
+      const sinteticosColab: UserRoleAssignment[] = (r.activeHolders || [])
+        .filter((h) => !idsExistentes.has(h.assignmentId))
+        .map((h) => ({
+          id: h.assignmentId,
+          empresaId: r.empresaId,
+          roleId: r.id,
+          userId: h.userId,
+          userName: h.userName,
+          userAtivo: true,
+          roleName: r.name,
+          roleDepartment: r.department,
+          startDate: h.startDate,
+          endDate: h.endDate ?? null,
+          assignmentType: h.assignmentType,
+          notes: h.assignmentId.startsWith('colab_')
+            ? 'Vínculo RH sem usuário vinculado'
+            : undefined,
+          createdAt: h.startDate,
+        }));
+      setTimeline([...sinteticosColab, ...apiTimeline]);
     } catch (err: any) {
       toast.erro(err.message || 'Falha ao carregar linha do tempo.');
     } finally {
       setCarregandoTimeline(false);
+    }
+  };
+
+  const handleEncerrarHolderDireto = async (role: Role, holder: RoleHolderResolution) => {
+    const ok = await confirmDialog({
+      titulo: 'Encerrar vínculo no cargo?',
+      mensagem: `Deseja encerrar o vínculo de ${holder.userName} no cargo "${role.name}" agora?`,
+      textoConfirmar: 'Encerrar Vínculo',
+      variante: 'perigo',
+    });
+    if (!ok) return;
+
+    try {
+      const res = await fetch(`/api/roles/${role.id}/assignments/${holder.assignmentId}/encerrar`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ endDate: new Date().toISOString() }),
+      });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error || 'Falha ao encerrar vínculo');
+      toast.sucesso(`Vínculo de ${holder.userName} encerrado.`, 'Cargo liberado');
+      await carregarRoles();
+      if (onRolesChanged) await onRolesChanged();
+    } catch (err: any) {
+      toast.erro(err.message || 'Erro ao encerrar vínculo.');
     }
   };
 
@@ -404,6 +513,18 @@ export const GestaoCargos: React.FC<Props> = ({ usuarios, usuarioLogado, buscaEx
 
   return (
     <div className="space-y-3">
+      {podeGerenciar && (
+        <TopBarActions>
+          <button
+            type="button"
+            onClick={abrirModalNovoRole}
+            className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-blue-600 hover:bg-blue-500 text-white text-xs font-bold shadow-xs transition-colors cursor-pointer shrink-0"
+          >
+            <Plus className="w-3.5 h-3.5" />
+            Novo Cargo
+          </button>
+        </TopBarActions>
+      )}
       {/* Resumo Compacto + Ação Novo Cargo */}
       <div className="flex flex-wrap items-center justify-between gap-2 bg-white dark:bg-slate-900 px-3.5 py-2.5 rounded-xl border border-slate-200 dark:border-slate-800 shadow-xs">
         <div className="flex flex-wrap items-center gap-3 text-xs">
@@ -441,15 +562,6 @@ export const GestaoCargos: React.FC<Props> = ({ usuarios, usuarioLogado, buscaEx
               />
             </div>
           )}
-          {podeGerenciar && (
-            <button
-              onClick={abrirModalNovoRole}
-              className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-blue-600 hover:bg-blue-700 text-white text-xs font-bold shadow-xs transition-colors cursor-pointer"
-            >
-              <Plus className="w-3.5 h-3.5" />
-              Novo Cargo
-            </button>
-          )}
         </div>
       </div>
 
@@ -481,6 +593,7 @@ export const GestaoCargos: React.FC<Props> = ({ usuarios, usuarioLogado, buscaEx
                   <th className="py-2 px-3">Setor</th>
                   <th className="py-2 px-3">Colaborador Atual</th>
                   <th className="py-2 px-3">Vínculo</th>
+                  <th className="py-2 px-3">Vigência / Expiração</th>
                   <th className="py-2 px-3">Em exercício desde</th>
                   <th className="py-2 px-3 text-center">Vagas</th>
                   <th className="py-2 px-3 text-right">Ações</th>
@@ -492,6 +605,7 @@ export const GestaoCargos: React.FC<Props> = ({ usuarios, usuarioLogado, buscaEx
                   const ocupadas =
                     role.vagasOcupadas ??
                     (role.activeHolders || []).filter((h) => h.assignmentType === 'titular').length;
+                  const vigencia = holder ? getVigenciaBadge(holder.endDate, holder.assignmentType) : null;
                   return (
                     <tr
                       key={key}
@@ -508,6 +622,11 @@ export const GestaoCargos: React.FC<Props> = ({ usuarios, usuarioLogado, buscaEx
                           <div className="flex items-center gap-1.5 font-semibold text-slate-800 dark:text-slate-200">
                             <UserCheck className="w-3.5 h-3.5 text-emerald-600 shrink-0" />
                             <span>{holder.userName}</span>
+                            {String(holder.assignmentId || '').startsWith('colab_') && (
+                              <span className="px-1.5 py-0.2 rounded text-[9px] font-bold bg-slate-100 text-slate-600 dark:bg-slate-800 dark:text-slate-400 border border-slate-200 dark:border-slate-700">
+                                Sem login
+                              </span>
+                            )}
                           </div>
                         ) : (
                           <span className="inline-flex items-center gap-1 text-amber-600 dark:text-amber-400 font-semibold">
@@ -524,6 +643,17 @@ export const GestaoCargos: React.FC<Props> = ({ usuarios, usuarioLogado, buscaEx
                             }`}
                           >
                             {ASSIGNMENT_BADGE[holder.assignmentType]?.label}
+                          </span>
+                        ) : (
+                          <span className="text-slate-400">—</span>
+                        )}
+                      </td>
+                      <td className="py-1.5 px-3 whitespace-nowrap">
+                        {vigencia ? (
+                          <span
+                            className={`px-2 py-0.5 text-[10px] font-bold rounded-full border ${vigencia.className}`}
+                          >
+                            {vigencia.label}
                           </span>
                         ) : (
                           <span className="text-slate-400">—</span>
@@ -553,6 +683,16 @@ export const GestaoCargos: React.FC<Props> = ({ usuarios, usuarioLogado, buscaEx
                             <ArrowRightLeft className="w-3 h-3" />
                             Handover
                           </button>
+                          {podeGerenciar && holder && (
+                            <button
+                              type="button"
+                              onClick={() => handleEncerrarHolderDireto(role, holder)}
+                              className="px-2 py-1 rounded-lg border border-rose-200 dark:border-rose-900/60 text-rose-700 dark:text-rose-300 hover:bg-rose-50 dark:hover:bg-rose-950/40 text-[11px] font-semibold cursor-pointer"
+                              title="Encerrar vínculo atual deste ocupante"
+                            >
+                              Encerrar
+                            </button>
+                          )}
                           {podeGerenciar && (
                             <>
                               <button
@@ -901,7 +1041,7 @@ export const GestaoCargos: React.FC<Props> = ({ usuarios, usuarioLogado, buscaEx
                     </div>
 
                     {transitionMode === 'imediato' &&
-                      (roleTimeline.activeHolders || []).filter((h) => h.assignmentType === 'titular').length > 1 && (
+                      (roleTimeline.activeHolders || []).length > 1 && (
                         <div className="sm:col-span-2">
                           <label className="block text-[11px] font-semibold text-slate-700 dark:text-slate-300 mb-1">
                             Qual ocupante atual será substituído? *
@@ -913,13 +1053,11 @@ export const GestaoCargos: React.FC<Props> = ({ usuarios, usuarioLogado, buscaEx
                             className="w-full px-3 py-2 text-xs rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 text-slate-900 dark:text-slate-100"
                           >
                             <option value="">Selecione o ocupante a substituir...</option>
-                            {(roleTimeline.activeHolders || [])
-                              .filter((h) => h.assignmentType === 'titular')
-                              .map((h) => (
-                                <option key={h.assignmentId} value={h.assignmentId}>
-                                  {h.userName} (desde {formatDateTimeBr(h.startDate)})
-                                </option>
-                              ))}
+                            {(roleTimeline.activeHolders || []).map((h) => (
+                              <option key={h.assignmentId} value={h.assignmentId}>
+                                {h.userName} ({ASSIGNMENT_BADGE[h.assignmentType]?.label} • desde {formatDateTimeBr(h.startDate)})
+                              </option>
+                            ))}
                           </select>
                         </div>
                       )}
@@ -1010,6 +1148,7 @@ export const GestaoCargos: React.FC<Props> = ({ usuarios, usuarioLogado, buscaEx
                   <div className="space-y-2">
                     {timeline.map((item) => {
                       const ativoAgora = !item.endDate || new Date(item.endDate).getTime() >= Date.now();
+                      const vig = getVigenciaBadge(item.endDate, item.assignmentType);
                       return (
                         <div
                           key={item.id}
@@ -1030,6 +1169,9 @@ export const GestaoCargos: React.FC<Props> = ({ usuarios, usuarioLogado, buscaEx
                                 }`}
                               >
                                 {ASSIGNMENT_BADGE[item.assignmentType]?.label}
+                              </span>
+                              <span className={`px-2 py-0.5 text-[10px] font-bold rounded-full border ${vig.className}`}>
+                                {vig.label}
                               </span>
                               {ativoAgora && (
                                 <span className="px-2 py-0.5 text-[10px] font-semibold rounded-full bg-emerald-600 text-white">

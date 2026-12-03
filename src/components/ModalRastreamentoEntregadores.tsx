@@ -32,7 +32,7 @@ import {
   Maximize2,
   Minimize2,
 } from 'lucide-react';
-import { Entregador, PontoLocalizacaoHistorico } from '../types';
+import { Entregador, Pedido, PontoLocalizacaoHistorico } from '../types';
 
 // Leaflet default marker icons fix
 import iconRetinaUrl from 'leaflet/dist/images/marker-icon-2x.png';
@@ -50,6 +50,7 @@ interface Props {
   aberto: boolean;
   onFechar: () => void;
   entregadores: Entregador[];
+  pedidos?: Pedido[];
   entregadorInicialId?: string;
 }
 
@@ -68,15 +69,73 @@ interface EntregadorFrota {
     endereco?: string;
     total: number;
     itensResumo?: string;
+    lat?: number;
+    lng?: number;
+    ordemRota?: number;
   }>;
   bateriaNivel: number;
-  latAtual: number;
-  lngAtual: number;
-  ultimaAtualizacaoGps: string;
+  latAtual: number | null;
+  lngAtual: number | null;
+  ultimaAtualizacaoGps: string | null;
   velocidadeAtualKmh: number;
   precisaoMetros: number;
   totalEntregasHoje: number;
 }
+
+function temCoordValida(lat?: number | null, lng?: number | null): boolean {
+  return (
+    typeof lat === 'number' &&
+    typeof lng === 'number' &&
+    Number.isFinite(lat) &&
+    Number.isFinite(lng) &&
+    (lat !== 0 || lng !== 0)
+  );
+}
+
+const getOrderDivIcon = (codigo: string, status: string, ordemRota?: number) => {
+  const isEmRota = status === 'EM_ROTA';
+  const cor = isEmRota ? '#2563eb' : '#d97706';
+  const label = ordemRota ? `#${ordemRota} ${codigo}` : codigo;
+
+  return L.divIcon({
+    className: 'custom-order-marker',
+    html: `
+      <div style="display:flex;flex-direction:column;align-items:center;cursor:pointer;">
+        <div style="
+          background-color:${cor};
+          color:white;
+          width:28px;
+          height:28px;
+          border-radius:9999px;
+          display:flex;
+          align-items:center;
+          justify-content:center;
+          border:2px solid white;
+          box-shadow:0 3px 8px rgba(0,0,0,0.35);
+          font-size:13px;
+        ">
+          ${isEmRota ? '📦' : '⏳'}
+        </div>
+        <div style="
+          background-color:${cor};
+          color:white;
+          font-size:9px;
+          font-weight:900;
+          padding:1px 5px;
+          border-radius:5px;
+          margin-top:2px;
+          white-space:nowrap;
+          border:1px solid rgba(255,255,255,0.6);
+        ">
+          ${label}
+        </div>
+      </div>
+    `,
+    iconSize: [44, 44],
+    iconAnchor: [22, 22],
+    popupAnchor: [0, -22],
+  });
+};
 
 // Controller component to smoothly pan/zoom Leaflet map
 function MapFlyTo({ center, zoom }: { center: [number, number]; zoom?: number }) {
@@ -237,6 +296,7 @@ export const ModalRastreamentoEntregadores: React.FC<Props> = ({
   aberto,
   onFechar,
   entregadores,
+  pedidos: pedidosProp,
   entregadorInicialId,
 }) => {
   const [modo, setModo] = useState<'tempo_real' | 'historico'>('tempo_real');
@@ -244,11 +304,18 @@ export const ModalRastreamentoEntregadores: React.FC<Props> = ({
 
   // Live Fleet State
   const [frota, setFrota] = useState<EntregadorFrota[]>([]);
+  const [pedidosMapa, setPedidosMapa] = useState<Pedido[]>(pedidosProp || []);
   const [carregandoFrota, setCarregandoFrota] = useState(false);
   const [entregadorFocoId, setEntregadorFocoId] = useState<string | null>(entregadorInicialId || null);
   const [mapCenter, setMapCenter] = useState<[number, number]>([-23.55052, -46.633308]);
   const [mapZoom, setMapZoom] = useState<number>(13);
   const [ultimoSyncGps, setUltimoSyncGps] = useState<string>('');
+
+  useEffect(() => {
+    if (pedidosProp) {
+      setPedidosMapa(pedidosProp);
+    }
+  }, [pedidosProp]);
 
   // History / Replay State
   const [entregadorHistoricoId, setEntregadorHistoricoId] = useState<string>(
@@ -265,26 +332,48 @@ export const ModalRastreamentoEntregadores: React.FC<Props> = ({
 
   const replayTimerRef = useRef<any>(null);
 
-  // Fetch Live Fleet Data
+  // Fetch Live Fleet Data (+ pedidos se não passados via prop)
   const carregarDadosFrota = async () => {
     try {
       setCarregandoFrota(true);
-      const res = await fetch('/api/rastreamento/frota');
+      const reqs: Promise<Response>[] = [fetch('/api/rastreamento/frota')];
+      if (!pedidosProp) {
+        reqs.push(fetch('/api/pedidos'));
+      }
+      const [res, resPed] = await Promise.all(reqs);
+      let pedidosCarregados = pedidosMapa;
+      if (resPed && resPed.ok) {
+        const pedJson = await resPed.json().catch(() => []);
+        if (Array.isArray(pedJson)) {
+          pedidosCarregados = pedJson;
+          setPedidosMapa(pedJson);
+        }
+      }
+
       if (res.ok) {
         const data = await res.json();
-        setFrota(data.frota || []);
+        const frotaLista: EntregadorFrota[] = data.frota || [];
+        setFrota(frotaLista);
         setUltimoSyncGps(new Date().toLocaleTimeString());
 
-        // Se houver entregador selecionado para foco, centraliza nele
         if (entregadorFocoId) {
-          const alvo = data.frota?.find((f: EntregadorFrota) => f.id === entregadorFocoId);
-          if (alvo && alvo.latAtual && alvo.lngAtual) {
-            setMapCenter([alvo.latAtual, alvo.lngAtual]);
+          const alvo = frotaLista.find((f) => f.id === entregadorFocoId);
+          if (alvo && temCoordValida(alvo.latAtual, alvo.lngAtual)) {
+            setMapCenter([alvo.latAtual!, alvo.lngAtual!]);
+            return;
           }
-        } else if (data.frota && data.frota.length > 0) {
-          const primeiro = data.frota[0];
-          if (primeiro.latAtual && primeiro.lngAtual) {
-            setMapCenter([primeiro.latAtual, primeiro.lngAtual]);
+        }
+        const primeiroComGps = frotaLista.find((f) => temCoordValida(f.latAtual, f.lngAtual));
+        if (primeiroComGps) {
+          setMapCenter([primeiroComGps.latAtual!, primeiroComGps.lngAtual!]);
+        } else {
+          const primeiroPedidoComGps = pedidosCarregados.find(
+            (p) =>
+              (p.status === 'EM_ROTA' || p.status === 'PENDENTE') &&
+              temCoordValida(p.cliente?.lat, p.cliente?.lng)
+          );
+          if (primeiroPedidoComGps) {
+            setMapCenter([primeiroPedidoComGps.cliente.lat, primeiroPedidoComGps.cliente.lng]);
           }
         }
       }
@@ -600,7 +689,9 @@ export const ModalRastreamentoEntregadores: React.FC<Props> = ({
                           <div className="flex items-center justify-between pt-1 text-[10px]">
                             <span className="text-slate-400 flex items-center gap-1">
                               <Clock className="w-3 h-3" />
-                              {formatarHora(ent.ultimaAtualizacaoGps)}
+                              {temCoordValida(ent.latAtual, ent.lngAtual)
+                                ? formatarHora(ent.ultimaAtualizacaoGps || undefined)
+                                : 'Sem sinal GPS'}
                             </span>
 
                             <button
@@ -770,89 +861,178 @@ export const ModalRastreamentoEntregadores: React.FC<Props> = ({
 
                 <MapFlyTo center={mapCenter} zoom={mapZoom} />
 
-                {/* MODE 1: LIVE FLEET MARKERS */}
-                {modo === 'tempo_real' &&
-                  frota.map((ent) => {
-                    if (!ent.latAtual || !ent.lngAtual) return null;
+                {/* MODE 1: LIVE FLEET MARKERS + PEDIDOS PENDENTES/EM_ROTA + ROTA ESTIMADA */}
+                {modo === 'tempo_real' && (
+                  <>
+                    {/* Linhas de rota estimada por entregador */}
+                    {frota.map((ent) => {
+                      const entregasEnt = pedidosMapa
+                        .filter(
+                          (p) =>
+                            p.status === 'EM_ROTA' &&
+                            p.entregadorId === ent.id &&
+                            temCoordValida(p.cliente?.lat, p.cliente?.lng)
+                        )
+                        .slice()
+                        .sort((a, b) => (a.ordemRota ?? 9999) - (b.ordemRota ?? 9999));
 
-                    return (
-                      <Marker
-                        key={ent.id}
-                        position={[ent.latAtual, ent.lngAtual]}
-                        icon={getCourierDivIcon(ent.nome, ent.status, ent.velocidadeAtualKmh)}
-                        eventHandlers={{
-                          click: () => {
-                            setEntregadorFocoId(ent.id);
-                          },
-                        }}
-                      >
-                        <Popup className="custom-leaflet-popup">
-                          <div className="p-1 space-y-2 text-xs min-w-[210px]">
-                            <div className="flex items-center justify-between pb-1.5 border-b border-slate-200">
-                              <div>
-                                <h4 className="font-extrabold text-slate-900">{ent.nome}</h4>
-                                <span className="text-[10px] text-slate-500">{ent.veiculo} ({ent.placa})</span>
-                              </div>
-                              <span
-                                className={`px-2 py-0.5 rounded text-[9px] font-black uppercase ${
-                                  ent.status === 'EM_ROTA'
-                                    ? 'bg-sky-100 text-sky-800'
-                                    : 'bg-emerald-100 text-emerald-800'
-                                }`}
-                              >
-                                {ent.status === 'EM_ROTA' ? 'Em Rota' : 'Disponível'}
-                              </span>
-                            </div>
+                      if (entregasEnt.length === 0) return null;
+                      const pontosRota: [number, number][] = [];
+                      if (temCoordValida(ent.latAtual, ent.lngAtual)) {
+                        pontosRota.push([ent.latAtual!, ent.lngAtual!]);
+                      }
+                      entregasEnt.forEach((p) => pontosRota.push([p.cliente.lat, p.cliente.lng]));
+                      if (pontosRota.length < 2) return null;
 
-                            <div className="grid grid-cols-2 gap-1.5 text-[11px] bg-slate-50 p-2 rounded-lg">
-                              <div>
-                                <span className="text-[9px] text-slate-500 block">Velocidade</span>
-                                <span className="font-black text-sky-700">{ent.velocidadeAtualKmh} km/h</span>
-                              </div>
-                              <div>
-                                <span className="text-[9px] text-slate-500 block">Bateria</span>
-                                <span className="font-black text-emerald-700">{ent.bateriaNivel}%</span>
-                              </div>
-                            </div>
+                      return (
+                        <Polyline
+                          key={`rota-${ent.id}`}
+                          positions={pontosRota}
+                          pathOptions={{
+                            color: entregadorFocoId === ent.id ? '#0284c7' : '#38bdf8',
+                            weight: entregadorFocoId === ent.id ? 4 : 2.5,
+                            opacity: 0.75,
+                            dashArray: '6 8',
+                          }}
+                        />
+                      );
+                    })}
 
-                            {ent.pedidosEmRota && ent.pedidosEmRota.length > 0 && (
-                              <div className="p-1.5 bg-blue-50 border border-blue-200 rounded text-[10px]">
-                                <span className="font-bold text-blue-900 block">
-                                  Entrega Ativa: {ent.pedidosEmRota[0].codigo}
+                    {/* Pinos dos pedidos EM_ROTA e PENDENTE com coordenadas válidas */}
+                    {pedidosMapa
+                      .filter(
+                        (p) =>
+                          (p.status === 'EM_ROTA' || p.status === 'PENDENTE') &&
+                          temCoordValida(p.cliente?.lat, p.cliente?.lng)
+                      )
+                      .map((p) => (
+                        <Marker
+                          key={`ped-${p.id}`}
+                          position={[p.cliente.lat, p.cliente.lng]}
+                          icon={getOrderDivIcon(p.codigo, p.status, p.ordemRota)}
+                        >
+                          <Popup>
+                            <div className="text-xs space-y-1 min-w-[180px]">
+                              <div className="flex items-center justify-between font-black text-slate-900">
+                                <span>
+                                  {p.ordemRota ? `#${p.ordemRota} ` : ''}
+                                  {p.codigo}
                                 </span>
-                                <span className="text-slate-600 block truncate">
-                                  {ent.pedidosEmRota[0].clienteNome} • {ent.pedidosEmRota[0].endereco}
-                                </span>
-                              </div>
-                            )}
-
-                            <div className="flex items-center gap-1.5 pt-1">
-                              <button
-                                onClick={() => {
-                                  setEntregadorHistoricoId(ent.id);
-                                  setModo('historico');
-                                }}
-                                className="flex-1 py-1 px-2 rounded-lg bg-sky-600 hover:bg-sky-700 text-white font-bold text-[10px] text-center"
-                              >
-                                Ver Trajeto Completo
-                              </button>
-                              {ent.telefone && (
-                                <a
-                                  href={`https://wa.me/55${ent.telefone.replace(/\D/g, '')}`}
-                                  target="_blank"
-                                  rel="noreferrer"
-                                  className="p-1 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white"
-                                  title="Falar no WhatsApp"
+                                <span
+                                  className={`px-1.5 py-0.5 rounded text-[9px] ${
+                                    p.status === 'EM_ROTA'
+                                      ? 'bg-blue-100 text-blue-800'
+                                      : 'bg-amber-100 text-amber-800'
+                                  }`}
                                 >
-                                  <Phone className="w-3.5 h-3.5" />
-                                </a>
+                                  {p.status}
+                                </span>
+                              </div>
+                              <div className="font-bold text-slate-800">{p.cliente?.nome}</div>
+                              <div className="text-[11px] text-slate-600">
+                                {p.cliente?.endereco}, {p.cliente?.numero} • {p.cliente?.bairroNome}
+                              </div>
+                              {p.entregadorNome && (
+                                <div className="text-[10px] font-semibold text-blue-700">
+                                  🛵 {p.entregadorNome}
+                                </div>
                               )}
                             </div>
-                          </div>
-                        </Popup>
-                      </Marker>
-                    );
-                  })}
+                          </Popup>
+                        </Marker>
+                      ))}
+
+                    {/* Marcadores dos entregadores apenas com GPS real */}
+                    {frota.map((ent) => {
+                      if (!temCoordValida(ent.latAtual, ent.lngAtual)) return null;
+
+                      return (
+                        <Marker
+                          key={ent.id}
+                          position={[ent.latAtual!, ent.lngAtual!]}
+                          icon={getCourierDivIcon(ent.nome, ent.status, ent.velocidadeAtualKmh)}
+                          eventHandlers={{
+                            click: () => {
+                              setEntregadorFocoId(ent.id);
+                            },
+                          }}
+                        >
+                          <Popup className="custom-leaflet-popup">
+                            <div className="p-1 space-y-2 text-xs min-w-[210px]">
+                              <div className="flex items-center justify-between pb-1.5 border-b border-slate-200">
+                                <div>
+                                  <h4 className="font-extrabold text-slate-900">{ent.nome}</h4>
+                                  <span className="text-[10px] text-slate-500">
+                                    {ent.veiculo} ({ent.placa})
+                                  </span>
+                                </div>
+                                <span
+                                  className={`px-2 py-0.5 rounded text-[9px] font-black uppercase ${
+                                    ent.status === 'EM_ROTA'
+                                      ? 'bg-sky-100 text-sky-800'
+                                      : 'bg-emerald-100 text-emerald-800'
+                                  }`}
+                                >
+                                  {ent.status === 'EM_ROTA' ? 'Em Rota' : 'Disponível'}
+                                </span>
+                              </div>
+
+                              <div className="grid grid-cols-2 gap-1.5 text-[11px] bg-slate-50 p-2 rounded-lg">
+                                <div>
+                                  <span className="text-[9px] text-slate-500 block">Velocidade</span>
+                                  <span className="font-black text-sky-700">
+                                    {ent.velocidadeAtualKmh} km/h
+                                  </span>
+                                </div>
+                                <div>
+                                  <span className="text-[9px] text-slate-500 block">Bateria</span>
+                                  <span className="font-black text-emerald-700">
+                                    {ent.bateriaNivel}%
+                                  </span>
+                                </div>
+                              </div>
+
+                              {ent.pedidosEmRota && ent.pedidosEmRota.length > 0 && (
+                                <div className="p-1.5 bg-blue-50 border border-blue-200 rounded text-[10px]">
+                                  <span className="font-bold text-blue-900 block">
+                                    Entrega Ativa: {ent.pedidosEmRota[0].codigo}
+                                  </span>
+                                  <span className="text-slate-600 block truncate">
+                                    {ent.pedidosEmRota[0].clienteNome} •{' '}
+                                    {ent.pedidosEmRota[0].endereco}
+                                  </span>
+                                </div>
+                              )}
+
+                              <div className="flex items-center gap-1.5 pt-1">
+                                <button
+                                  onClick={() => {
+                                    setEntregadorHistoricoId(ent.id);
+                                    setModo('historico');
+                                  }}
+                                  className="flex-1 py-1 px-2 rounded-lg bg-sky-600 hover:bg-sky-700 text-white font-bold text-[10px] text-center"
+                                >
+                                  Ver Trajeto Completo
+                                </button>
+                                {ent.telefone && (
+                                  <a
+                                    href={`https://wa.me/55${ent.telefone.replace(/\D/g, '')}`}
+                                    target="_blank"
+                                    rel="noreferrer"
+                                    className="p-1 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white"
+                                    title="Falar no WhatsApp"
+                                  >
+                                    <Phone className="w-3.5 h-3.5" />
+                                  </a>
+                                )}
+                              </div>
+                            </div>
+                          </Popup>
+                        </Marker>
+                      );
+                    })}
+                  </>
+                )}
 
                 {/* MODE 2: ROUTE POLYLINE & REPLAY */}
                 {modo === 'historico' && historicoPontos.length > 0 && (
@@ -937,7 +1117,13 @@ export const ModalRastreamentoEntregadores: React.FC<Props> = ({
                 <span className="w-2 h-2 rounded-full bg-emerald-500 animate-pulse"></span>
                 <span>
                   {modo === 'tempo_real'
-                    ? `${frota.length} entregadores no radar`
+                    ? `${frota.filter((f) => temCoordValida(f.latAtual, f.lngAtual)).length} GPS ativo(s) • ${
+                        pedidosMapa.filter(
+                          (p) =>
+                            (p.status === 'EM_ROTA' || p.status === 'PENDENTE') &&
+                            temCoordValida(p.cliente?.lat, p.cliente?.lng)
+                        ).length
+                      } pedido(s) no mapa`
                     : `Exibindo trajeto de ${entregadorHistoricoNome}`}
                 </span>
               </div>

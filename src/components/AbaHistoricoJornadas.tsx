@@ -42,7 +42,10 @@ export const AbaHistoricoJornadas: React.FC<Props> = ({ turnos, buscaExterno, on
 
     let matchData = true;
     if (dataFiltro) {
-      const dataAberturaStr = t.dataHoraAbertura.split('T')[0];
+      const dt = new Date(t.dataHoraAbertura);
+      const dataAberturaStr = !Number.isNaN(dt.getTime())
+        ? dt.toLocaleDateString('en-CA')
+        : String(t.dataHoraAbertura || '').split('T')[0];
       matchData = dataAberturaStr === dataFiltro;
     }
 

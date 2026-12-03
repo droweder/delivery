@@ -1,4 +1,4 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useMemo } from 'react';
 import {
   Factory,
   ChefHat,
@@ -7,20 +7,17 @@ import {
   Clock,
   Plus,
   Search,
-  Filter,
   AlertCircle,
+  AlertTriangle,
   Calendar,
   User,
   ShoppingBag,
-  Sparkles,
-  ArrowRight,
   Package,
   Layers,
   Trash2,
   X,
-  FileText,
-  TrendingUp,
   RefreshCw,
+  Link2,
 } from 'lucide-react';
 import {
   OrdemProducao,
@@ -28,6 +25,7 @@ import {
   TipoOrigemOP,
   Produto,
   Cliente,
+  Pedido,
   Usuario,
   ItemEstruturaProduto,
   Role,
@@ -51,10 +49,22 @@ interface Props {
   onEstoqueAtualizado?: () => void;
 }
 
+function fatorUnidadeInsumo(unidadeReceita: string, unidadeProduto?: string): number {
+  const rec = (unidadeReceita || 'UN').toUpperCase();
+  const prod = (unidadeProduto || rec).toUpperCase();
+  if (rec === prod) return 1;
+  if (rec === 'G' && prod === 'KG') return 0.001;
+  if (rec === 'KG' && prod === 'G') return 1000;
+  if (rec === 'ML' && prod === 'L') return 0.001;
+  if (rec === 'L' && prod === 'ML') return 1000;
+  if (rec === 'UN' && prod === 'CENTO') return 0.01;
+  if (rec === 'CENTO' && prod === 'UN') return 100;
+  return 1;
+}
+
 export const OrdensProducaoModulo: React.FC<Props> = ({
   produtos,
   clientes,
-  usuarioLogado,
   activeTab = 'producao',
   setActiveTab = (_tab?: MainTab) => {},
   pedidosPendentesCount = 0,
@@ -65,6 +75,7 @@ export const OrdensProducaoModulo: React.FC<Props> = ({
 }) => {
   const { toast, confirmDialog } = useFeedback();
   const [ordens, setOrdens] = useState<OrdemProducao[]>([]);
+  const [pedidosLista, setPedidosLista] = useState<Pedido[]>([]);
   const [carregando, setCarregando] = useState(false);
   const [erro, setErro] = useState<string | null>(null);
   const [sucesso, setSucesso] = useState<string | null>(null);
@@ -80,6 +91,7 @@ export const OrdensProducaoModulo: React.FC<Props> = ({
   const [quantidadePlanejada, setQuantidadePlanejada] = useState<number>(100);
   const [unidadeMedida, setUnidadeMedida] = useState('CENTO');
   const [tipoOrigem, setTipoOrigem] = useState<TipoOrigemOP>('SOB_ENCOMENDA');
+  const [pedidoSelecionadoId, setPedidoSelecionadoId] = useState('');
   const [clienteSelecionadoId, setClienteSelecionadoId] = useState('');
   const [dataPrevisao, setDataPrevisao] = useState('');
   const [horaPrevisao, setHoraPrevisao] = useState('');
@@ -87,24 +99,27 @@ export const OrdensProducaoModulo: React.FC<Props> = ({
   const [roleSelecionadoId, setRoleSelecionadoId] = useState('');
   const [rolesDisponiveis, setRolesDisponiveis] = useState<Role[]>([]);
   const [estruturaProduto, setEstruturaProduto] = useState<ItemEstruturaProduto[]>([]);
+  const [idsComComposicao, setIdsComComposicao] = useState<string[]>([]);
   const [carregandoEstrutura, setCarregandoEstrutura] = useState(false);
   const [salvandoOp, setSalvandoOp] = useState(false);
 
-  // Carregar Ordens
+  // Modal Concluir OP (perda / sobra real)
+  const [opParaConcluir, setOpParaConcluir] = useState<OrdemProducao | null>(null);
+  const [qtdProduzidaInput, setQtdProduzidaInput] = useState<string>('');
+  const [concluindoOp, setConcluindoOp] = useState(false);
+
   const carregarOrdens = async () => {
     setCarregando(true);
     setErro(null);
     try {
-      const res = await fetch('/api/producao/ordens', {
-        headers: {
-          'Content-Type': 'application/json',
-        },
-      });
-      if (!res.ok) throw new Error('Falha ao carregar ordens de produção');
+      const res = await fetch('/api/producao/ordens');
+      if (!res.ok) {
+        const err = await res.json().catch(() => ({}));
+        throw new Error(err.error || 'Falha ao carregar ordens de produção');
+      }
       const data = await res.json();
       setOrdens(Array.isArray(data) ? data : []);
     } catch (err: any) {
-      console.error(err);
       setErro(err.message || 'Erro ao carregar dados');
     } finally {
       setCarregando(false);
@@ -117,9 +132,20 @@ export const OrdensProducaoModulo: React.FC<Props> = ({
       .then((r) => (r.ok ? r.json() : []))
       .then((data) => setRolesDisponiveis(Array.isArray(data) ? data.filter((r: Role) => r.isActive) : []))
       .catch(() => {});
+    fetch('/api/pedidos')
+      .then((r) => (r.ok ? r.json() : []))
+      .then((data) => setPedidosLista(Array.isArray(data) ? data : []))
+      .catch(() => {});
   }, []);
 
-  // Quando o produto for selecionado no modal, buscar sua ficha técnica (receita)
+  useEffect(() => {
+    if (!modalNovaOpAberto) return;
+    fetch('/api/producao/produtos-com-composicao')
+      .then((r) => (r.ok ? r.json() : { ids: [] }))
+      .then((data) => setIdsComComposicao(Array.isArray(data?.ids) ? data.ids : []))
+      .catch(() => setIdsComComposicao([]));
+  }, [modalNovaOpAberto]);
+
   useEffect(() => {
     if (!produtoSelecionadoId) {
       setEstruturaProduto([]);
@@ -133,11 +159,7 @@ export const OrdensProducaoModulo: React.FC<Props> = ({
     const buscarEstrutura = async () => {
       setCarregandoEstrutura(true);
       try {
-        const res = await fetch(`/api/produtos/${produtoSelecionadoId}/estrutura`, {
-          headers: {
-            'Content-Type': 'application/json',
-          },
-        });
+        const res = await fetch(`/api/produtos/${produtoSelecionadoId}/estrutura`);
         if (res.ok) {
           const data = await res.json();
           setEstruturaProduto(Array.isArray(data) ? data : []);
@@ -152,26 +174,87 @@ export const OrdensProducaoModulo: React.FC<Props> = ({
     buscarEstrutura();
   }, [produtoSelecionadoId, produtos]);
 
-  // Transições de Status
-  const handleAvancarStatus = async (op: OrdemProducao, novoStatus: StatusOrdemProducao) => {
+  // Reservas totais de insumos em OPs abertas (não concluídas/não canceladas e ainda não baixadas)
+  const reservaPorInsumoId = useMemo(() => {
+    const mapa = new Map<string, number>();
+    for (const op of ordens) {
+      if (op.status === 'CONCLUIDA' || op.status === 'CANCELADA') continue;
+      for (const ins of op.insumos || []) {
+        if (ins.baixado) continue;
+        const prodIns = produtos.find((p) => p.id === ins.insumoId);
+        const fator = fatorUnidadeInsumo(ins.unidadeMedida, prodIns?.unidadeMedida);
+        const qtdNaUnidadeEstoque = (Number(ins.quantidadeNecessaria) || 0) * fator;
+        mapa.set(ins.insumoId, (mapa.get(ins.insumoId) || 0) + qtdNaUnidadeEstoque);
+      }
+    }
+    return mapa;
+  }, [ordens, produtos]);
+
+  const avaliarMrpOp = (op: OrdemProducao) => {
+    const faltantes: Array<{ nome: string; necessario: number; disponivel: number; unidade: string }> = [];
+    for (const ins of op.insumos || []) {
+      const prodIns = produtos.find((p) => p.id === ins.insumoId);
+      const estoqueFisico = Number(prodIns?.estoqueCheio ?? prodIns?.estoqueAtual ?? 0);
+      const reservadoTotal = reservaPorInsumoId.get(ins.insumoId) || 0;
+      const fator = fatorUnidadeInsumo(ins.unidadeMedida, prodIns?.unidadeMedida);
+      const necNaUnidadeEstoque = (Number(ins.quantidadeNecessaria) || 0) * fator;
+      const reservadoOutras = Math.max(0, reservadoTotal - (ins.baixado ? 0 : necNaUnidadeEstoque));
+      const disponivelParaEstaOp = Math.max(0, estoqueFisico - reservadoOutras);
+      if (disponivelParaEstaOp + 0.0001 < necNaUnidadeEstoque) {
+        faltantes.push({
+          nome: ins.insumoNome,
+          necessario: Number(necNaUnidadeEstoque.toFixed(3)),
+          disponivel: Number(disponivelParaEstaOp.toFixed(3)),
+          unidade: prodIns?.unidadeMedida || ins.unidadeMedida,
+        });
+      }
+    }
+    return {
+      insuficiente: faltantes.length > 0,
+      faltantes,
+    };
+  };
+
+  const handleAvancarStatus = async (
+    op: OrdemProducao,
+    novoStatus: StatusOrdemProducao,
+    quantidadeProduzida?: number
+  ) => {
+    if (op.status === 'PLANEJADA' && novoStatus === 'EM_PREPARO') {
+      const mrp = avaliarMrpOp(op);
+      if (mrp.insuficiente) {
+        const resumoFalta = mrp.faltantes
+          .map((f) => `• ${f.nome}: disp. ${f.disponivel} ${f.unidade} / nec. ${f.necessario} ${f.unidade}`)
+          .join('\n');
+        const ok = await confirmDialog({
+          titulo: 'Insuficiência de Insumos (MRP)',
+          mensagem: `Há falta ou reserva concorrente para os insumos desta OP:\n\n${resumoFalta}\n\nDeseja iniciar o preparo mesmo assim?`,
+          textoConfirmar: 'Iniciar Mesmo Assim',
+          variante: 'aviso',
+        });
+        if (!ok) return;
+      }
+    }
+
     try {
       const res = await fetch(`/api/producao/ordens/${op.id}/status`, {
         method: 'PUT',
-        headers: {
-          'Content-Type': 'application/json',
-        },
-        body: JSON.stringify({ status: novoStatus }),
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          status: novoStatus,
+          ...(quantidadeProduzida !== undefined ? { quantidadeProduzida } : {}),
+        }),
       });
 
       if (!res.ok) {
-        const err = await res.json();
+        const err = await res.json().catch(() => ({}));
         throw new Error(err.error || err.erro || 'Falha ao atualizar status da OP');
       }
 
       setSucesso(
         novoStatus === 'CONCLUIDA'
-          ? `OP #${op.numeroOp} concluída com sucesso! Insumos baixados e estoque atualizado.`
-          : `OP #${op.numeroOp} atualizada para ${novoStatus}.`
+          ? `OP ${op.numeroOp} concluída (${quantidadeProduzida ?? op.quantidadePlanejada} ${op.unidadeMedida})! Insumos baixados e estoque atualizado.`
+          : `OP ${op.numeroOp} atualizada para ${novoStatus}.`
       );
       setTimeout(() => setSucesso(null), 4000);
 
@@ -184,6 +267,24 @@ export const OrdensProducaoModulo: React.FC<Props> = ({
     }
   };
 
+  const handleConfirmarConclusao = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!opParaConcluir) return;
+    const qtdReal = Number(qtdProduzidaInput);
+    if (!Number.isFinite(qtdReal) || qtdReal <= 0) {
+      toast.aviso('Informe a quantidade real produzida maior que zero.');
+      return;
+    }
+    setConcluindoOp(true);
+    try {
+      await handleAvancarStatus(opParaConcluir, 'CONCLUIDA', qtdReal);
+      setOpParaConcluir(null);
+      setQtdProduzidaInput('');
+    } finally {
+      setConcluindoOp(false);
+    }
+  };
+
   const handleExcluirOp = async (opId: string) => {
     const confirmado = await confirmDialog({
       titulo: 'Cancelar Ordem de Produção?',
@@ -193,18 +294,11 @@ export const OrdensProducaoModulo: React.FC<Props> = ({
     });
     if (!confirmado) return;
     try {
-      const res = await fetch(`/api/producao/ordens/${opId}`, {
-        method: 'DELETE',
-        headers: {
-          'Content-Type': 'application/json',
-        },
-      });
-
+      const res = await fetch(`/api/producao/ordens/${opId}`, { method: 'DELETE' });
       if (!res.ok) {
-        const err = await res.json();
+        const err = await res.json().catch(() => ({}));
         throw new Error(err.error || err.erro || 'Falha ao excluir OP');
       }
-
       setSucesso('Ordem de Produção cancelada com sucesso.');
       setTimeout(() => setSucesso(null), 3000);
       await carregarOrdens();
@@ -216,8 +310,8 @@ export const OrdensProducaoModulo: React.FC<Props> = ({
 
   const handleCriarOp = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!produtoSelecionadoId) {
-      toast.aviso('Selecione um produto para produzir.');
+    if (!produtoSelecionadoId || !idsComComposicao.includes(produtoSelecionadoId)) {
+      toast.aviso('Selecione um produto que tenha composição.');
       return;
     }
     if (quantidadePlanejada <= 0) {
@@ -238,6 +332,7 @@ export const OrdensProducaoModulo: React.FC<Props> = ({
         quantidadePlanejada: Number(quantidadePlanejada),
         unidadeMedida,
         tipoOrigem,
+        pedidoId: tipoOrigem === 'SOB_ENCOMENDA' ? pedidoSelecionadoId || undefined : undefined,
         clienteId: tipoOrigem === 'SOB_ENCOMENDA' ? clienteSelecionadoId || undefined : undefined,
         dataPrevisaoEntrega: dataPrevisaoFormatada,
         roleId: roleSelecionadoId || undefined,
@@ -246,24 +341,22 @@ export const OrdensProducaoModulo: React.FC<Props> = ({
 
       const res = await fetch('/api/producao/ordens', {
         method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-        },
+        headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(payload),
       });
 
       if (!res.ok) {
-        const errData = await res.json();
+        const errData = await res.json().catch(() => ({}));
         throw new Error(errData.error || errData.erro || 'Falha ao criar ordem de produção');
       }
 
       setSucesso('Ordem de Produção criada com sucesso!');
       setTimeout(() => setSucesso(null), 4000);
 
-      // Limpar formulário e fechar modal
       setModalNovaOpAberto(false);
       setProdutoSelecionadoId('');
       setQuantidadePlanejada(100);
+      setPedidoSelecionadoId('');
       setClienteSelecionadoId('');
       setDataPrevisao('');
       setHoraPrevisao('');
@@ -278,7 +371,6 @@ export const OrdensProducaoModulo: React.FC<Props> = ({
     }
   };
 
-  // Filtragem
   const ordensFiltradas = ordens.filter((op) => {
     if (filtroStatus !== 'TODAS' && op.status !== filtroStatus) return false;
     if (filtroOrigem !== 'TODAS' && op.tipoOrigem !== filtroOrigem) return false;
@@ -287,12 +379,12 @@ export const OrdensProducaoModulo: React.FC<Props> = ({
       const matchNumero = op.numeroOp.toLowerCase().includes(q);
       const matchProduto = op.produtoNome.toLowerCase().includes(q);
       const matchCliente = op.clienteNome?.toLowerCase().includes(q);
-      if (!matchNumero && !matchProduto && !matchCliente) return false;
+      const matchPedido = op.pedidoId?.toLowerCase().includes(q);
+      if (!matchNumero && !matchProduto && !matchCliente && !matchPedido) return false;
     }
     return true;
   });
 
-  // Estatísticas
   const totalPlanejadas = ordens.filter((o) => o.status === 'PLANEJADA').length;
   const totalPreparo = ordens.filter((o) => o.status === 'EM_PREPARO').length;
   const totalFritura = ordens.filter((o) => o.status === 'FRITURA').length;
@@ -306,6 +398,10 @@ export const OrdensProducaoModulo: React.FC<Props> = ({
     { id: 'CONCLUIDA', label: '✅ Concluídas', badge: totalConcluidas },
   ];
 
+  const pedidosElegiveisEncomenda = pedidosLista.filter(
+    (p) => p.status !== 'CANCELADO' && p.status !== 'CONCLUIDO'
+  );
+
   return (
     <div className="space-y-4 animate-fade-in pb-12">
       <TopBarActions>
@@ -316,7 +412,7 @@ export const OrdensProducaoModulo: React.FC<Props> = ({
               type="text"
               value={busca}
               onChange={(e) => setBusca(e.target.value)}
-              placeholder="Buscar OP, produto, cliente..."
+              placeholder="Buscar OP, produto, pedido..."
               className="pl-8 pr-3 py-1 bg-slate-800/80 hover:bg-slate-800 focus:bg-slate-900 border border-slate-700/80 focus:border-amber-500 rounded-lg text-xs text-white placeholder-slate-400 focus:outline-none transition-all w-44 sm:w-56"
             />
           </div>
@@ -349,10 +445,9 @@ export const OrdensProducaoModulo: React.FC<Props> = ({
         </div>
       </TopBarActions>
 
-      {/* Header do Módulo */}
       <ModuloHeader
-        titulo="Ordens de Produção"
-        descricao="Gestão de produção e sob encomenda: planejamento de lotes, fichas técnicas, acompanhamento de etapas e baixa automática de insumos"
+        titulo="Gestão de Produção"
+        descricao="Ordens de produção, vínculo com encomendas, MRP simplificado e perda/sobra real"
         icone={Factory}
         activeTab={activeTab}
         setActiveTab={setActiveTab}
@@ -361,9 +456,8 @@ export const OrdensProducaoModulo: React.FC<Props> = ({
         pedidosEntreguesCount={pedidosEntreguesCount}
       />
 
-      {/* Alertas */}
       {erro && (
-        <div className="p-3 bg-rose-50 border border-rose-200 text-rose-800 rounded-xl flex items-center justify-between text-xs animate-shake">
+        <div className="p-3 bg-rose-50 border border-rose-200 text-rose-800 rounded-xl flex items-center justify-between text-xs">
           <div className="flex items-center gap-2">
             <AlertCircle className="w-4 h-4 shrink-0 text-rose-600" />
             <span>{erro}</span>
@@ -375,7 +469,7 @@ export const OrdensProducaoModulo: React.FC<Props> = ({
       )}
 
       {sucesso && (
-        <div className="p-3 bg-emerald-50 border border-emerald-200 text-emerald-800 rounded-xl flex items-center justify-between text-xs animate-fade-in">
+        <div className="p-3 bg-emerald-50 border border-emerald-200 text-emerald-800 rounded-xl flex items-center justify-between text-xs">
           <div className="flex items-center gap-2">
             <CheckCircle2 className="w-4 h-4 shrink-0 text-emerald-600" />
             <span>{sucesso}</span>
@@ -386,9 +480,8 @@ export const OrdensProducaoModulo: React.FC<Props> = ({
         </div>
       )}
 
-      {/* Cards de Resumo & Status */}
       <div className="grid grid-cols-2 sm:grid-cols-4 gap-3">
-        <div className="p-3.5 rounded-2xl bg-white border border-slate-200/90 shadow-2xs hover:shadow-sm transition-all flex items-center gap-3">
+        <div className="p-3.5 rounded-2xl bg-white border border-slate-200/90 shadow-2xs flex items-center gap-3">
           <div className="w-10 h-10 rounded-xl bg-amber-50 border border-amber-200 flex items-center justify-center text-amber-600">
             <Clock className="w-5 h-5" />
           </div>
@@ -398,7 +491,7 @@ export const OrdensProducaoModulo: React.FC<Props> = ({
           </div>
         </div>
 
-        <div className="p-3.5 rounded-2xl bg-white border border-slate-200/90 shadow-2xs hover:shadow-sm transition-all flex items-center gap-3">
+        <div className="p-3.5 rounded-2xl bg-white border border-slate-200/90 shadow-2xs flex items-center gap-3">
           <div className="w-10 h-10 rounded-xl bg-sky-50 border border-sky-200 flex items-center justify-center text-sky-600">
             <ChefHat className="w-5 h-5" />
           </div>
@@ -408,9 +501,9 @@ export const OrdensProducaoModulo: React.FC<Props> = ({
           </div>
         </div>
 
-        <div className="p-3.5 rounded-2xl bg-white border border-slate-200/90 shadow-2xs hover:shadow-sm transition-all flex items-center gap-3">
+        <div className="p-3.5 rounded-2xl bg-white border border-slate-200/90 shadow-2xs flex items-center gap-3">
           <div className="w-10 h-10 rounded-xl bg-orange-50 border border-orange-200 flex items-center justify-center text-orange-600">
-            <Flame className="w-5 h-5 animate-pulse" />
+            <Flame className="w-5 h-5" />
           </div>
           <div>
             <div className="text-[11px] font-semibold text-slate-500 uppercase tracking-wider">Em Finalização</div>
@@ -418,7 +511,7 @@ export const OrdensProducaoModulo: React.FC<Props> = ({
           </div>
         </div>
 
-        <div className="p-3.5 rounded-2xl bg-white border border-slate-200/90 shadow-2xs hover:shadow-sm transition-all flex items-center gap-3">
+        <div className="p-3.5 rounded-2xl bg-white border border-slate-200/90 shadow-2xs flex items-center gap-3">
           <div className="w-10 h-10 rounded-xl bg-emerald-50 border border-emerald-200 flex items-center justify-center text-emerald-600">
             <CheckCircle2 className="w-5 h-5" />
           </div>
@@ -429,12 +522,10 @@ export const OrdensProducaoModulo: React.FC<Props> = ({
         </div>
       </div>
 
-      {/* Guias de Status na Barra Superior */}
       <TopBarTabs>
         <SegmentedTabs tabs={tabsStatus} activeTab={filtroStatus} onChange={setFiltroStatus} variant="topbar" size="sm" />
       </TopBarTabs>
 
-      {/* Lista de Ordens de Produção */}
       {carregando && ordens.length === 0 ? (
         <div className="p-12 text-center bg-white rounded-2xl border border-slate-200">
           <RefreshCw className="w-8 h-8 animate-spin text-amber-500 mx-auto mb-3" />
@@ -446,17 +537,12 @@ export const OrdensProducaoModulo: React.FC<Props> = ({
             <ChefHat className="w-7 h-7" />
           </div>
           <h3 className="text-base font-bold text-slate-800">Nenhuma Ordem de Produção Encontrada</h3>
-          <p className="text-xs text-slate-500 max-w-md mx-auto">
-            {busca || filtroStatus !== 'TODAS' || filtroOrigem !== 'TODAS'
-              ? 'Nenhum resultado corresponde aos filtros aplicados. Tente ajustar os termos de busca.'
-              : 'Organize a produção de produtos artesanais e sob encomenda. Planeje os lotes, acompanhe o preparo, a finalização e dê baixa automática nas matérias-primas.'}
-          </p>
           <button
             onClick={() => setModalNovaOpAberto(true)}
             className="inline-flex items-center gap-1.5 px-4 py-2 rounded-xl text-xs font-bold text-slate-950 bg-amber-400 hover:bg-amber-300 transition-all shadow-sm"
           >
             <Plus className="w-4 h-4 stroke-[3]" />
-            <span>Criar Primeira Ordem de Produção</span>
+            <span>Criar Ordem de Produção</span>
           </button>
         </div>
       ) : (
@@ -467,12 +553,17 @@ export const OrdensProducaoModulo: React.FC<Props> = ({
             const isFritura = op.status === 'FRITURA';
             const isConcluida = op.status === 'CONCLUIDA';
             const isCancelada = op.status === 'CANCELADA';
+            const mrpStatus = !isConcluida && !isCancelada ? avaliarMrpOp(op) : { insuficiente: false, faltantes: [] };
+            const pedidoVinculado = op.pedidoId ? pedidosLista.find((p) => p.id === op.pedidoId) : undefined;
+            const diferencaProducao = isConcluida ? Number(op.quantidadeProduzida || 0) - Number(op.quantidadePlanejada || 0) : 0;
 
             return (
               <div
                 key={op.id}
                 className={`bg-white rounded-2xl border transition-all flex flex-col justify-between overflow-hidden shadow-2xs hover:shadow-md ${
-                  isFritura
+                  mrpStatus.insuficiente && isPlanejada
+                    ? 'border-rose-300 ring-1 ring-rose-300/60'
+                    : isFritura
                     ? 'border-orange-300 ring-2 ring-orange-400/30'
                     : isPreparo
                     ? 'border-sky-300 ring-1 ring-sky-300/30'
@@ -481,11 +572,10 @@ export const OrdensProducaoModulo: React.FC<Props> = ({
                     : 'border-slate-200'
                 }`}
               >
-                {/* Header do Card */}
                 <div className="p-4 border-b border-slate-100 space-y-2">
                   <div className="flex items-center justify-between">
                     <span className="font-mono text-xs font-black px-2 py-0.5 rounded-md bg-slate-100 text-slate-700 border border-slate-200">
-                      OP #{op.numeroOp}
+                      {op.numeroOp.startsWith('#') ? op.numeroOp : `OP #${op.numeroOp}`}
                     </span>
 
                     <span
@@ -495,7 +585,7 @@ export const OrdensProducaoModulo: React.FC<Props> = ({
                           : isPreparo
                           ? 'bg-sky-50 text-sky-700 border-sky-200'
                           : isFritura
-                          ? 'bg-orange-50 text-orange-700 border-orange-200 animate-pulse'
+                          ? 'bg-orange-50 text-orange-700 border-orange-200'
                           : isConcluida
                           ? 'bg-emerald-50 text-emerald-700 border-emerald-200'
                           : 'bg-slate-100 text-slate-500 border-slate-200'
@@ -514,87 +604,133 @@ export const OrdensProducaoModulo: React.FC<Props> = ({
                       <Package className="w-4 h-4 text-amber-500 shrink-0" />
                       <span>{op.produtoNome}</span>
                     </h4>
-                    <div className="text-xs font-bold text-slate-600 mt-0.5">
-                      Lote: <span className="text-slate-900 font-extrabold">{op.quantidadePlanejada} {op.unidadeMedida}</span>
+                    <div className="text-xs font-bold text-slate-600 mt-0.5 flex flex-wrap items-center gap-2">
+                      <span>
+                        Planejado: <span className="text-slate-900 font-extrabold">{op.quantidadePlanejada} {op.unidadeMedida}</span>
+                      </span>
+                      {isConcluida && (
+                        <span
+                          className={`px-1.5 py-0.5 rounded text-[10px] font-mono ${
+                            diferencaProducao === 0
+                              ? 'bg-emerald-100 text-emerald-800'
+                              : diferencaProducao > 0
+                              ? 'bg-blue-100 text-blue-800'
+                              : 'bg-rose-100 text-rose-800'
+                          }`}
+                        >
+                          Real: {op.quantidadeProduzida} ({diferencaProducao > 0 ? `+${diferencaProducao} sobra` : diferencaProducao < 0 ? `${diferencaProducao} perda` : 'exato'})
+                        </span>
+                      )}
                     </div>
                   </div>
 
-                  {/* Informações de Origem e Cliente */}
+                  {/* Vínculo Pedido SOB_ENCOMENDA */}
                   <div className="pt-1.5 border-t border-slate-100 text-[11px] space-y-1">
                     {op.tipoOrigem === 'SOB_ENCOMENDA' ? (
-                      <div className="flex items-center gap-1.5 text-blue-700 bg-blue-50/80 px-2 py-1 rounded-lg border border-blue-100 font-semibold">
-                        <ShoppingBag className="w-3.5 h-3.5 shrink-0" />
-                        <span className="truncate">
-                          Cliente: <strong>{op.clienteNome || 'Cliente sob encomenda'}</strong>
-                        </span>
+                      <div className="flex flex-col gap-1 text-blue-700 bg-blue-50/80 px-2 py-1.5 rounded-lg border border-blue-100 font-semibold">
+                        <div className="flex items-center gap-1.5">
+                          <ShoppingBag className="w-3.5 h-3.5 shrink-0" />
+                          <span className="truncate">
+                            Cliente: <strong>{op.clienteNome || pedidoVinculado?.cliente?.nome || 'Sob encomenda'}</strong>
+                          </span>
+                        </div>
+                        {op.pedidoId && (
+                          <div className="flex items-center gap-1 text-[10px] text-indigo-800 font-mono">
+                            <Link2 className="w-3 h-3 shrink-0" />
+                            <span>
+                              Pedido vinculado: <strong>{pedidoVinculado?.codigo || op.pedidoId}</strong>
+                            </span>
+                          </div>
+                        )}
                       </div>
                     ) : (
                       <div className="flex items-center gap-1.5 text-slate-600 bg-slate-50 px-2 py-1 rounded-lg border border-slate-100 font-medium">
                         <Factory className="w-3.5 h-3.5 shrink-0 text-slate-400" />
-                        <span>Produção para Vitrine / Estoque</span>
+                        <span>Produção para Estoque</span>
                       </div>
                     )}
 
+                    <div className="flex items-center gap-1 text-slate-500 font-medium">
+                      <Calendar className="w-3.5 h-3.5 text-slate-400" />
+                      <span>Aberta em {new Date(op.criadoEm).toLocaleString('pt-BR')}</span>
+                    </div>
                     {op.dataPrevisaoEntrega && (
                       <div className="flex items-center gap-1 text-slate-500 font-medium">
                         <Calendar className="w-3.5 h-3.5 text-slate-400" />
                         <span>Previsão: {new Date(op.dataPrevisaoEntrega).toLocaleString('pt-BR')}</span>
                       </div>
                     )}
-
                     {(op.roleName || op.responsibleUserName || op.responsavelNome) && (
-                      <div className="flex flex-col gap-0.5 text-slate-600 bg-slate-50 px-2 py-1 rounded-lg border border-slate-100">
-                        <div className="flex items-center gap-1 font-semibold">
-                          <User className="w-3 h-3 text-blue-500 shrink-0" />
-                          <span className="truncate">
-                            {op.roleName ? `${op.roleName}: ` : 'Responsável: '}
-                            <strong>{op.responsibleUserName || op.responsavelNome}</strong>
-                          </span>
-                        </div>
-                        {op.executedByUserName && op.executedByUserName !== op.responsibleUserName && (
-                          <span className="text-[10px] text-slate-500 pl-4">
-                            Executado por: {op.executedByUserName}
-                          </span>
-                        )}
+                      <div className="flex items-center gap-1 text-slate-600 bg-slate-50 px-2 py-1 rounded-lg border border-slate-100 font-semibold">
+                        <User className="w-3 h-3 text-blue-500 shrink-0" />
+                        <span className="truncate">
+                          {op.roleName ? `${op.roleName}: ` : 'Responsável: '}
+                          <strong>{op.responsibleUserName || op.responsavelNome}</strong>
+                        </span>
                       </div>
                     )}
-
                     {op.observacoes && (
-                      <div className="text-[11px] italic text-slate-500 bg-amber-50/50 p-1.5 rounded border border-amber-100/60 mt-1">
+                      <div className="text-[11px] italic text-slate-500 bg-amber-50/50 p-1.5 rounded border border-amber-100/60">
                         "{op.observacoes}"
                       </div>
                     )}
                   </div>
                 </div>
 
-                {/* Explosão de Insumos da Ficha Técnica */}
+                {/* MRP Simplificado & Insumos */}
                 <div className="p-3 bg-slate-50/60 text-xs border-b border-slate-100 space-y-1.5">
                   <div className="text-[10px] font-bold text-slate-500 uppercase tracking-wider flex items-center justify-between">
-                    <span>Insumos / Ingredientes da Receita:</span>
-                    <span className="text-slate-400 font-normal">
-                      {op.insumos?.length || 0} item(ns)
-                    </span>
+                    <span>Insumos / MRP Simplificado:</span>
+                    <span className="text-slate-400 font-normal">{op.insumos?.length || 0} item(ns)</span>
                   </div>
 
+                  {mrpStatus.insuficiente && !isConcluida && !isCancelada && (
+                    <div className="p-2 rounded-lg bg-rose-50 border border-rose-200 text-rose-800 text-[10px] font-bold flex items-start gap-1.5">
+                      <AlertTriangle className="w-3.5 h-3.5 text-rose-600 shrink-0 mt-0.5" />
+                      <span>
+                        Insumo insuficiente/reservado em outra OP ({mrpStatus.faltantes.map((f) => f.nome).join(', ')})
+                      </span>
+                    </div>
+                  )}
+
                   {op.insumos && op.insumos.length > 0 ? (
-                    <div className="space-y-1 max-h-24 overflow-y-auto pr-1">
-                      {op.insumos.map((insumo) => (
-                        <div
-                          key={insumo.id}
-                          className="flex items-center justify-between text-[11px] bg-white p-1 rounded border border-slate-200/60"
-                        >
-                          <span className="text-slate-700 truncate max-w-[140px] font-medium" title={insumo.insumoNome}>
-                            {insumo.insumoNome}
-                          </span>
-                          <span className="font-mono font-bold text-slate-900 shrink-0">
-                            {insumo.quantidadeNecessaria} {insumo.unidadeMedida}
-                          </span>
-                        </div>
-                      ))}
+                    <div className="space-y-1 max-h-28 overflow-y-auto pr-1">
+                      {op.insumos.map((insumo) => {
+                        const prodIns = produtos.find((p) => p.id === insumo.insumoId);
+                        const estDisp = Number(prodIns?.estoqueCheio ?? prodIns?.estoqueAtual ?? 0);
+                        const reservTotal = reservaPorInsumoId.get(insumo.insumoId) || 0;
+                        const fator = fatorUnidadeInsumo(insumo.unidadeMedida, prodIns?.unidadeMedida);
+                        const necEst = (Number(insumo.quantidadeNecessaria) || 0) * fator;
+                        const dispLiquido = Math.max(0, estDisp - Math.max(0, reservTotal - (insumo.baixado ? 0 : necEst)));
+                        const falta = !isConcluida && !isCancelada && dispLiquido + 0.0001 < necEst;
+
+                        return (
+                          <div
+                            key={insumo.id}
+                            className={`flex items-center justify-between text-[11px] p-1.5 rounded border ${
+                              falta ? 'bg-rose-50/70 border-rose-200' : 'bg-white border-slate-200/60'
+                            }`}
+                          >
+                            <div className="truncate max-w-[140px]">
+                              <span className="text-slate-800 font-medium block truncate" title={insumo.insumoNome}>
+                                {insumo.insumoNome}
+                              </span>
+                              {!isConcluida && (
+                                <span className={`text-[9px] font-mono ${falta ? 'text-rose-700 font-bold' : 'text-slate-400'}`}>
+                                  Disp. líq: {dispLiquido.toFixed(2)} {prodIns?.unidadeMedida || insumo.unidadeMedida}
+                                </span>
+                              )}
+                            </div>
+                            <span className="font-mono font-bold text-slate-900 shrink-0">
+                              {insumo.quantidadeNecessaria} {insumo.unidadeMedida}
+                            </span>
+                          </div>
+                        );
+                      })}
                     </div>
                   ) : (
                     <div className="text-[11px] text-slate-400 italic">
-                      Nenhum insumo associado ou receita sem itens cadastrados.
+                      Nenhum insumo associado na Ficha Técnica.
                     </div>
                   )}
                 </div>
@@ -634,18 +770,21 @@ export const OrdensProducaoModulo: React.FC<Props> = ({
 
                     {isFritura && (
                       <button
-                        onClick={() => handleAvancarStatus(op, 'CONCLUIDA')}
+                        onClick={() => {
+                          setOpParaConcluir(op);
+                          setQtdProduzidaInput(String(op.quantidadePlanejada));
+                        }}
                         className="flex items-center gap-1.5 px-3.5 py-1.5 bg-emerald-600 hover:bg-emerald-700 text-white font-bold rounded-xl text-xs transition-all shadow-sm active:scale-95"
                       >
                         <CheckCircle2 className="w-3.5 h-3.5" />
-                        <span>Concluir & Baixar Insumos</span>
+                        <span>Concluir & Apontar Produção</span>
                       </button>
                     )}
 
                     {isConcluida && (
                       <span className="text-[11px] font-bold text-emerald-700 flex items-center gap-1">
                         <CheckCircle2 className="w-4 h-4 text-emerald-600" />
-                        Finalizado com baixa no estoque
+                        Finalizado ({op.quantidadeProduzida} {op.unidadeMedida})
                       </span>
                     )}
                   </div>
@@ -653,6 +792,85 @@ export const OrdensProducaoModulo: React.FC<Props> = ({
               </div>
             );
           })}
+        </div>
+      )}
+
+      {/* Modal Concluir OP com Apontamento Real (Perda / Sobra) */}
+      {opParaConcluir && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center p-3 bg-slate-950/70 backdrop-blur-xs animate-fade-in">
+          <div className="bg-white rounded-2xl max-w-md w-full border border-slate-200 shadow-2xl overflow-hidden">
+            <div className="p-4 border-b border-slate-100 flex items-center justify-between bg-emerald-700 text-white">
+              <div className="flex items-center gap-2">
+                <CheckCircle2 className="w-5 h-5" />
+                <div>
+                  <h3 className="text-sm font-bold">Apontamento de Conclusão — {opParaConcluir.numeroOp}</h3>
+                  <p className="text-[11px] text-emerald-100">{opParaConcluir.produtoNome}</p>
+                </div>
+              </div>
+              <button onClick={() => setOpParaConcluir(null)} className="text-emerald-100 hover:text-white">
+                <X className="w-5 h-5" />
+              </button>
+            </div>
+
+            <form onSubmit={handleConfirmarConclusao} className="p-4 space-y-4 text-xs">
+              <div className="p-3 rounded-xl bg-slate-50 border border-slate-200 flex justify-between">
+                <span className="text-slate-600 font-semibold">Quantidade Planejada:</span>
+                <strong className="font-mono text-slate-900">
+                  {opParaConcluir.quantidadePlanejada} {opParaConcluir.unidadeMedida}
+                </strong>
+              </div>
+
+              <div>
+                <label className="block font-bold text-slate-700 mb-1">
+                  Quantidade Real Produzida ({opParaConcluir.unidadeMedida}) *
+                </label>
+                <input
+                  type="number"
+                  min="0.01"
+                  step="any"
+                  required
+                  value={qtdProduzidaInput}
+                  onChange={(e) => setQtdProduzidaInput(e.target.value)}
+                  className="w-full p-2.5 rounded-xl border border-emerald-300 bg-white font-mono font-black text-base text-emerald-900"
+                />
+                {qtdProduzidaInput !== '' && Number.isFinite(Number(qtdProduzidaInput)) && (
+                  <p className="mt-1 text-[11px] font-bold">
+                    {Number(qtdProduzidaInput) === opParaConcluir.quantidadePlanejada ? (
+                      <span className="text-emerald-700">✓ Produção exata conforme planejado.</span>
+                    ) : Number(qtdProduzidaInput) > opParaConcluir.quantidadePlanejada ? (
+                      <span className="text-blue-700">
+                        ▲ Sobra de +{(Number(qtdProduzidaInput) - opParaConcluir.quantidadePlanejada).toFixed(2)}{' '}
+                        {opParaConcluir.unidadeMedida} será creditada no estoque.
+                      </span>
+                    ) : (
+                      <span className="text-rose-700">
+                        ▼ Perda de {(Number(qtdProduzidaInput) - opParaConcluir.quantidadePlanejada).toFixed(2)}{' '}
+                        {opParaConcluir.unidadeMedida} em relação ao planejado.
+                      </span>
+                    )}
+                  </p>
+                )}
+              </div>
+
+              <div className="flex justify-end gap-2 pt-2 border-t border-slate-100">
+                <button
+                  type="button"
+                  onClick={() => setOpParaConcluir(null)}
+                  className="px-4 py-2 rounded-xl border border-slate-200 font-bold text-slate-600"
+                >
+                  Cancelar
+                </button>
+                <button
+                  type="submit"
+                  disabled={concluindoOp}
+                  className="px-4 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white font-bold flex items-center gap-1.5 disabled:opacity-50"
+                >
+                  <CheckCircle2 className="w-4 h-4" />
+                  <span>{concluindoOp ? 'Concluindo...' : 'Confirmar & Baixar Insumos'}</span>
+                </button>
+              </div>
+            </form>
+          </div>
         </div>
       )}
 
@@ -667,51 +885,43 @@ export const OrdensProducaoModulo: React.FC<Props> = ({
                 </div>
                 <div>
                   <h3 className="text-sm font-bold">Nova Ordem de Produção (OP)</h3>
-                  <p className="text-[11px] text-slate-400">Planejamento de lotes, receitas e produção sob encomenda</p>
+                  <p className="text-[11px] text-slate-400">Planejamento de lotes, encomendas e verificação MRP</p>
                 </div>
               </div>
-              <button
-                onClick={() => setModalNovaOpAberto(false)}
-                className="text-slate-400 hover:text-white p-1 rounded-lg"
-              >
+              <button onClick={() => setModalNovaOpAberto(false)} className="text-slate-400 hover:text-white p-1 rounded-lg">
                 <X className="w-5 h-5" />
               </button>
             </div>
 
             <form onSubmit={handleCriarOp} className="p-4 space-y-4 overflow-y-auto flex-1">
-              {/* Seleção do Produto */}
               <div>
-                <label className="block text-xs font-bold text-slate-700 mb-1">
-                  Produto a Produzir *
-                </label>
+                <label className="block text-xs font-bold text-slate-700 mb-1">Produto a Produzir *</label>
                 <select
                   value={produtoSelecionadoId}
                   onChange={(e) => setProdutoSelecionadoId(e.target.value)}
                   required
                   className="w-full text-xs bg-slate-50 border border-slate-300 rounded-xl px-3 py-2 text-slate-800 font-medium focus:outline-none focus:ring-2 focus:ring-amber-500"
                 >
-                  <option value="">Selecione o produto final...</option>
-                  {produtos.map((p) => (
-                    <option key={p.id} value={p.id}>
-                      {p.nome} {p.tipoItem === 'PRODUTO_FINAL' ? '⭐ (Produto Final)' : ''}
-                    </option>
-                  ))}
+                  <option value="">
+                    {idsComComposicao.length === 0 ? 'Nenhum produto com composição' : 'Selecione o produto...'}
+                  </option>
+                  {produtos
+                    .filter((p) => idsComComposicao.includes(p.id))
+                    .map((p) => (
+                      <option key={p.id} value={p.id}>
+                        {p.nome}
+                      </option>
+                    ))}
                 </select>
-                <p className="text-[10px] text-slate-500 mt-1">
-                  Selecione o produto final que possui receita/ficha técnica cadastrada.
-                </p>
               </div>
 
-              {/* Cargo Responsável */}
               {rolesDisponiveis.length > 0 && (
                 <div>
-                  <label className="block text-xs font-bold text-slate-700 mb-1">
-                    Cargo Responsável (Fila / Setor)
-                  </label>
+                  <label className="block text-xs font-bold text-slate-700 mb-1">Cargo Responsável (Fila / Setor)</label>
                   <select
                     value={roleSelecionadoId}
                     onChange={(e) => setRoleSelecionadoId(e.target.value)}
-                    className="w-full text-xs bg-slate-50 border border-slate-300 rounded-xl px-3 py-2 text-slate-800 font-medium focus:outline-none focus:ring-2 focus:ring-amber-500"
+                    className="w-full text-xs bg-slate-50 border border-slate-300 rounded-xl px-3 py-2 text-slate-800 font-medium"
                   >
                     <option value="">Padrão (Cozinha / Produção)</option>
                     {rolesDisponiveis.map((r) => (
@@ -723,12 +933,9 @@ export const OrdensProducaoModulo: React.FC<Props> = ({
                 </div>
               )}
 
-              {/* Quantidade e Unidade */}
               <div className="grid grid-cols-2 gap-3">
                 <div>
-                  <label className="block text-xs font-bold text-slate-700 mb-1">
-                    Quantidade a Produzir *
-                  </label>
+                  <label className="block text-xs font-bold text-slate-700 mb-1">Quantidade a Produzir *</label>
                   <input
                     type="number"
                     min="1"
@@ -736,18 +943,15 @@ export const OrdensProducaoModulo: React.FC<Props> = ({
                     value={quantidadePlanejada}
                     onChange={(e) => setQuantidadePlanejada(Number(e.target.value))}
                     required
-                    className="w-full text-xs bg-slate-50 border border-slate-300 rounded-xl px-3 py-2 text-slate-800 font-black focus:outline-none focus:ring-2 focus:ring-amber-500"
+                    className="w-full text-xs bg-slate-50 border border-slate-300 rounded-xl px-3 py-2 text-slate-800 font-black"
                   />
                 </div>
-
                 <div>
-                  <label className="block text-xs font-bold text-slate-700 mb-1">
-                    Unidade de Medida
-                  </label>
+                  <label className="block text-xs font-bold text-slate-700 mb-1">Unidade de Medida</label>
                   <select
                     value={unidadeMedida}
                     onChange={(e) => setUnidadeMedida(e.target.value)}
-                    className="w-full text-xs bg-slate-50 border border-slate-300 rounded-xl px-3 py-2 text-slate-800 font-medium focus:outline-none focus:ring-2 focus:ring-amber-500"
+                    className="w-full text-xs bg-slate-50 border border-slate-300 rounded-xl px-3 py-2 text-slate-800 font-medium"
                   >
                     <option value="CENTO">CENTO (100 un)</option>
                     <option value="UN">UN (Unidade avulsa)</option>
@@ -758,11 +962,8 @@ export const OrdensProducaoModulo: React.FC<Props> = ({
                 </div>
               </div>
 
-              {/* Tipo de Origem */}
               <div>
-                <label className="block text-xs font-bold text-slate-700 mb-1">
-                  Destino da Produção *
-                </label>
+                <label className="block text-xs font-bold text-slate-700 mb-1">Destino da Produção *</label>
                 <div className="grid grid-cols-2 gap-2">
                   <button
                     type="button"
@@ -770,13 +971,13 @@ export const OrdensProducaoModulo: React.FC<Props> = ({
                     className={`p-2.5 rounded-xl border text-left text-xs font-bold transition-all flex items-center gap-2 ${
                       tipoOrigem === 'SOB_ENCOMENDA'
                         ? 'border-amber-500 bg-amber-50 text-amber-900 ring-2 ring-amber-400/30'
-                        : 'border-slate-200 bg-slate-50 text-slate-600 hover:bg-slate-100'
+                        : 'border-slate-200 bg-slate-50 text-slate-600'
                     }`}
                   >
                     <ShoppingBag className="w-4 h-4 text-amber-600" />
                     <div>
                       <div>Sob Encomenda</div>
-                      <div className="text-[10px] font-normal text-slate-500">Para festa / cliente específico</div>
+                      <div className="text-[10px] font-normal text-slate-500">Vinculada a pedido/cliente</div>
                     </div>
                   </button>
 
@@ -786,29 +987,47 @@ export const OrdensProducaoModulo: React.FC<Props> = ({
                     className={`p-2.5 rounded-xl border text-left text-xs font-bold transition-all flex items-center gap-2 ${
                       tipoOrigem === 'PARA_ESTOQUE'
                         ? 'border-amber-500 bg-amber-50 text-amber-900 ring-2 ring-amber-400/30'
-                        : 'border-slate-200 bg-slate-50 text-slate-600 hover:bg-slate-100'
+                        : 'border-slate-200 bg-slate-50 text-slate-600'
                     }`}
                   >
                     <Factory className="w-4 h-4 text-amber-600" />
                     <div>
                       <div>Para Estoque</div>
-                      <div className="text-[10px] font-normal text-slate-500">Vitrine, congelados ou revenda</div>
+                      <div className="text-[10px] font-normal text-slate-500">Vitrine ou revenda</div>
                     </div>
                   </button>
                 </div>
               </div>
 
-              {/* Se Sob Encomenda: Cliente e Data/Hora Prevista */}
               {tipoOrigem === 'SOB_ENCOMENDA' && (
                 <div className="space-y-3 bg-blue-50/60 p-3 rounded-xl border border-blue-100">
                   <div>
-                    <label className="block text-xs font-bold text-blue-900 mb-1">
-                      Cliente da Encomenda
-                    </label>
+                    <label className="block text-xs font-bold text-blue-900 mb-1">Vincular a Pedido (Opcional)</label>
+                    <select
+                      value={pedidoSelecionadoId}
+                      onChange={(e) => {
+                        const pedId = e.target.value;
+                        setPedidoSelecionadoId(pedId);
+                        const ped = pedidosElegiveisEncomenda.find((p) => p.id === pedId);
+                        if (ped?.clienteId) setClienteSelecionadoId(ped.clienteId);
+                      }}
+                      className="w-full text-xs bg-white border border-blue-200 rounded-xl px-3 py-2 text-slate-800 font-medium"
+                    >
+                      <option value="">Sem vínculo direto de pedido...</option>
+                      {pedidosElegiveisEncomenda.map((p) => (
+                        <option key={p.id} value={p.id}>
+                          {p.codigo} — {p.cliente?.nome} ({p.status})
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+
+                  <div>
+                    <label className="block text-xs font-bold text-blue-900 mb-1">Cliente da Encomenda</label>
                     <select
                       value={clienteSelecionadoId}
                       onChange={(e) => setClienteSelecionadoId(e.target.value)}
-                      className="w-full text-xs bg-white border border-blue-200 rounded-xl px-3 py-2 text-slate-800 font-medium focus:outline-none focus:ring-2 focus:ring-blue-500"
+                      className="w-full text-xs bg-white border border-blue-200 rounded-xl px-3 py-2 text-slate-800 font-medium"
                     >
                       <option value="">Selecione o cliente (opcional)...</option>
                       {clientes.map((c) => (
@@ -821,59 +1040,67 @@ export const OrdensProducaoModulo: React.FC<Props> = ({
 
                   <div className="grid grid-cols-2 gap-2">
                     <div>
-                      <label className="block text-xs font-bold text-blue-900 mb-1">
-                        Data de Entrega
-                      </label>
+                      <label className="block text-xs font-bold text-blue-900 mb-1">Data de Entrega</label>
                       <input
                         type="date"
                         value={dataPrevisao}
                         onChange={(e) => setDataPrevisao(e.target.value)}
-                        className="w-full text-xs bg-white border border-blue-200 rounded-xl px-3 py-1.5 text-slate-800 focus:outline-none focus:ring-2 focus:ring-blue-500"
+                        className="w-full text-xs bg-white border border-blue-200 rounded-xl px-3 py-1.5 text-slate-800"
                       />
                     </div>
                     <div>
-                      <label className="block text-xs font-bold text-blue-900 mb-1">
-                        Horário Previsto
-                      </label>
+                      <label className="block text-xs font-bold text-blue-900 mb-1">Horário Previsto</label>
                       <input
                         type="time"
                         value={horaPrevisao}
                         onChange={(e) => setHoraPrevisao(e.target.value)}
-                        className="w-full text-xs bg-white border border-blue-200 rounded-xl px-3 py-1.5 text-slate-800 focus:outline-none focus:ring-2 focus:ring-blue-500"
+                        className="w-full text-xs bg-white border border-blue-200 rounded-xl px-3 py-1.5 text-slate-800"
                       />
                     </div>
                   </div>
                 </div>
               )}
 
-              {/* Preview da Explosão de Insumos da Ficha Técnica */}
+              {/* Preview MRP da Explosão de Insumos */}
               <div className="p-3 bg-slate-50 rounded-xl border border-slate-200 space-y-2">
                 <div className="flex items-center justify-between">
                   <span className="text-xs font-bold text-slate-800 flex items-center gap-1.5">
                     <Layers className="w-3.5 h-3.5 text-amber-500" />
-                    Insumos Calculados para este Lote:
+                    Insumos Calculados (MRP):
                   </span>
                   {carregandoEstrutura && (
-                    <span className="text-[10px] text-amber-600 font-medium animate-pulse">
-                      Carregando receita...
-                    </span>
+                    <span className="text-[10px] text-amber-600 font-medium animate-pulse">Carregando receita...</span>
                   )}
                 </div>
 
                 {estruturaProduto.length > 0 ? (
                   <div className="space-y-1 max-h-32 overflow-y-auto">
                     {estruturaProduto.map((item) => {
-                      const totalEstimado = (item.quantidadeNecessaria * quantidadePlanejada).toFixed(2);
+                      const totalRec = Number((item.quantidadeNecessaria * quantidadePlanejada).toFixed(3));
+                      const prodIns = produtos.find((p) => p.id === item.insumoId);
+                      const fator = fatorUnidadeInsumo(item.unidadeMedida, prodIns?.unidadeMedida);
+                      const necEst = totalRec * fator;
+                      const estDisp = Number(prodIns?.estoqueCheio ?? prodIns?.estoqueAtual ?? 0);
+                      const reservado = reservaPorInsumoId.get(item.insumoId) || 0;
+                      const saldoLivre = Math.max(0, estDisp - reservado);
+                      const insuficiente = saldoLivre + 0.0001 < necEst;
+
                       return (
                         <div
                           key={item.id}
-                          className="flex items-center justify-between text-xs bg-white p-1.5 rounded border border-slate-200"
+                          className={`flex items-center justify-between text-xs p-1.5 rounded border ${
+                            insuficiente ? 'bg-rose-50 border-rose-200' : 'bg-white border-slate-200'
+                          }`}
                         >
-                          <span className="text-slate-700 font-medium truncate max-w-[180px]">
-                            {item.insumoNome || 'Insumo'}
-                          </span>
+                          <div className="truncate max-w-[200px]">
+                            <span className="text-slate-700 font-medium block truncate">{item.insumoNome || 'Insumo'}</span>
+                            <span className={`text-[10px] font-mono ${insuficiente ? 'text-rose-700 font-bold' : 'text-slate-500'}`}>
+                              Livre: {saldoLivre.toFixed(2)} {prodIns?.unidadeMedida || item.unidadeMedida}
+                              {reservado > 0 ? ` (Res: ${reservado.toFixed(2)})` : ''}
+                            </span>
+                          </div>
                           <span className="font-mono font-bold text-slate-900">
-                            {totalEstimado} {item.unidadeMedida}
+                            {totalRec} {item.unidadeMedida}
                           </span>
                         </div>
                       );
@@ -882,32 +1109,28 @@ export const OrdensProducaoModulo: React.FC<Props> = ({
                 ) : (
                   <p className="text-[11px] text-slate-400 italic">
                     {produtoSelecionadoId
-                      ? 'Este produto ainda não possui insumos na Ficha Técnica. A OP será criada sem baixa de receita pré-definida.'
+                      ? 'Este produto ainda não possui insumos na Ficha Técnica.'
                       : 'Selecione um produto acima para visualizar os insumos necessários.'}
                   </p>
                 )}
               </div>
 
-              {/* Observações */}
               <div>
-                <label className="block text-xs font-bold text-slate-700 mb-1">
-                  Observações de Preparo / Produção
-                </label>
+                <label className="block text-xs font-bold text-slate-700 mb-1">Observações de Preparo / Produção</label>
                 <textarea
                   rows={2}
                   value={observacoes}
                   onChange={(e) => setObservacoes(e.target.value)}
                   placeholder="Ex: Ponto de cocção, embalagem térmica, observações do lote..."
-                  className="w-full text-xs bg-slate-50 border border-slate-300 rounded-xl p-2 text-slate-800 focus:outline-none focus:ring-2 focus:ring-amber-500"
+                  className="w-full text-xs bg-slate-50 border border-slate-300 rounded-xl p-2 text-slate-800"
                 />
               </div>
 
-              {/* Botões do Rodapé */}
               <div className="pt-2 border-t border-slate-100 flex items-center justify-end gap-2">
                 <button
                   type="button"
                   onClick={() => setModalNovaOpAberto(false)}
-                  className="px-4 py-2 rounded-xl text-xs font-bold text-slate-600 hover:bg-slate-100 transition-colors"
+                  className="px-4 py-2 rounded-xl text-xs font-bold text-slate-600 hover:bg-slate-100"
                 >
                   Cancelar
                 </button>
@@ -916,11 +1139,7 @@ export const OrdensProducaoModulo: React.FC<Props> = ({
                   disabled={salvandoOp || !produtoSelecionadoId}
                   className="flex items-center gap-1.5 px-4 py-2 rounded-xl text-xs font-bold text-slate-950 bg-amber-400 hover:bg-amber-300 transition-all shadow-sm disabled:opacity-50"
                 >
-                  {salvandoOp ? (
-                    <RefreshCw className="w-3.5 h-3.5 animate-spin" />
-                  ) : (
-                    <CheckCircle2 className="w-3.5 h-3.5" />
-                  )}
+                  {salvandoOp ? <RefreshCw className="w-3.5 h-3.5 animate-spin" /> : <CheckCircle2 className="w-3.5 h-3.5" />}
                   <span>Criar Ordem de Produção</span>
                 </button>
               </div>

@@ -9,7 +9,7 @@ function escapeHtml(value: unknown): string {
     .replace(/'/g, '&#39;');
 }
 
-function temCoordenadasValidas(lat?: number, lng?: number): boolean {
+export function temCoordenadasValidas(lat?: number, lng?: number): boolean {
   return (
     typeof lat === 'number' &&
     typeof lng === 'number' &&
@@ -17,6 +17,102 @@ function temCoordenadasValidas(lat?: number, lng?: number): boolean {
     Number.isFinite(lng) &&
     (lat !== 0 || lng !== 0)
   );
+}
+
+export function temSuporteWebSerial(): boolean {
+  return typeof navigator !== 'undefined' && 'serial' in navigator;
+}
+
+function textoEscPosSeguro(texto: string): Uint8Array {
+  const limpo = texto
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .replace(/[^\x09\x0A\x0D\x20-\x7E]/g, ' ');
+  const init = '\x1B\x40';
+  const feedCut = '\n\n\n\x1D\x56\x41\x03';
+  const full = `${init}${limpo}${feedCut}`;
+  const bytes = new Uint8Array(full.length);
+  for (let i = 0; i < full.length; i++) {
+    bytes[i] = full.charCodeAt(i) & 0xff;
+  }
+  return bytes;
+}
+
+export async function imprimirViaWebSerial(texto: string): Promise<{ ok: boolean; error?: string }> {
+  if (!temSuporteWebSerial()) {
+    return { ok: false, error: 'Web Serial API não suportada neste navegador (use Chrome/Edge desktop).' };
+  }
+  let port: any = null;
+  let writer: any = null;
+  try {
+    const serial = (navigator as any).serial;
+    const ports = await serial.getPorts();
+    port = ports && ports.length > 0 ? ports[0] : await serial.requestPort();
+    if (!port.readable && !port.writable) {
+      await port.open({ baudRate: 9600 });
+    }
+    writer = port.writable.getWriter();
+    await writer.write(textoEscPosSeguro(texto));
+    return { ok: true };
+  } catch (err: any) {
+    return { ok: false, error: err?.message || 'Falha ao enviar para impressora serial.' };
+  } finally {
+    try {
+      if (writer) writer.releaseLock();
+    } catch {}
+    try {
+      if (port && port.writable) await port.close();
+    } catch {}
+  }
+}
+
+function abrirJanelaImpressaoHtml(html: string): boolean {
+  if (typeof window === 'undefined') return false;
+  const printWindow = window.open('', '_blank', 'width=420,height=640');
+  if (printWindow) {
+    printWindow.document.write(html);
+    printWindow.document.close();
+    printWindow.focus();
+    setTimeout(() => {
+      try {
+        printWindow.print();
+      } catch {}
+    }, 250);
+    return true;
+  }
+
+  // Fallback quando popup está bloqueado: iframe oculto na própria página
+  try {
+    const iframe = document.createElement('iframe');
+    iframe.style.position = 'fixed';
+    iframe.style.right = '0';
+    iframe.style.bottom = '0';
+    iframe.style.width = '0';
+    iframe.style.height = '0';
+    iframe.style.border = '0';
+    document.body.appendChild(iframe);
+    const doc = iframe.contentWindow?.document;
+    if (!doc) {
+      document.body.removeChild(iframe);
+      return false;
+    }
+    doc.open();
+    doc.write(html);
+    doc.close();
+    setTimeout(() => {
+      try {
+        iframe.contentWindow?.focus();
+        iframe.contentWindow?.print();
+      } finally {
+        setTimeout(() => {
+          if (iframe.parentNode) iframe.parentNode.removeChild(iframe);
+        }, 1500);
+      }
+    }, 250);
+    return true;
+  } catch {
+    return false;
+  }
 }
 
 function getEmpresaHeaderInfo(empresa?: Empresa | null): { nome: string; telefone: string; cidadeUf: string } {
@@ -67,6 +163,8 @@ export function gerarTextoComandaTermica(pedido: Pedido, empresa?: Empresa | nul
 
   if (pedido.tipoEntrega === 'AGENDADA' && pedido.dataHoraEntregaAgendada) {
     txt += `[!] ENTREGA AGENDADA: ${formatarDataHora(pedido.dataHoraEntregaAgendada)}\n`;
+  } else if (pedido.tipoEntrega === 'RETIRADA_BALCAO') {
+    txt += `TIPO: RETIRADA NO BALCAO (PRESENCIAL)\n`;
   } else {
     txt += `TIPO: ENTREGA IMEDIATA\n`;
   }
@@ -143,7 +241,114 @@ export function gerarTextoComandaTermica(pedido: Pedido, empresa?: Empresa | nul
   return txt;
 }
 
-export function imprimirComanda(pedido: Pedido, empresa?: Empresa | null) {
+export function gerarTextoViaProducao(pedido: Pedido, empresa?: Empresa | null): string {
+  const linha = '========================================';
+  const linhaDiv = '----------------------------------------';
+  const infoEmp = getEmpresaHeaderInfo(empresa);
+
+  let txt = '';
+  txt += `${linha}\n`;
+  txt += `   *** VIA PRODUCAO / COZINHA ***\n`;
+  txt += `   ${infoEmp.nome.slice(0, 34)}\n`;
+  txt += `${linha}\n`;
+  txt += `PEDIDO: ${pedido.codigo}  HORA: ${formatarDataHora(pedido.criadoEm)}\n`;
+  if (pedido.tipoEntrega === 'AGENDADA' && pedido.dataHoraEntregaAgendada) {
+    txt += `[!] AGENDADO PARA: ${formatarDataHora(pedido.dataHoraEntregaAgendada)}\n`;
+  } else if (pedido.tipoEntrega === 'RETIRADA_BALCAO') {
+    txt += `MODALIDADE: RETIRADA NO BALCAO\n`;
+  } else {
+    txt += `MODALIDADE: ENTREGA IMEDIATA\n`;
+  }
+  txt += `CLIENTE: ${pedido.cliente?.nome || 'Cliente'}\n`;
+  txt += `${linhaDiv}\n`;
+  txt += `QTD   ITEM\n`;
+  txt += `${linhaDiv}\n`;
+
+  pedido.itens.forEach((it) => {
+    const tipoCascoLabel =
+      it.tipoVasilhame && it.tipoVasilhame !== 'NENHUM'
+        ? ` (${it.tipoVenda === 'RECARGA' ? 'RECARGA' : 'COMPLETO'})`
+        : '';
+    txt += `${String(it.quantidade).padStart(2, ' ')}x   ${it.nomeProduto}${tipoCascoLabel}\n`;
+  });
+
+  if (pedido.observacoes) {
+    txt += `${linhaDiv}\n`;
+    txt += `OBS: ${pedido.observacoes}\n`;
+  }
+  txt += `${linha}\n\n\n`;
+  return txt;
+}
+
+export function imprimirViaProducao(pedido: Pedido, empresa?: Empresa | null): boolean {
+  const infoEmp = getEmpresaHeaderInfo(empresa);
+  const html = `
+    <!DOCTYPE html>
+    <html>
+      <head>
+        <title>Via Produção - ${escapeHtml(pedido.codigo)}</title>
+        <style>
+          @page { size: 80mm auto; margin: 0mm; }
+          body {
+            font-family: 'Courier New', Courier, monospace;
+            font-size: 13px;
+            line-height: 1.3;
+            margin: 0;
+            padding: 8px;
+            width: 76mm;
+            color: #000;
+            background: #fff;
+          }
+          .center { text-align: center; }
+          .bold { font-weight: bold; }
+          .divider { border-bottom: 1px dashed #000; margin: 5px 0; }
+          .double-divider { border-bottom: 2px solid #000; margin: 6px 0; }
+          .box-aviso { border: 2px solid #000; padding: 5px; margin: 5px 0; font-size: 12px; font-weight: bold; }
+          .item-row { font-size: 14px; font-weight: bold; margin: 4px 0; }
+        </style>
+      </head>
+      <body>
+        <div class="center bold" style="font-size: 15px;">VIA PRODUÇÃO / COZINHA</div>
+        <div class="center" style="font-size: 11px;">${escapeHtml(infoEmp.nome)}</div>
+        <div class="double-divider"></div>
+        <div class="bold" style="font-size: 16px;">PEDIDO: ${escapeHtml(pedido.codigo)}</div>
+        <div>Emitido: ${escapeHtml(formatarDataHora(pedido.criadoEm))}</div>
+        ${
+          pedido.tipoEntrega === 'AGENDADA' && pedido.dataHoraEntregaAgendada
+            ? `<div class="box-aviso">⏰ AGENDADO: ${escapeHtml(formatarDataHora(pedido.dataHoraEntregaAgendada))}</div>`
+            : pedido.tipoEntrega === 'RETIRADA_BALCAO'
+            ? '<div class="box-aviso">🏪 RETIRADA NO BALCÃO</div>'
+            : '<div class="bold">MODALIDADE: ENTREGA IMEDIATA</div>'
+        }
+        <div><strong>CLIENTE:</strong> ${escapeHtml(pedido.cliente?.nome)}</div>
+        <div class="divider"></div>
+        <div class="bold">ITENS A PREPARAR:</div>
+        ${pedido.itens
+          .map(
+            (it) => `
+          <div class="item-row">
+            ${escapeHtml(it.quantidade)}x ${escapeHtml(it.nomeProduto)}${
+              it.tipoVasilhame && it.tipoVasilhame !== 'NENHUM'
+                ? ` <small>(${it.tipoVenda === 'RECARGA' ? 'RECARGA' : 'COMPLETO'})</small>`
+                : ''
+            }
+          </div>
+        `
+          )
+          .join('')}
+        ${
+          pedido.observacoes
+            ? `<div class="box-aviso">OBS: ${escapeHtml(pedido.observacoes)}</div>`
+            : ''
+        }
+        <div class="double-divider"></div>
+      </body>
+    </html>
+  `;
+  return abrirJanelaImpressaoHtml(html);
+}
+
+export function imprimirComanda(pedido: Pedido, empresa?: Empresa | null): boolean {
   const infoEmp = getEmpresaHeaderInfo(empresa);
   const temGps = temCoordenadasValidas(pedido.cliente?.lat, pedido.cliente?.lng);
   const printableHtml = `
@@ -278,18 +483,10 @@ export function imprimirComanda(pedido: Pedido, empresa?: Empresa | null) {
     </html>
   `;
 
-  const printWindow = window.open('', '_blank', 'width=400,height=600');
-  if (printWindow) {
-    printWindow.document.write(printableHtml);
-    printWindow.document.close();
-    printWindow.focus();
-    setTimeout(() => {
-      printWindow.print();
-    }, 250);
-  }
+  return abrirJanelaImpressaoHtml(printableHtml);
 }
 
-function imprimirDocumentoTermico80mm(titulo: string, corpoHtml: string, empresa?: Empresa | null) {
+function imprimirDocumentoTermico80mm(titulo: string, corpoHtml: string, empresa?: Empresa | null): boolean {
   const infoEmp = getEmpresaHeaderInfo(empresa);
   const html = `
     <!DOCTYPE html>
@@ -329,15 +526,7 @@ function imprimirDocumentoTermico80mm(titulo: string, corpoHtml: string, empresa
       </body>
     </html>
   `;
-  const printWindow = window.open('', '_blank', 'width=400,height=550');
-  if (printWindow) {
-    printWindow.document.write(html);
-    printWindow.document.close();
-    printWindow.focus();
-    setTimeout(() => {
-      printWindow.print();
-    }, 250);
-  }
+  return abrirJanelaImpressaoHtml(html);
 }
 
 export function imprimirReciboQuitacaoFiado(

@@ -65,6 +65,14 @@ import {
   Store,
   RefreshCw,
   Ban,
+  QrCode,
+  Copy,
+  Check,
+  Gift,
+  Ticket,
+  Keyboard,
+  Repeat,
+  Layers,
 } from 'lucide-react';
 import { abrirWhatsApp, gerarMensagemWhatsApp } from '../utils/whatsapp';
 import { MainTab } from './Navbar';
@@ -81,12 +89,15 @@ import {
   isCepValido, buscarEnderecosPorRua, ViaCepEndereco,
   isCnpj,
   isCpf,
+  validarCpf,
+  validarCnpj,
   tipoDocumento,
   consultarFeriados,
 } from '../services/consultaApi';
 import {
   avisoCascoNaVenda,
   cargaDeItens,
+  aplicarPromocao,
   dataNoFuso,
   diaSemanaNoFuso,
   diasBloqueioFiado,
@@ -97,9 +108,14 @@ import {
   fusoDaEmpresa,
   horaNoFuso,
   isoNoFuso,
+  quantidadeVendidaNoDia,
+  quantidadesTotaisPorProduto,
   recorrenciaDisponivelHoje,
+  rotuloPromocao,
+  textoCascoDetalhado,
   textoPedidoRecorrente,
   minutosAntecedenciaAgenda,
+  motivoLimiteVenda,
   pedidoAtrasado,
   pedidoDentroDaJanela,
   PERCENTUAL_AVISO_COTA,
@@ -108,6 +124,7 @@ import {
   unificarSaldoCasco,
   valorFiadoDePagamentos,
 } from '../lib/operacaoRegras';
+import { gerarUrlQrCodePix } from '../lib/pixPayload';
 
 interface Props {
   clientes: Cliente[];
@@ -240,6 +257,38 @@ export const PdvModulo: React.FC<Props> = ({
   const [desconto, setDesconto] = useState<string>('0');
   const [observacoes, setObservacoes] = useState('');
 
+  // PDV Turbo: Tabela de preço, Cupom, Cashback, PIX e Central de Recorrências
+  const [tabelaPreco, setTabelaPreco] = useState<'DELIVERY' | 'BALCAO' | 'ATACADO'>('DELIVERY');
+  const [usarCashback, setUsarCashback] = useState(false);
+  const [cupomCodigoInput, setCupomCodigoInput] = useState('');
+  const [validandoCupom, setValidandoCupom] = useState(false);
+  const [cupomAplicado, setCupomAplicado] = useState<{
+    codigo: string;
+    desconto: number;
+    tipo: string;
+    valor: number;
+  } | null>(null);
+
+  const [modalPixAberto, setModalPixAberto] = useState(false);
+  const [gerandoPix, setGerandoPix] = useState(false);
+  const [confirmandoPix, setConfirmandoPix] = useState(false);
+  const [copiadoPix, setCopiadoPix] = useState(false);
+  const [pixGerado, setPixGerado] = useState<{
+    pedidoId?: string;
+    pedidoCodigo?: string;
+    txid: string;
+    copiaCola: string;
+    valor: number;
+    status: 'PENDENTE' | 'PAGO';
+    nomeRecebedor?: string;
+  } | null>(null);
+
+  const [modalRecorrenciasAberto, setModalRecorrenciasAberto] = useState(false);
+  const [carregandoRecorrencias, setCarregandoRecorrencias] = useState(false);
+  const [recorrenciasHoje, setRecorrenciasHoje] = useState<any[]>([]);
+  const [alertasRecompra, setAlertasRecompra] = useState<any[]>([]);
+  const [gerandoLoteRec, setGerandoLoteRec] = useState(false);
+
   // Agendamento de Entrega (Imediata vs Agendada)
   const [tipoEntrega, setTipoEntrega] = useState<TipoEntrega>(() => (temDelivery ? 'IMEDIATA' : 'RETIRADA_BALCAO'));
   const [dataEntregaAgendada, setDataEntregaAgendada] = useState<string>(() => {
@@ -329,10 +378,61 @@ export const PdvModulo: React.FC<Props> = ({
   );
   const entregadoresAtivos = entregadoresComTurnoAberto;
 
-  // Último pedido válido do cliente selecionado (para botão Repetir Pedido)
-  const ultimoPedidoDoCliente = clienteSelecionado
-    ? pedidos.find((p) => p.clienteId === clienteSelecionado.id && p.status !== 'CANCELADO')
-    : undefined;
+  // Últimos 3 pedidos válidos do cliente selecionado (para painel contextual / Repetir 1 clique)
+  const ultimosPedidosCliente = useMemo(() => {
+    if (!clienteSelecionado) return [];
+    return pedidos
+      .filter((p) => p.clienteId === clienteSelecionado.id && p.status !== 'CANCELADO')
+      .slice(0, 3);
+  }, [pedidos, clienteSelecionado]);
+  const ultimoPedidoDoCliente = ultimosPedidosCliente[0];
+
+  const carregarCentralRecorrencias = async (silencioso = false) => {
+    if (!silencioso) setCarregandoRecorrencias(true);
+    try {
+      const res = await fetch('/api/recorrencias/hoje');
+      if (res.ok) {
+        const data = await res.json();
+        setRecorrenciasHoje(Array.isArray(data.recorrencias) ? data.recorrencias : []);
+        setAlertasRecompra(Array.isArray(data.alertasRecompra) ? data.alertasRecompra : []);
+      }
+    } catch {
+      // Silencioso em modo offline
+    } finally {
+      if (!silencioso) setCarregandoRecorrencias(false);
+    }
+  };
+
+  useEffect(() => {
+    carregarCentralRecorrencias(true);
+  }, [pedidos.length, clientes.length]);
+
+  const handleGerarLoteRecorrencias = async (clienteIds?: string[]) => {
+    setGerandoLoteRec(true);
+    try {
+      const res = await fetch('/api/recorrencias/gerar-lote', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(
+          clienteIds && clienteIds.length > 0
+            ? { clienteIds }
+            : { gerarTodasDeHoje: true }
+        ),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) throw new Error(data.error || 'Falha ao gerar pedidos recorrentes.');
+      toast.sucesso(`${data.geradosCount || 0} pedido(s) recorrente(s) gerado(s) com sucesso!`);
+      if (Array.isArray(data.erros) && data.erros.length > 0) {
+        toast.aviso(`${data.erros.length} recorrência(s) não gerada(s): ${data.erros[0].erro}`);
+      }
+      onPedidoAtualizado?.();
+      await carregarCentralRecorrencias(false);
+    } catch (err: any) {
+      toast.erro(err?.message || 'Erro ao gerar recorrências.');
+    } finally {
+      setGerandoLoteRec(false);
+    }
+  };
 
   // Estados auxiliares Balcão / Fiado / Devolução
   const [modalReceberFiadoPdv, setModalReceberFiadoPdv] = useState(false);
@@ -385,10 +485,10 @@ export const PdvModulo: React.FC<Props> = ({
     }
   };
 
-  const handleRepetirUltimoPedido = () => {
-    if (!ultimoPedidoDoCliente) return;
+  const handleRepetirUltimoPedido = (pedidoAlvo: Pedido | undefined = ultimoPedidoDoCliente) => {
+    if (!pedidoAlvo) return;
     const novosItens: ItemCarrinho[] = [];
-    ultimoPedidoDoCliente.itens.forEach((it) => {
+    pedidoAlvo.itens.forEach((it) => {
       const prod = produtos.find((p) => p.id === it.produtoId);
       if (prod) {
         novosItens.push({
@@ -399,26 +499,26 @@ export const PdvModulo: React.FC<Props> = ({
       }
     });
     if (novosItens.length === 0) {
-      toast.aviso('Os produtos do último pedido não estão mais disponíveis no catálogo.');
+      toast.aviso('Os produtos desse pedido não estão mais disponíveis no catálogo.');
       return;
     }
     setCarrinho(novosItens);
-    if (ultimoPedidoDoCliente.formaPagamentoPrevista) {
-      setFormaPagamento(ultimoPedidoDoCliente.formaPagamentoPrevista);
+    if (pedidoAlvo.formaPagamentoPrevista) {
+      setFormaPagamento(pedidoAlvo.formaPagamentoPrevista);
     }
-    if (ultimoPedidoDoCliente.trocoPara) {
-      setTrocoPara(String(ultimoPedidoDoCliente.trocoPara));
+    if (pedidoAlvo.trocoPara) {
+      setTrocoPara(String(pedidoAlvo.trocoPara));
     }
-    if (ultimoPedidoDoCliente.tipoEntrega === 'AGENDADA' && ultimoPedidoDoCliente.dataHoraEntregaAgendada) {
+    if (pedidoAlvo.tipoEntrega === 'AGENDADA' && pedidoAlvo.dataHoraEntregaAgendada) {
       const fuso = fusoDaEmpresa(empresa);
       const amanha = new Date();
       amanha.setDate(amanha.getDate() + 1);
       setTipoEntrega('AGENDADA');
       setDataEntregaAgendada(dataNoFuso(amanha, fuso));
-      setHoraEntregaAgendada(horaNoFuso(ultimoPedidoDoCliente.dataHoraEntregaAgendada, fuso));
+      setHoraEntregaAgendada(horaNoFuso(pedidoAlvo.dataHoraEntregaAgendada, fuso));
     }
     setSucessoFeedback(
-      `Itens do pedido ${ultimoPedidoDoCliente.codigo} carregados no carrinho!`
+      `Itens do pedido ${pedidoAlvo.codigo} carregados no carrinho!`
     );
     setTimeout(() => setSucessoFeedback(null), 4000);
   };
@@ -665,7 +765,7 @@ export const PdvModulo: React.FC<Props> = ({
     const entregador = entregadores.find((e) => e.id === entregadorDestinoKanban);
     if (entregador) {
       const aberta = pedidos
-        .filter((p) => p.entregadorId === entregador.id && (p.status === 'EM_ROTA' || p.status === 'ENTREGUE'))
+        .filter((p) => p.entregadorId === entregador.id && p.status === 'EM_ROTA')
         .reduce((acc, p) => somarCarga(acc, cargaDeItens(p.itens)), { P13: 0, P20L: 0, P45: 0 });
       const aviso = excessoDeCapacidade(
         escolhidos.reduce((acc, p) => somarCarga(acc, cargaDeItens(p.itens)), aberta),
@@ -745,37 +845,178 @@ export const PdvModulo: React.FC<Props> = ({
         if (p.categoria !== categoriaAtiva) return false;
       }
 
-      // 2. Campo de busca de produtos
+      // 2. Campo de busca de produtos (inclui código de barras)
       if (q) {
         const matchNome = p.nome.toLowerCase().includes(q);
         const matchCodigo = p.codigo.toLowerCase().includes(q);
+        const matchEan = (p.codigoBarras || '').toLowerCase().includes(q);
         const matchMarca = (p.marca || '').toLowerCase().includes(q);
         const matchUnidade = (p.unidadeMedida || '').toLowerCase().includes(q);
         const matchCategoria = p.categoria.toLowerCase().includes(q);
-        return matchNome || matchCodigo || matchMarca || matchUnidade || matchCategoria;
+        return matchNome || matchCodigo || matchEan || matchMarca || matchUnidade || matchCategoria;
       }
 
       return true;
     });
   }, [produtos, categoriaAtiva, buscaProduto]);
 
+  const hojeComercial = dataNoFuso(new Date(), fusoDaEmpresa(empresa));
+  const promocoesEmpresa = empresa?.configuracoes?.promocoes;
+  const limitesEmpresa = empresa?.configuracoes?.limitesVenda;
+  const bloquearSemEstoque = empresa?.configuracoes?.bloquearVendaSemEstoque !== false;
+
+  const qtdsNoCarrinho = useMemo(() => quantidadesTotaisPorProduto(carrinho), [carrinho]);
+
+  const precoBaseLiquidoPorTabela = (produto: Produto, qtdTotalProduto: number) => {
+    if (tabelaPreco === 'ATACADO' && produto.precoAtacado && produto.precoAtacado > 0) {
+      const minAtacado = Math.max(1, Number(produto.qtdMinimaAtacado || 1));
+      if (qtdTotalProduto >= minAtacado) {
+        return produto.precoAtacado;
+      }
+    }
+    if (tabelaPreco === 'BALCAO' && produto.precoBalcao && produto.precoBalcao > 0) {
+      return produto.precoBalcao;
+    }
+    return produto.precoRecarga;
+  };
+
+  const precoDaLinha = (produto: Produto, tipoVenda: string, quantidade: number, qtdTotalOverride?: number) => {
+    const qtdTotalProduto = qtdTotalOverride ?? Math.max(quantidade, qtdsNoCarrinho.get(produto.id) || 0);
+    const liquidoBase = precoBaseLiquidoPorTabela(produto, qtdTotalProduto);
+    const adicionalCasco =
+      temVasilhames && tipoVenda === 'COMPLETO' && produto.permiteVendaCasco
+        ? Math.max(0, produto.precoCompleto - produto.precoRecarga)
+        : 0;
+    const base = liquidoBase + adicionalCasco;
+    return aplicarPromocao(base, produto.id, quantidade, promocoesEmpresa, hojeComercial, {
+      precoLiquido: liquidoBase,
+      quantidadeTotalProduto: qtdTotalProduto,
+    });
+  };
+
+  const bloqueioDeLimite = (produto: Produto, quantidadePedido: number) => {
+    const noDia = quantidadeVendidaNoDia(pedidos, clienteSelecionado?.id, produto.id, fusoDaEmpresa(empresa));
+    return motivoLimiteVenda({
+      limites: limitesEmpresa,
+      produtoId: produto.id,
+      quantidadePedido,
+      quantidadeNoDia: noDia,
+      clienteId: clienteSelecionado?.id,
+    });
+  };
+
   // Totais do Carrinho
   const subtotal = useMemo(() => {
-    return carrinho.reduce((acc, item) => {
-      const preco =
-        temVasilhames && item.tipoVenda === 'COMPLETO' && item.produto.permiteVendaCasco
-          ? item.produto.precoCompleto
-          : item.produto.precoRecarga;
-      return acc + preco * item.quantidade;
-    }, 0);
-  }, [carrinho, temVasilhames]);
+    return Number(
+      carrinho
+        .reduce((acc, item) => {
+          return acc + precoDaLinha(item.produto, item.tipoVenda, item.quantidade).preco * item.quantidade;
+        }, 0)
+        .toFixed(2)
+    );
+  }, [carrinho, temVasilhames, promocoesEmpresa, hojeComercial, tabelaPreco, qtdsNoCarrinho]);
 
   const valorTaxaEntrega =
     tipoEntrega === 'RETIRADA_BALCAO'
       ? 0
       : Math.max(0, parseFloat(String(taxaEntrega).replace(',', '.')) || 0);
-  const valorDesconto = Math.max(0, parseFloat(String(desconto).replace(',', '.')) || 0);
-  const total = Math.max(0, subtotal + (clienteSelecionado ? valorTaxaEntrega : 0) - valorDesconto);
+  const valorDescontoManual = Math.max(0, parseFloat(String(desconto).replace(',', '.')) || 0);
+  const valorDescontoCupom = useMemo(() => {
+    if (!cupomAplicado) return 0;
+    if (cupomAplicado.tipo === 'PERCENTUAL') {
+      return Number(((subtotal * Math.min(100, cupomAplicado.valor)) / 100).toFixed(2));
+    }
+    return Math.min(subtotal, Math.max(0, Number(cupomAplicado.desconto || cupomAplicado.valor || 0)));
+  }, [cupomAplicado, subtotal]);
+  const baseAposDescontos = Math.max(0, subtotal + (clienteSelecionado ? valorTaxaEntrega : 0) - valorDescontoManual - valorDescontoCupom);
+  const saldoCashbackCliente = Math.max(0, Number(clienteSelecionado?.saldoCashback || 0));
+  const valorCashbackUsado =
+    usarCashback && saldoCashbackCliente > 0
+      ? Number(Math.min(saldoCashbackCliente, baseAposDescontos).toFixed(2))
+      : 0;
+  const valorDesconto = Number((valorDescontoManual + valorDescontoCupom + valorCashbackUsado).toFixed(2));
+  const total = Math.max(0, Number((subtotal + (clienteSelecionado ? valorTaxaEntrega : 0) - valorDesconto).toFixed(2)));
+
+  const handleAplicarCupom = async () => {
+    const cod = cupomCodigoInput.trim().toUpperCase();
+    if (!cod) {
+      toast.aviso('Digite o código do cupom.');
+      return;
+    }
+    setValidandoCupom(true);
+    try {
+      const res = await fetch('/api/cupons/validar', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ codigo: cod, subtotal }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok || !data.valido) {
+        toast.aviso(data.error || 'Cupom inválido.');
+        return;
+      }
+      setCupomAplicado({
+        codigo: data.cupom.codigo,
+        desconto: Number(data.desconto || 0),
+        tipo: data.cupom.tipo,
+        valor: Number(data.cupom.valor || 0),
+      });
+      toast.sucesso(`Cupom ${data.cupom.codigo} aplicado (-${formatarMoeda(Number(data.desconto || 0))})!`);
+    } catch (err: any) {
+      toast.erro(err?.message || 'Erro ao validar cupom.');
+    } finally {
+      setValidandoCupom(false);
+    }
+  };
+
+  const handleAbrirPixModal = async (pedidoAlvo: Pedido) => {
+    setGerandoPix(true);
+    try {
+      const res = await fetch('/api/pix/gerar', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ pedidoId: pedidoAlvo.id, valor: pedidoAlvo.total }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        throw new Error(data.error || 'Não foi possível gerar o PIX.');
+      }
+      setPixGerado({
+        pedidoId: pedidoAlvo.id,
+        pedidoCodigo: pedidoAlvo.codigo,
+        txid: data.txid,
+        copiaCola: data.copiaCola,
+        valor: Number(data.valor || pedidoAlvo.total),
+        status: data.status || 'PENDENTE',
+        nomeRecebedor: data.nomeRecebedor,
+      });
+      setCopiadoPix(false);
+      setModalPixAberto(true);
+    } catch (err: any) {
+      toast.aviso(err?.message || 'Chave PIX não configurada.');
+    } finally {
+      setGerandoPix(false);
+    }
+  };
+
+  const handleConfirmarPixPago = async () => {
+    if (!pixGerado?.pedidoId) return;
+    setConfirmandoPix(true);
+    try {
+      const res = await fetch(`/api/pedidos/${pixGerado.pedidoId}/confirmar-pix`, {
+        method: 'POST',
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) throw new Error(data.error || 'Falha ao confirmar PIX.');
+      setPixGerado((prev) => (prev ? { ...prev, status: 'PAGO' } : null));
+      toast.sucesso(`PIX do pedido ${pixGerado.pedidoCodigo || ''} confirmado como PAGO!`);
+      onPedidoAtualizado?.();
+    } catch (err: any) {
+      toast.erro(err?.message || 'Erro ao confirmar PIX.');
+    } finally {
+      setConfirmandoPix(false);
+    }
+  };
 
   // Multi-Payment Helpers
   const somaPagamentosMultiplos = pagamentosMultiplos.reduce(
@@ -827,13 +1068,25 @@ export const PdvModulo: React.FC<Props> = ({
   const adicionarAoCarrinho = (produto: Produto, tipoVenda: TipoVendaItem = 'RECARGA') => {
     const avisoCasco = avisoCascoNaVenda(clienteSelecionado, produto.tipoVasilhame, tipoVenda);
     if (avisoCasco) toast.aviso(avisoCasco);
+    const qtdAtual = carrinho
+      .filter((it) => it.produto.id === produto.id)
+      .reduce((acc, it) => acc + it.quantidade, 0);
+    if (bloquearSemEstoque && !produto.geraOpAutomatica && (produto.estoqueCheio ?? 0) < qtdAtual + 1) {
+      toast.aviso(`Estoque insuficiente para ${produto.nome} (disponível: ${produto.estoqueCheio ?? 0}).`);
+      return;
+    }
+    const motivo = bloqueioDeLimite(produto, qtdAtual + 1);
+    if (motivo) {
+      toast.aviso(`${produto.nome}: ${motivo}`);
+      return;
+    }
     setCarrinho((prev) => {
       const idx = prev.findIndex(
         (it) => it.produto.id === produto.id && it.tipoVenda === tipoVenda
       );
       if (idx >= 0) {
         const novo = [...prev];
-        novo[idx].quantidade += 1;
+        novo[idx] = { ...novo[idx], quantidade: novo[idx].quantidade + 1 };
         return novo;
       }
       return [...prev, { produto, tipoVenda, quantidade: 1 }];
@@ -841,14 +1094,32 @@ export const PdvModulo: React.FC<Props> = ({
   };
 
   const alterarQuantidade = (index: number, delta: number) => {
+    const itemAlvo = carrinho[index];
+    if (!itemAlvo) return;
+    const novaQtdAlvo = itemAlvo.quantidade + delta;
+    if (delta > 0) {
+      const produto = itemAlvo.produto;
+      const qtdOutros = carrinho
+        .filter((it, i) => i !== index && it.produto.id === produto.id)
+        .reduce((acc, it) => acc + it.quantidade, 0);
+      if (bloquearSemEstoque && !produto.geraOpAutomatica && (produto.estoqueCheio ?? 0) < qtdOutros + novaQtdAlvo) {
+        toast.aviso(`Estoque insuficiente para ${produto.nome} (disponível: ${produto.estoqueCheio ?? 0}).`);
+        return;
+      }
+      const motivo = bloqueioDeLimite(produto, qtdOutros + novaQtdAlvo);
+      if (motivo) {
+        toast.aviso(`${produto.nome}: ${motivo}`);
+        return;
+      }
+    }
     setCarrinho((prev) => {
       const novo = [...prev];
       const novaQtd = novo[index].quantidade + delta;
       if (novaQtd <= 0) {
         novo.splice(index, 1);
-      } else {
-        novo[index].quantidade = novaQtd;
+        return novo;
       }
+      novo[index] = { ...novo[index], quantidade: novaQtd };
       return novo;
     });
   };
@@ -867,20 +1138,25 @@ export const PdvModulo: React.FC<Props> = ({
     if (found) {
       setNovoBairroId(found.id);
     } else {
+      const taxaPadrao = Number(empresa?.configuracoes?.cobrarTaxaEntregaPadrao ?? 5);
       try {
         const resp = await fetch('/api/bairros', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ nome: nomeBairro, taxaEntrega: 5, tempoMedioMin: 20 })
+          body: JSON.stringify({ nome: nomeBairro, taxaEntrega: taxaPadrao, tempoMedioMin: 20 })
         });
         if (resp.ok) {
           const novo = await resp.json();
-          setBairrosExtras(prev => [...prev, novo]);
+          setBairrosExtras((prev) => [...prev, novo]);
           setNovoBairroId(novo.id);
           if (onProdutosAtualizados) onProdutosAtualizados();
+        } else if (resp.status === 403) {
+          // Operador sem permissão de cadastros: mantém bairro padrão sem quebrar o atendimento
+          const fallbackBairro = bairros[0];
+          if (fallbackBairro) setNovoBairroId(fallbackBairro.id);
         }
       } catch (e) {
-        console.warn("Erro ao cadastrar bairro:", e);
+        console.warn('Erro ao cadastrar bairro:', e);
       }
     }
   };
@@ -1029,8 +1305,8 @@ export const PdvModulo: React.FC<Props> = ({
     setNovoNumero('');
     setNovoComplemento('');
     setNovoBairroId(bairros[0]?.id || 'b1');
-    setNovoCidade('São Paulo');
-    setNovoEstado('SP');
+    setNovoCidade(empresa?.cidade || 'São Paulo');
+    setNovoEstado(empresa?.estado || 'SP');
     setNovoLat(-23.55052);
     setNovoLng(-46.633308);
     setNovaReferencia('');
@@ -1053,8 +1329,8 @@ export const PdvModulo: React.FC<Props> = ({
     setNovoBairroId(cliente.bairroId || bairros[0]?.id || 'b1');
     setNovoCidade(cliente.cidade || 'São Paulo');
     setNovoEstado(cliente.estado || 'SP');
-    setNovoLat(cliente.lat || -23.55052);
-    setNovoLng(cliente.lng || -46.633308);
+    setNovoLat(Number.isFinite(Number(cliente.lat)) ? Number(cliente.lat) : -23.55052);
+    setNovoLng(Number.isFinite(Number(cliente.lng)) ? Number(cliente.lng) : -46.633308);
     setNovaReferencia(cliente.referencia || '');
     setStatusCnpjInfo(null);
     setErroCnpjInfo(null);
@@ -1069,6 +1345,21 @@ export const PdvModulo: React.FC<Props> = ({
       toast.aviso('Preencha os campos obrigatórios do cliente (Nome, Telefone, Rua e Número)!');
       return;
     }
+    const docDigitos = apenasDigitos(novoCpfCnpj);
+    if (docDigitos.length > 0) {
+      if (docDigitos.length === 11 && !validarCpf(docDigitos)) {
+        toast.aviso('CPF inválido. Confira os dígitos verificadores ou deixe em branco.');
+        return;
+      }
+      if (docDigitos.length === 14 && !validarCnpj(docDigitos)) {
+        toast.aviso('CNPJ inválido. Confira os dígitos verificadores ou deixe em branco.');
+        return;
+      }
+      if (docDigitos.length !== 11 && docDigitos.length !== 14) {
+        toast.aviso('CPF/CNPJ incompleto. Informe 11 ou 14 dígitos, ou deixe em branco.');
+        return;
+      }
+    }
     const bairro = bairros.find((b) => b.id === novoBairroId) || bairros[0];
     setSalvandoCliente(true);
 
@@ -1077,6 +1368,7 @@ export const PdvModulo: React.FC<Props> = ({
         // Modo Edição
         const clienteExistente = clientes.find((c) => c.id === clienteEmEdicaoId) || clienteSelecionado;
         const clienteAtualizado: Cliente = {
+          ...(clienteExistente || {}),
           id: clienteEmEdicaoId,
           empresaId: clienteExistente?.empresaId,
           nome: novoNome.trim(),
@@ -1091,11 +1383,14 @@ export const PdvModulo: React.FC<Props> = ({
           bairroId: bairro?.id || 'bairro_padrao',
           bairroNome: bairro?.nome || 'Bairro Genérico',
           referencia: novaReferencia ? novaReferencia.trim() : undefined,
-          lat: novoLat,
-          lng: novoLng,
+          lat: Number.isFinite(Number(novoLat)) ? Number(novoLat) : -23.55052,
+          lng: Number.isFinite(Number(novoLng)) ? Number(novoLng) : -46.633308,
           saldoDevedor: clienteExistente?.saldoDevedor || 0,
           totalPedidos: clienteExistente?.totalPedidos || 0,
           vasilhamesPendentes: clienteExistente?.vasilhamesPendentes || { P13: 0, P20L: 0 },
+          vasilhamesComCliente: clienteExistente?.vasilhamesComCliente,
+          limiteCredito: clienteExistente?.limiteCredito,
+          pedidoRecorrente: clienteExistente?.pedidoRecorrente,
         };
 
         if (onSalvarCliente) {
@@ -1188,6 +1483,16 @@ export const PdvModulo: React.FC<Props> = ({
       return;
     }
 
+    if (bloquearSemEstoque) {
+      for (const [prodId, qtdTotal] of qtdsNoCarrinho) {
+        const prod = produtos.find((p) => p.id === prodId);
+        if (prod && !prod.geraOpAutomatica && (prod.estoqueCheio ?? 0) < qtdTotal) {
+          toast.aviso(`Estoque insuficiente para ${prod.nome} (disponível: ${prod.estoqueCheio ?? 0}).`);
+          return;
+        }
+      }
+    }
+
     // Se estiver em modo múltiplo pagamento, valida se tem pagamentos preenchidos
     let pagamentosPrevistosPayload: PagamentoItem[] | undefined = undefined;
     let formaPrincipal: FormaPagamento = formaPagamento;
@@ -1270,11 +1575,16 @@ export const PdvModulo: React.FC<Props> = ({
     try {
       const payload = {
         clienteId: clienteSelecionado.id,
-        itens: carrinho.map((it) => ({
-          produtoId: it.produto.id,
-          tipoVenda: it.tipoVenda,
-          quantidade: it.quantidade,
-        })),
+        itens: carrinho.map((it) => {
+          const precoUnit = precoDaLinha(it.produto, it.tipoVenda, it.quantidade).preco;
+          return {
+            produtoId: it.produto.id,
+            tipoVenda: it.tipoVenda,
+            quantidade: it.quantidade,
+            precoUnitario: precoUnit,
+          };
+        }),
+        tabelaPreco,
         taxaEntrega: valorTaxaEntrega,
         formaPagamentoPrevista: formaPrincipal,
         pagamentosPrevistos: pagamentosPrevistosPayload,
@@ -1283,6 +1593,9 @@ export const PdvModulo: React.FC<Props> = ({
         dataHoraEntregaAgendada: dataHoraEntregaAgendadaPayload,
         previsaoMinutos: prazoBairro,
         desconto: valorDesconto,
+        cupomCodigo: cupomAplicado?.codigo || undefined,
+        descontoCupom: valorDescontoCupom > 0 ? valorDescontoCupom : undefined,
+        descontoCashbackUsado: valorCashbackUsado > 0 ? valorCashbackUsado : undefined,
         observacoes,
         emitidoPorId: usuarioLogado?.id || 'u_pdv1',
         emitidoPorNome: usuarioLogado?.nome || 'Operador PDV',
@@ -1309,10 +1622,21 @@ export const PdvModulo: React.FC<Props> = ({
       setUltimoPedidoCriado(novoPedido);
       onPedidoCriado(novoPedido, imprimirDireto);
 
+      // Se pagamento incluir PIX e empresa tiver chave PIX, gera QR Code automaticamente
+      const usaPix =
+        formaPrincipal === 'PIX' ||
+        Boolean(pagamentosPrevistosPayload?.some((p) => p.forma === 'PIX'));
+      if (usaPix && empresa?.chavePix && novoPedido.total > 0) {
+        void handleAbrirPixModal(novoPedido);
+      }
+
       // Limpar formulário de pedido
       setCarrinho([]);
       setTrocoPara('');
       setDesconto('0');
+      setCupomCodigoInput('');
+      setCupomAplicado(null);
+      setUsarCashback(false);
       setObservacoes('');
       setModoMultiploPagamento(false);
       setPagamentosMultiplos([{ id: 'pg_1', forma: 'DINHEIRO', valor: 0 }]);
@@ -1320,7 +1644,7 @@ export const PdvModulo: React.FC<Props> = ({
       setTimeout(() => {
         setSucessoFeedback(null);
         setUltimoPedidoCriado(null);
-      }, 10000);
+      }, 15000);
     } catch (err: any) {
       console.error(err);
       await priorityAlert({
@@ -1343,11 +1667,49 @@ export const PdvModulo: React.FC<Props> = ({
 
   useEffect(() => {
     const aoTeclar = (evento: KeyboardEvent) => {
+      if (document.querySelector('.fixed.inset-0')) return;
+
+      if (evento.key === 'F2') {
+        evento.preventDefault();
+        (document.getElementById('input-search-client') as HTMLInputElement | null)?.focus();
+        return;
+      }
+      if (evento.key === 'F4') {
+        evento.preventDefault();
+        (document.getElementById('input-busca-produto') as HTMLInputElement | null)?.focus();
+        return;
+      }
+      if (evento.key === 'F8') {
+        evento.preventDefault();
+        const el = document.getElementById('pdv-secao-pagamento');
+        el?.scrollIntoView({ behavior: 'smooth', block: 'center' });
+        const firstBtn = el?.querySelector('button, input, select') as HTMLElement | null;
+        firstBtn?.focus();
+        return;
+      }
+      if (evento.key === 'F9') {
+        evento.preventDefault();
+        if (clienteSelecionado && carrinho.length > 0 && !salvando) {
+          void finalizarRef.current(false);
+        } else {
+          toast.aviso('Selecione cliente e adicione itens antes de gravar (F9).');
+        }
+        return;
+      }
+      if (evento.key === 'F10') {
+        evento.preventDefault();
+        if (clienteSelecionado && carrinho.length > 0 && !salvando) {
+          void finalizarRef.current(true);
+        } else {
+          toast.aviso('Selecione cliente e adicione itens antes de gravar e imprimir (F10).');
+        }
+        return;
+      }
+
       if (evento.key !== 'Enter' || evento.shiftKey || evento.altKey || evento.ctrlKey || evento.metaKey) return;
       const alvo = evento.target as HTMLElement | null;
       const tag = alvo?.tagName;
       if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || alvo?.isContentEditable) return;
-      if (document.querySelector('.fixed.inset-0')) return;
       if (!clienteSelecionado || carrinho.length === 0 || salvando) return;
       evento.preventDefault();
       void finalizarRef.current(imprimirAoGravar);
@@ -1395,8 +1757,57 @@ export const PdvModulo: React.FC<Props> = ({
     }
   }, [tabsCategorias, categoriaAtiva]);
 
+  const totalAlertasRecorrencia = recorrenciasHoje.length + alertasRecompra.length;
+
   return (
     <div className="space-y-4">
+      {/* Barra PDV Turbo: Atalhos + Tabela de Preço + Central de Recorrências */}
+      <div className="flex flex-wrap items-center justify-between gap-2 px-3 py-2 rounded-2xl bg-slate-900 text-slate-200 text-[11px] shadow-xs">
+        <div className="flex flex-wrap items-center gap-2">
+          <span className="inline-flex items-center gap-1 font-black text-amber-400 uppercase tracking-wider">
+            <Keyboard className="w-3.5 h-3.5" /> PDV Turbo:
+          </span>
+          <span className="hidden md:inline text-slate-300 font-mono text-[10px]">
+            [F2] Cliente · [F4] Produto/EAN · [F8] Pagto · [F9] Gravar · [F10] Gravar+Imprimir
+          </span>
+        </div>
+        <div className="flex flex-wrap items-center gap-2">
+          <div className="flex items-center gap-1 bg-slate-800 p-0.5 rounded-lg border border-slate-700">
+            <span className="text-[10px] text-slate-400 px-1.5 font-bold">Tabela:</span>
+            {(['DELIVERY', 'BALCAO', 'ATACADO'] as const).map((tab) => (
+              <button
+                key={tab}
+                type="button"
+                onClick={() => setTabelaPreco(tab)}
+                className={`px-2 py-0.5 rounded-md text-[10px] font-black transition-all cursor-pointer ${
+                  tabelaPreco === tab
+                    ? 'bg-blue-600 text-white shadow-xs'
+                    : 'text-slate-300 hover:text-white'
+                }`}
+              >
+                {tab === 'DELIVERY' ? 'Delivery' : tab === 'BALCAO' ? 'Balcão' : 'Atacado'}
+              </button>
+            ))}
+          </div>
+          <button
+            type="button"
+            onClick={() => {
+              setModalRecorrenciasAberto(true);
+              void carregarCentralRecorrencias(false);
+            }}
+            className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-amber-500 hover:bg-amber-400 text-slate-950 font-black text-[11px] cursor-pointer"
+          >
+            <Repeat className="w-3.5 h-3.5" />
+            <span>Recorrências & Recompra</span>
+            {totalAlertasRecorrencia > 0 && (
+              <span className="px-1.5 py-0.2 rounded-full bg-slate-950 text-amber-300 text-[10px] font-black">
+                {totalAlertasRecorrencia}
+              </span>
+            )}
+          </button>
+        </div>
+      </div>
+
       {!empresaPodeVender(empresa?.status) && (
         <div className="px-3 py-2 rounded-xl bg-rose-50 border border-rose-200 text-rose-800 text-xs font-bold">
           Empresa {empresa?.status}. Novos pedidos ficam suspensos até a situação voltar para ATIVO.
@@ -1470,6 +1881,17 @@ export const PdvModulo: React.FC<Props> = ({
             <span>{sucessoFeedback}</span>
           </div>
           <div className="flex flex-wrap items-center gap-2">
+            {ultimoPedidoCriado && empresa?.chavePix && (
+              <button
+                type="button"
+                disabled={gerandoPix}
+                onClick={() => handleAbrirPixModal(ultimoPedidoCriado)}
+                className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-teal-600 hover:bg-teal-700 text-white font-bold text-[11px] cursor-pointer"
+              >
+                <QrCode className="w-3.5 h-3.5" />
+                <span>QR Code PIX</span>
+              </button>
+            )}
             {ultimoPedidoCriado && ultimoPedidoCriado.cliente?.telefone && (
               <button
                 type="button"
@@ -1502,7 +1924,7 @@ export const PdvModulo: React.FC<Props> = ({
               </div>
             </div>
             <button
-              onClick={() => setActiveTab('cadastros')}
+              onClick={() => setActiveTab('cad_produtos')}
               className="text-xs font-extrabold text-amber-900 hover:text-amber-950 underline px-2 py-1 shrink-0"
             >
               Abrir Central de Cadastros ➔
@@ -1550,7 +1972,7 @@ export const PdvModulo: React.FC<Props> = ({
               </div>
               {produtos.length === 0 ? (
                 <button
-                  onClick={() => setActiveTab('cadastros')}
+                  onClick={() => setActiveTab('cad_produtos')}
                   className="w-full py-1 bg-amber-400 hover:bg-amber-300 text-slate-950 font-bold rounded-lg text-[10px] transition-colors"
                 >
                   + Cadastrar Produtos
@@ -1576,7 +1998,7 @@ export const PdvModulo: React.FC<Props> = ({
               </div>
               {bairros.length === 0 ? (
                 <button
-                  onClick={() => setActiveTab('cadastros')}
+                  onClick={() => setActiveTab('cad_bairros')}
                   className="w-full py-1 bg-amber-400 hover:bg-amber-300 text-slate-950 font-bold rounded-lg text-[10px] transition-colors"
                 >
                   + Cadastrar Bairros
@@ -1602,7 +2024,7 @@ export const PdvModulo: React.FC<Props> = ({
               </div>
               {entregadores.length === 0 ? (
                 <button
-                  onClick={() => setActiveTab('cadastros')}
+                  onClick={() => setActiveTab('cad_colaboradores')}
                   className="w-full py-1 bg-amber-400 hover:bg-amber-300 text-slate-950 font-bold rounded-lg text-[10px] transition-colors"
                 >
                   + Cadastrar Equipe
@@ -1672,7 +2094,7 @@ export const PdvModulo: React.FC<Props> = ({
                     <span>+ Cadastrar Primeiro Cliente</span>
                   </button>
                   <button
-                    onClick={() => setActiveTab('cadastros')}
+                    onClick={() => setActiveTab('cad_clientes')}
                     className="text-[11px] font-bold text-amber-900 hover:text-amber-950 underline"
                   >
                     Ir para Cadastros ➔
@@ -1803,11 +2225,17 @@ export const PdvModulo: React.FC<Props> = ({
                   </div>
                 </div>
 
-                <p className="text-[12px] text-slate-700 pt-1 border-t border-slate-200 leading-snug">
-                  Cascos {textoSaldoCasco(unificarSaldoCasco(clienteSelecionado.vasilhamesComCliente, clienteSelecionado.vasilhamesPendentes))}
+                <div className="text-[11px] text-slate-700 pt-1 border-t border-slate-200 space-y-1 leading-snug">
+                  <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5">
+                    <span className="font-semibold">{textoCascoDetalhado(clienteSelecionado)}</span>
+                    {saldoCashbackCliente > 0 && (
+                      <span className="px-1.5 py-0.2 rounded bg-emerald-100 text-emerald-900 font-black text-[10px] inline-flex items-center gap-1">
+                        <Gift className="w-3 h-3" /> Cashback {formatarMoeda(saldoCashbackCliente)}
+                      </span>
+                    )}
+                  </div>
                   {(clienteSelecionado.saldoDevedor || 0) > 0 && (
-                    <>
-                      {' · '}
+                    <div>
                       <span className="text-rose-800 font-semibold">
                         Fiado {formatarMoeda(clienteSelecionado.saldoDevedor || 0)}{' '}
                         {faixaFiado(
@@ -1821,15 +2249,14 @@ export const PdvModulo: React.FC<Props> = ({
                           setValorFiadoPdv(Number(clienteSelecionado.saldoDevedor || 0).toFixed(2));
                           setModalReceberFiadoPdv(true);
                         }}
-                        className="ml-1 underline text-slate-700 hover:text-slate-950 cursor-pointer"
+                        className="ml-1.5 underline text-slate-700 hover:text-slate-950 cursor-pointer font-bold"
                       >
                         receber
                       </button>
-                    </>
+                    </div>
                   )}
                   {clienteSelecionado.pedidoRecorrente?.ativo && (
-                    <>
-                      {' · '}
+                    <div>
                       {recorrenciaDisponivelHoje(
                         clienteSelecionado.pedidoRecorrente,
                         pedidos,
@@ -1844,41 +2271,42 @@ export const PdvModulo: React.FC<Props> = ({
                           {textoPedidoRecorrente(clienteSelecionado.pedidoRecorrente)} · carregar
                         </button>
                       ) : (
-                        <span>{textoPedidoRecorrente(clienteSelecionado.pedidoRecorrente)}</span>
+                        <span className="text-slate-600">{textoPedidoRecorrente(clienteSelecionado.pedidoRecorrente)}</span>
                       )}
-                    </>
+                    </div>
                   )}
-                </p>
+                </div>
 
-                {ultimoPedidoDoCliente && (
-                  <div className="flex items-center justify-between gap-2 pt-1 border-t border-slate-200 text-[12px]">
-                    <span className="text-slate-600 truncate">
-                      Último ({ultimoPedidoDoCliente.codigo}):{' '}
-                      <strong>
-                        {ultimoPedidoDoCliente.itens
-                          .map((i) => `${i.quantidade}x ${i.nomeProduto}`)
-                          .join(', ')}
-                      </strong>
-                    </span>
-                    <span className="inline-flex items-center gap-2 shrink-0">
+                {ultimosPedidosCliente.length > 0 && (
+                  <div className="pt-1.5 border-t border-slate-200 space-y-1 text-[11px]">
+                    <div className="flex items-center justify-between">
+                      <span className="font-bold text-slate-700">Últimos pedidos ({ultimosPedidosCliente.length}):</span>
                       <button
                         type="button"
                         onClick={handleFixarRecorrencia}
-                        className="text-slate-600 hover:text-slate-950 underline cursor-pointer"
-                        title="Guardar este pedido para o mesmo dia e horário toda semana"
+                        className="text-slate-600 hover:text-slate-950 underline cursor-pointer text-[10px]"
+                        title="Guardar o último pedido para recorrência semanal"
                       >
                         Fixar semana
                       </button>
-                      <button
-                        type="button"
-                        onClick={handleRepetirUltimoPedido}
-                        className="inline-flex items-center gap-1 px-2 py-1 rounded bg-blue-600 hover:bg-blue-700 text-white font-bold cursor-pointer"
-                        title="Copiar itens e pagamento do último pedido deste cliente"
-                      >
-                        <RefreshCw className="w-3 h-3" />
-                        <span>Repetir</span>
-                      </button>
-                    </span>
+                    </div>
+                    {ultimosPedidosCliente.map((pedHist) => (
+                      <div key={pedHist.id} className="flex items-center justify-between gap-2 bg-white/70 px-2 py-1 rounded-lg border border-blue-200/70">
+                        <span className="text-slate-700 truncate">
+                          <strong className="font-mono">{pedHist.codigo}</strong>:{' '}
+                          {pedHist.itens.map((i) => `${i.quantidade}x ${i.nomeProduto}`).join(', ')}
+                        </span>
+                        <button
+                          type="button"
+                          onClick={() => handleRepetirUltimoPedido(pedHist)}
+                          className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-blue-600 hover:bg-blue-700 text-white font-bold text-[10px] cursor-pointer shrink-0"
+                          title="Repetir este pedido em 1 clique"
+                        >
+                          <RefreshCw className="w-2.5 h-2.5" />
+                          <span>Repetir</span>
+                        </button>
+                      </div>
+                    ))}
                   </div>
                 )}
               </div>
@@ -1935,10 +2363,8 @@ export const PdvModulo: React.FC<Props> = ({
               <div className="space-y-1.5 max-h-44 overflow-y-auto pr-1">
                 {carrinho.map((item, idx) => {
                   const temCascoItem = temVasilhames && item.produto.tipoVasilhame !== 'NENHUM';
-                  const precoUnit =
-                    temCascoItem && item.tipoVenda === 'COMPLETO' && item.produto.permiteVendaCasco
-                      ? item.produto.precoCompleto
-                      : item.produto.precoRecarga;
+                  const linha = precoDaLinha(item.produto, item.tipoVenda, item.quantidade);
+                  const precoUnit = linha.preco;
                   const itemSubtotal = precoUnit * item.quantidade;
 
                   return (
@@ -1962,6 +2388,7 @@ export const PdvModulo: React.FC<Props> = ({
                             </>
                           )}
                           {formatarMoeda(precoUnit)}
+                          {linha.promocao ? ` · ${linha.promocao.nome}` : ''}
                         </div>
                       </div>
 
@@ -2121,7 +2548,7 @@ export const PdvModulo: React.FC<Props> = ({
             )}
 
             {/* Formas de Pagamento */}
-            <div className="space-y-1.5 pt-1.5 border-t border-slate-300/60 text-xs">
+            <div id="pdv-secao-pagamento" className="space-y-1.5 pt-1.5 border-t border-slate-300/60 text-xs">
               <div className="flex items-center justify-between mb-1">
                 <label className="font-bold text-slate-800 text-[11px] flex items-center gap-1">
                   <Coins className="w-3.5 h-3.5 text-blue-600" />
@@ -2132,10 +2559,15 @@ export const PdvModulo: React.FC<Props> = ({
                   onClick={() => {
                     const novoModo = !modoMultiploPagamento;
                     setModoMultiploPagamento(novoModo);
-                    if (novoModo && pagamentosMultiplos.length === 0) {
-                      setPagamentosMultiplos([
-                        { id: 'pg_1', forma: formaPagamento, valor: total, trocoPara: trocoPara ? Number(trocoPara) : undefined },
-                      ]);
+                    if (novoModo) {
+                      if (
+                        pagamentosMultiplos.length === 0 ||
+                        (pagamentosMultiplos.length === 1 && Number(pagamentosMultiplos[0].valor || 0) <= 0)
+                      ) {
+                        setPagamentosMultiplos([
+                          { id: 'pg_1', forma: formaPagamento, valor: total, trocoPara: trocoPara ? Number(trocoPara) : undefined },
+                        ]);
+                      }
                     }
                   }}
                   className={`flex items-center gap-1 px-1.5 py-0.5 rounded-md text-[10px] font-bold border transition-colors cursor-pointer ${
@@ -2159,6 +2591,7 @@ export const PdvModulo: React.FC<Props> = ({
                         ['CARTAO_DEBITO', 'Débito'],
                         ['CARTAO_CREDITO', 'Crédito'],
                         ['A_PRAZO_FIADO', 'Fiado'],
+                        ['VALE_PRE_PAGO', 'Vale Pré-Pago'],
                       ] as const
                     ).map(([tipo, label]) => (
                       <button
@@ -2200,43 +2633,132 @@ export const PdvModulo: React.FC<Props> = ({
                     <span className="font-mono">{formatarMoeda(total)}</span>
                   </div>
                   {pagamentosMultiplos.map((item, idx) => (
-                    <div key={item.id || idx} className="p-1.5 rounded-lg bg-[#eaecf0] border border-purple-200 flex items-center gap-1">
-                      <select
-                        value={item.forma}
-                        onChange={(e) => handleAlterarPagamentoItem(idx, 'forma', e.target.value as FormaPagamento)}
-                        className="px-1 py-0.5 rounded border border-slate-300 text-[10px] font-bold bg-slate-50 text-slate-900"
-                      >
-                        <option value="DINHEIRO">Dinheiro</option>
-                        <option value="PIX">Pix</option>
-                        <option value="CARTAO_DEBITO">Débito</option>
-                        <option value="CARTAO_CREDITO">Crédito</option>
-                        <option value="A_PRAZO_FIADO">Fiado</option>
-                      </select>
-                      <input
-                        type="number"
-                        step="0.01"
-                        value={item.valor || ''}
-                        onChange={(e) => handleAlterarPagamentoItem(idx, 'valor', parseFloat(e.target.value) || 0)}
-                        placeholder="0,00"
-                        className="flex-1 px-1 py-0.5 rounded border border-slate-300 bg-slate-50 text-slate-900 text-[10px] font-mono font-bold"
-                      />
-                      <button
-                        type="button"
-                        onClick={() => handlePreencherRestante(idx)}
-                        className="px-1.5 py-0.5 rounded bg-purple-100 text-purple-900 text-[9px] font-bold border border-purple-300"
-                      >
-                        Resto
-                      </button>
+                    <div key={item.id || idx} className="p-1.5 rounded-lg bg-[#eaecf0] border border-purple-200 space-y-1">
+                      <div className="flex items-center gap-1">
+                        <select
+                          value={item.forma}
+                          onChange={(e) => handleAlterarPagamentoItem(idx, 'forma', e.target.value as FormaPagamento)}
+                          className="px-1 py-0.5 rounded border border-slate-300 text-[10px] font-bold bg-slate-50 text-slate-900"
+                        >
+                          <option value="DINHEIRO">Dinheiro</option>
+                          <option value="PIX">Pix</option>
+                          <option value="CARTAO_DEBITO">Débito</option>
+                          <option value="CARTAO_CREDITO">Crédito</option>
+                          <option value="A_PRAZO_FIADO">Fiado</option>
+                          <option value="VALE_PRE_PAGO">Vale Pré-Pago</option>
+                        </select>
+                        <input
+                          type="number"
+                          step="0.01"
+                          value={item.valor || ''}
+                          onChange={(e) => handleAlterarPagamentoItem(idx, 'valor', parseFloat(e.target.value) || 0)}
+                          placeholder="0,00"
+                          className="flex-1 px-1 py-0.5 rounded border border-slate-300 bg-slate-50 text-slate-900 text-[10px] font-mono font-bold"
+                        />
+                        <button
+                          type="button"
+                          onClick={() => handlePreencherRestante(idx)}
+                          className="px-1.5 py-0.5 rounded bg-purple-100 text-purple-900 text-[9px] font-bold border border-purple-300 cursor-pointer"
+                        >
+                          Resto
+                        </button>
+                        {pagamentosMultiplos.length > 1 && (
+                          <button
+                            type="button"
+                            onClick={() => handleRemoverFormaPagamento(idx)}
+                            className="p-0.5 text-rose-600 hover:text-rose-800 cursor-pointer"
+                            title="Remover linha"
+                          >
+                            <Trash2 className="w-3 h-3" />
+                          </button>
+                        )}
+                      </div>
+                      {item.forma === 'DINHEIRO' && (
+                        <div className="flex items-center justify-between text-[10px] text-emerald-900 pt-0.5 border-t border-purple-200/60">
+                          <span className="font-semibold">Troco p/ (R$):</span>
+                          <input
+                            type="number"
+                            step="1"
+                            value={item.trocoPara || ''}
+                            onChange={(e) =>
+                              handleAlterarPagamentoItem(
+                                idx,
+                                'trocoPara',
+                                e.target.value ? Number(e.target.value) : undefined
+                              )
+                            }
+                            placeholder="Opcional"
+                            className="w-20 px-1.5 py-0.5 rounded border border-emerald-300 bg-white text-slate-900 text-[10px] font-mono font-bold"
+                          />
+                        </div>
+                      )}
                     </div>
                   ))}
                   <button
                     type="button"
                     onClick={() => handleAddFormaPagamento('PIX')}
-                    className="text-[10px] font-bold text-purple-700 hover:text-purple-900"
+                    className="text-[10px] font-bold text-purple-700 hover:text-purple-900 cursor-pointer"
                   >
                     + Adicionar forma
                   </button>
                 </div>
+              )}
+            </div>
+
+            {/* Cupom & Resgate Cashback */}
+            <div className="space-y-1.5 pt-1.5 border-t border-slate-300/60 text-xs">
+              <div className="flex items-center gap-1">
+                <div className="relative flex-1">
+                  <Ticket className="w-3 h-3 text-indigo-600 absolute left-2 top-1/2 -translate-y-1/2" />
+                  <input
+                    type="text"
+                    value={cupomCodigoInput}
+                    onChange={(e) => setCupomCodigoInput(e.target.value.toUpperCase())}
+                    placeholder="Cupom de desconto..."
+                    disabled={Boolean(cupomAplicado)}
+                    className="w-full pl-6 pr-2 py-1 rounded-lg border border-slate-300 bg-slate-50 text-slate-900 text-[10px] font-bold uppercase"
+                  />
+                </div>
+                {cupomAplicado ? (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setCupomAplicado(null);
+                      setCupomCodigoInput('');
+                    }}
+                    className="px-2 py-1 rounded-lg bg-rose-100 text-rose-700 font-bold text-[10px] cursor-pointer"
+                  >
+                    Remover
+                  </button>
+                ) : (
+                  <button
+                    type="button"
+                    disabled={validandoCupom || !cupomCodigoInput.trim()}
+                    onClick={handleAplicarCupom}
+                    className="px-2.5 py-1 rounded-lg bg-indigo-600 hover:bg-indigo-700 text-white font-bold text-[10px] disabled:opacity-50 cursor-pointer"
+                  >
+                    {validandoCupom ? '...' : 'Aplicar'}
+                  </button>
+                )}
+              </div>
+
+              {saldoCashbackCliente > 0 && (
+                <label className="flex items-center justify-between p-1.5 rounded-lg bg-emerald-50 border border-emerald-200 cursor-pointer text-[10px]">
+                  <span className="flex items-center gap-1.5 font-bold text-emerald-900">
+                    <input
+                      type="checkbox"
+                      checked={usarCashback}
+                      onChange={(e) => setUsarCashback(e.target.checked)}
+                    />
+                    <Gift className="w-3 h-3 text-emerald-600" />
+                    Usar saldo Cashback ({formatarMoeda(saldoCashbackCliente)})
+                  </span>
+                  {usarCashback && valorCashbackUsado > 0 && (
+                    <span className="font-mono font-black text-emerald-700">
+                      -{formatarMoeda(valorCashbackUsado)}
+                    </span>
+                  )}
+                </label>
               )}
             </div>
 
@@ -2357,7 +2879,7 @@ export const PdvModulo: React.FC<Props> = ({
               </span>
             </div>
 
-            {/* Product Search Input Bar */}
+            {/* Product Search Input Bar (suporta Enter para código de barras/SKU exato) */}
             <div className="relative">
               <Search className="w-3.5 h-3.5 text-slate-400 absolute left-2.5 top-1/2 -translate-y-1/2" />
               <input
@@ -2365,7 +2887,22 @@ export const PdvModulo: React.FC<Props> = ({
                 type="text"
                 value={buscaProduto}
                 onChange={(e) => setBuscaProduto(e.target.value)}
-                placeholder="Buscar produto ou código..."
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter' && buscaProduto.trim()) {
+                    const q = buscaProduto.trim().toLowerCase();
+                    const exato = produtos.find(
+                      (p) =>
+                        p.codigo.toLowerCase() === q ||
+                        (p.codigoBarras && p.codigoBarras.toLowerCase() === q)
+                    );
+                    if (exato) {
+                      e.preventDefault();
+                      adicionarAoCarrinho(exato, 'RECARGA');
+                      setBuscaProduto('');
+                    }
+                  }
+                }}
+                placeholder="Buscar produto, código ou EAN..."
                 className="w-full pl-8 pr-7 py-1.5 rounded-xl border border-slate-300 bg-slate-50 focus:bg-white text-slate-900 text-xs focus:ring-2 focus:ring-blue-500 focus:outline-none transition-all font-medium"
               />
               {buscaProduto && (
@@ -2404,7 +2941,7 @@ export const PdvModulo: React.FC<Props> = ({
                     </p>
                   </div>
                   <button
-                    onClick={() => setActiveTab('cadastros')}
+                    onClick={() => setActiveTab('cad_produtos')}
                     className="inline-flex items-center gap-1.5 px-3 py-1.5 bg-amber-400 hover:bg-amber-300 text-slate-950 font-bold rounded-xl text-xs transition-all shadow-xs active:scale-95"
                   >
                     <Plus className="w-3.5 h-3.5 stroke-[3]" />
@@ -2438,6 +2975,11 @@ export const PdvModulo: React.FC<Props> = ({
                             <div className="font-black text-slate-900 text-xs leading-tight truncate">
                               {prod.nome}
                             </div>
+                            {rotuloPromocao(promocoesEmpresa, prod.id, hojeComercial) && (
+                              <p className="text-[10px] font-bold text-emerald-700 truncate">
+                                {rotuloPromocao(promocoesEmpresa, prod.id, hojeComercial)}
+                              </p>
+                            )}
                             <div className="flex items-center flex-wrap gap-1 mt-0.5 text-[9px]">
                               {prod.marca && (
                                 <span className="px-1 py-0.2 rounded bg-slate-200 text-slate-700 font-bold border border-slate-300/60">
@@ -2449,7 +2991,17 @@ export const PdvModulo: React.FC<Props> = ({
                                   {prod.unidadeMedida}
                                 </span>
                               )}
+                              {prod.ehCombo && (
+                                <span className="px-1 py-0.2 rounded bg-purple-100 text-purple-800 border border-purple-200 font-black inline-flex items-center gap-0.5">
+                                  <Layers className="w-2.5 h-2.5" /> COMBO
+                                </span>
+                              )}
                             </div>
+                            {prod.ehCombo && prod.itensCombo && prod.itensCombo.length > 0 && (
+                              <p className="text-[9px] text-purple-700 truncate mt-0.5">
+                                Kit: {prod.itensCombo.map((c) => `${c.quantidade}x ${c.produtoNome || c.produtoId}`).join(' + ')}
+                              </p>
+                            )}
                           </div>
 
                           <div className="flex items-center gap-1 shrink-0">
@@ -2497,7 +3049,7 @@ export const PdvModulo: React.FC<Props> = ({
                               className="flex flex-col items-center justify-center p-1 rounded-lg bg-blue-600 hover:bg-blue-700 active:scale-95 text-white font-bold text-[11px] transition-all shadow-2xs cursor-pointer"
                             >
                               <span className="text-[8px] font-medium opacity-90">RECARGA</span>
-                              <span className="font-mono font-black">{formatarMoeda(prod.precoRecarga)}</span>
+                              <span className="font-mono font-black">{formatarMoeda(precoDaLinha(prod, 'RECARGA', 1).preco)}</span>
                             </button>
 
                             <button
@@ -2506,7 +3058,7 @@ export const PdvModulo: React.FC<Props> = ({
                               className="flex flex-col items-center justify-center p-1 rounded-lg bg-amber-600 hover:bg-amber-700 active:scale-95 text-white font-bold text-[11px] transition-all shadow-2xs cursor-pointer"
                             >
                               <span className="text-[8px] font-medium opacity-90">+CASCO</span>
-                              <span className="font-mono font-black">{formatarMoeda(prod.precoCompleto)}</span>
+                              <span className="font-mono font-black">{formatarMoeda(precoDaLinha(prod, 'COMPLETO', 1).preco)}</span>
                             </button>
                           </div>
                         ) : (
@@ -2516,7 +3068,7 @@ export const PdvModulo: React.FC<Props> = ({
                             className="w-full flex items-center justify-between px-2.5 py-1.5 rounded-lg bg-blue-600 hover:bg-blue-700 active:scale-95 text-white font-bold text-[11px] transition-all shadow-2xs cursor-pointer"
                           >
                             <span>+ Adicionar</span>
-                            <span className="font-mono font-black">{formatarMoeda(prod.precoRecarga)}</span>
+                            <span className="font-mono font-black">{formatarMoeda(precoDaLinha(prod, 'RECARGA', 1).preco)}</span>
                           </button>
                         )}
                       </div>
@@ -2701,8 +3253,10 @@ export const PdvModulo: React.FC<Props> = ({
                               {!naJanela && <span className="text-[9px] font-bold text-amber-700">aguardando horário</span>}
                               {atrasado && <span className="text-[9px] font-bold text-rose-700">atrasado</span>}
                             </div>
-                            <span className="text-[9px] text-slate-500 font-mono">
-                              {formatarDataHora(pedido.criadoEm).split(' ')[1] || ''}
+                            <span className="text-[9px] text-slate-500 font-mono text-right">
+                              {pedido.dataHoraEntregaAgendada
+                                ? formatarDataHora(pedido.dataHoraEntregaAgendada)
+                                : formatarDataHora(pedido.criadoEm)}
                             </span>
                           </div>
 
@@ -2792,7 +3346,7 @@ export const PdvModulo: React.FC<Props> = ({
                             {pedido.cliente?.telefone && (
                               <button
                                 type="button"
-                                onClick={() => abrirWhatsApp(pedido.cliente.telefone, gerarMensagemWhatsApp(pedido, 'DESPACHADO'))}
+                                onClick={() => abrirWhatsApp(pedido.cliente.telefone, gerarMensagemWhatsApp(pedido, 'ROTA'))}
                                 className="text-emerald-700 hover:text-emerald-900 font-bold"
                                 title="Avisar cliente no WhatsApp"
                               >
@@ -3235,6 +3789,275 @@ export const PdvModulo: React.FC<Props> = ({
                 </button>
               </div>
             </form>
+          </div>
+        </div>
+      )}
+
+      {/* Modal: QR Code PIX & Copia e Cola */}
+      {modalPixAberto && pixGerado && (
+        <div
+          className="fixed inset-0 z-50 bg-slate-950/70 backdrop-blur-xs flex items-center justify-center p-4"
+          onClick={() => setModalPixAberto(false)}
+        >
+          <div
+            className="bg-white rounded-2xl shadow-2xl border border-slate-200 w-full max-w-md overflow-hidden"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="px-4 py-3 bg-teal-700 text-white flex items-center justify-between">
+              <div className="flex items-center gap-2">
+                <QrCode className="w-5 h-5" />
+                <div>
+                  <h3 className="font-black text-sm">
+                    Pagamento PIX {pixGerado.pedidoCodigo ? `• ${pixGerado.pedidoCodigo}` : ''}
+                  </h3>
+                  <p className="text-[11px] text-teal-100">{pixGerado.nomeRecebedor || empresa?.nomeFantasia}</p>
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={() => setModalPixAberto(false)}
+                className="p-1 rounded-lg text-teal-100 hover:text-white"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <div className="p-5 space-y-4 text-center text-xs">
+              <div className="flex items-center justify-between px-3 py-2 rounded-xl bg-slate-50 border border-slate-200">
+                <span className="font-bold text-slate-600">Valor a pagar</span>
+                <span className="text-lg font-black text-teal-700 font-mono">{formatarMoeda(pixGerado.valor)}</span>
+              </div>
+
+              <div className="flex justify-center">
+                <img
+                  src={gerarUrlQrCodePix(pixGerado.copiaCola, 220)}
+                  alt="QR Code PIX"
+                  className="w-52 h-52 rounded-xl border border-slate-200 p-2 bg-white shadow-xs"
+                />
+              </div>
+
+              <div className="text-left space-y-1">
+                <label className="font-bold text-slate-700 text-[11px]">PIX Copia e Cola (txid: {pixGerado.txid})</label>
+                <div className="flex items-center gap-1.5">
+                  <input
+                    type="text"
+                    readOnly
+                    value={pixGerado.copiaCola}
+                    className="flex-1 px-2.5 py-1.5 rounded-lg border border-slate-300 bg-slate-50 font-mono text-[10px] text-slate-800"
+                  />
+                  <button
+                    type="button"
+                    onClick={async () => {
+                      try {
+                        await navigator.clipboard.writeText(pixGerado.copiaCola);
+                        setCopiadoPix(true);
+                        toast.sucesso('Código PIX Copia e Cola copiado!');
+                        setTimeout(() => setCopiadoPix(false), 2000);
+                      } catch {
+                        toast.info('Copie o código no campo ao lado.');
+                      }
+                    }}
+                    className="inline-flex items-center gap-1 px-3 py-1.5 rounded-lg bg-slate-900 text-white font-bold cursor-pointer"
+                  >
+                    {copiadoPix ? <Check className="w-3.5 h-3.5" /> : <Copy className="w-3.5 h-3.5" />}
+                    <span>{copiadoPix ? 'Copiado' : 'Copiar'}</span>
+                  </button>
+                </div>
+              </div>
+
+              <div className="flex items-center justify-between gap-2 pt-2 border-t border-slate-200">
+                <span
+                  className={`px-2.5 py-1 rounded-full font-black text-[11px] ${
+                    pixGerado.status === 'PAGO'
+                      ? 'bg-emerald-100 text-emerald-800'
+                      : 'bg-amber-100 text-amber-800'
+                  }`}
+                >
+                  Status: {pixGerado.status}
+                </span>
+                {pixGerado.pedidoId && pixGerado.status !== 'PAGO' && (
+                  <button
+                    type="button"
+                    disabled={confirmandoPix}
+                    onClick={handleConfirmarPixPago}
+                    className="inline-flex items-center gap-1.5 px-4 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white font-black cursor-pointer disabled:opacity-50"
+                  >
+                    <CheckCircle2 className="w-4 h-4" />
+                    <span>{confirmandoPix ? 'Confirmando...' : 'Confirmar PIX Recebido'}</span>
+                  </button>
+                )}
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Modal: Central de Recorrências & Previsão de Recompra */}
+      {modalRecorrenciasAberto && (
+        <div
+          className="fixed inset-0 z-50 bg-slate-950/70 backdrop-blur-xs flex items-center justify-center p-3"
+          onClick={() => setModalRecorrenciasAberto(false)}
+        >
+          <div
+            className="bg-[#eaecf0] rounded-2xl shadow-2xl border border-slate-300 w-full max-w-4xl max-h-[88vh] flex flex-col overflow-hidden"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="px-5 py-3.5 bg-slate-900 text-white flex items-center justify-between">
+              <div className="flex items-center gap-2.5">
+                <Repeat className="w-5 h-5 text-amber-400" />
+                <div>
+                  <h3 className="font-black text-sm">Central de Recorrências & Previsão de Recompra</h3>
+                  <p className="text-[11px] text-slate-300">
+                    Pedidos recorrentes programados para hoje e clientes próximos do ciclo médio de recompra
+                  </p>
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={() => setModalRecorrenciasAberto(false)}
+                className="p-1 rounded-lg text-slate-400 hover:text-white"
+              >
+                <X className="w-5 h-5" />
+              </button>
+            </div>
+
+            <div className="p-4 overflow-y-auto space-y-5 text-xs">
+              {carregandoRecorrencias ? (
+                <div className="py-10 flex items-center justify-center gap-2 text-slate-600">
+                  <Loader2 className="w-5 h-5 animate-spin text-blue-600" />
+                  <span>Calculando recorrências e ciclos de recompra...</span>
+                </div>
+              ) : (
+                <>
+                  {/* Seção 1: Recorrências Programadas */}
+                  <div className="space-y-2">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <h4 className="font-black text-slate-900 text-sm flex items-center gap-1.5">
+                        <CalendarClock className="w-4 h-4 text-blue-600" />
+                        Recorrências de Hoje / Vencidas ({recorrenciasHoje.length})
+                      </h4>
+                      {recorrenciasHoje.length > 0 && (
+                        <button
+                          type="button"
+                          disabled={gerandoLoteRec}
+                          onClick={() => handleGerarLoteRecorrencias()}
+                          className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-blue-600 hover:bg-blue-700 text-white font-black disabled:opacity-50 cursor-pointer"
+                        >
+                          <Zap className="w-3.5 h-3.5" />
+                          <span>{gerandoLoteRec ? 'Gerando...' : `Gerar Todos em Lote (${recorrenciasHoje.length})`}</span>
+                        </button>
+                      )}
+                    </div>
+
+                    {recorrenciasHoje.length === 0 ? (
+                      <div className="p-4 rounded-xl bg-white/70 border border-slate-200 text-slate-500 text-center">
+                        Nenhuma recorrência programada pendente para hoje.
+                      </div>
+                    ) : (
+                      <div className="space-y-2">
+                        {recorrenciasHoje.map((rec: any) => (
+                          <div
+                            key={rec.clienteId}
+                            className="p-3 rounded-xl bg-white border border-slate-200 flex flex-wrap items-center justify-between gap-3"
+                          >
+                            <div className="space-y-0.5">
+                              <div className="font-black text-slate-900">
+                                {rec.clienteNome}{' '}
+                                <span className="text-[10px] font-semibold text-slate-500">
+                                  ({rec.telefone} · {rec.bairroNome})
+                                </span>
+                              </div>
+                              <div className="text-[11px] text-blue-700 font-bold">{rec.textoRecorrencia}</div>
+                              <div className="text-[11px] text-slate-600">
+                                {(rec.itens || []).map((i: any) => `${i.quantidade}x ${i.nomeProduto}`).join(', ')} ·{' '}
+                                <strong className="text-slate-900">{formatarMoeda(rec.totalEstimado || 0)}</strong>
+                              </div>
+                            </div>
+                            <button
+                              type="button"
+                              disabled={gerandoLoteRec}
+                              onClick={() => handleGerarLoteRecorrencias([rec.clienteId])}
+                              className="px-3 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white font-bold cursor-pointer disabled:opacity-50"
+                            >
+                              Gerar em 1 Clique
+                            </button>
+                          </div>
+                        ))}
+                      </div>
+                    )}
+                  </div>
+
+                  {/* Seção 2: Previsão de Recompra */}
+                  <div className="space-y-2">
+                    <h4 className="font-black text-slate-900 text-sm flex items-center gap-1.5">
+                      <Sparkles className="w-4 h-4 text-amber-600" />
+                      Alertas de Recompra Preditiva ({alertasRecompra.length})
+                    </h4>
+
+                    {alertasRecompra.length === 0 ? (
+                      <div className="p-4 rounded-xl bg-white/70 border border-slate-200 text-slate-500 text-center">
+                        Nenhum cliente próximo do vencimento do ciclo médio de recompra.
+                      </div>
+                    ) : (
+                      <div className="space-y-2">
+                        {alertasRecompra.map((al: any) => (
+                          <div
+                            key={al.clienteId}
+                            className="p-3 rounded-xl bg-amber-50/90 border border-amber-200 flex flex-wrap items-center justify-between gap-3"
+                          >
+                            <div className="space-y-0.5">
+                              <div className="font-black text-slate-900">
+                                {al.clienteNome}{' '}
+                                <span className="text-[10px] font-bold text-amber-900">
+                                  · Última compra há {al.diasDesdeUltimo}d (ciclo ~{al.cicloMedioDias}d)
+                                </span>
+                              </div>
+                              <div className="text-[11px] text-slate-600">
+                                Sugestão ({al.ultimoPedidoCodigo}):{' '}
+                                {(al.itensSugeridos || []).map((i: any) => `${i.quantidade}x ${i.nomeProduto}`).join(', ')}
+                              </div>
+                            </div>
+                            <div className="flex items-center gap-1.5">
+                              {al.telefone && (
+                                <button
+                                  type="button"
+                                  onClick={() =>
+                                    abrirWhatsApp(
+                                      al.telefone,
+                                      `Olá, ${al.clienteNome}! Tudo bem? Faz ${al.diasDesdeUltimo} dias desde o seu último pedido (${al.ultimoPedidoCodigo}). Precisa de reposição hoje? Estamos com entrega rápida!`
+                                    )
+                                  }
+                                  className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white font-bold cursor-pointer"
+                                >
+                                  <MessageCircle className="w-3.5 h-3.5" /> WhatsApp
+                                </button>
+                              )}
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  const cli = clientes.find((c) => c.id === al.clienteId);
+                                  if (cli) {
+                                    setClienteSelecionado(cli);
+                                    setBuscaCliente(cli.telefone);
+                                    const b = bairros.find((bx) => bx.id === cli.bairroId);
+                                    if (b) setTaxaEntrega(String(b.taxaEntrega ?? 0));
+                                  }
+                                  aplicarItensNoCarrinho(al.itensSugeridos || []);
+                                  setModalRecorrenciasAberto(false);
+                                }}
+                                className="px-3 py-1.5 rounded-lg bg-blue-600 hover:bg-blue-700 text-white font-bold cursor-pointer"
+                              >
+                                Carregar no PDV
+                              </button>
+                            </div>
+                          </div>
+                        ))}
+                      </div>
+                    )}
+                  </div>
+                </>
+              )}
+            </div>
           </div>
         </div>
       )}
