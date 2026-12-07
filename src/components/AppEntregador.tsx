@@ -12,6 +12,7 @@ import {
   Usuario,
 } from '../types';
 import { formatarMoeda, formatarDataHora } from '../lib/thermalPrinter';
+import { nomeItemComCodigo } from '../lib/produto';
 import { ModalBaixaEntrega } from './ModalBaixaEntrega';
 import {
   darBaixaOffline,
@@ -1270,7 +1271,7 @@ export const AppEntregador: React.FC<Props> = ({
                         >
                           <div className="flex items-center gap-1.5 text-slate-300">
                             <span className="font-bold text-white">{it.quantidade}x</span>
-                            <span>{it.nomeProduto}</span>
+                            <span>{nomeItemComCodigo(it)}</span>
                           </div>
                           <span className="text-[10px] text-slate-400">
                             {it.tipoVenda === 'RECARGA' ? '🔄 Troca Casco' : '📦 Vasilhame Novo'}
@@ -1416,7 +1417,7 @@ export const AppEntregador: React.FC<Props> = ({
 
                     <div className="p-1.5 bg-slate-900/60 rounded-lg text-[10px] text-slate-400 flex items-center justify-between font-mono">
                       <span>Data: {formatarDataHora(pedido.entregueEm || pedido.criadoEm)}</span>
-                      <span>Itens: {pedido.itens.map((it) => `${it.quantidade}x ${it.nomeProduto}`).join(', ')}</span>
+                      <span>Itens: {pedido.itens.map((it) => `${it.quantidade}x ${nomeItemComCodigo(it)}`).join(', ')}</span>
                     </div>
 
                     {/* Resumo de Cascos Recolhidos do Pedido */}

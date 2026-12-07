@@ -37,9 +37,19 @@ function Enquadrar({ areas, cidade }: { areas: AreaMapa[]; cidade: AreaMapa | nu
   useEffect(() => {
     const timer = window.setTimeout(() => map.invalidateSize(), 180);
     const foco = areas.length > 0 ? areas : cidade ? [cidade] : [];
-    if (foco.length > 0) {
-      const grupo = foco.filter(limitesValidos).map(retangulo);
-      if (grupo.length > 0) map.fitBounds(grupo, { padding: [18, 18], maxZoom: 14 });
+    const validas = foco.filter(limitesValidos);
+    if (validas.length > 0) {
+      const sul = Math.min(...validas.map((a) => a.sul));
+      const norte = Math.max(...validas.map((a) => a.norte));
+      const oeste = Math.min(...validas.map((a) => a.oeste));
+      const leste = Math.max(...validas.map((a) => a.leste));
+      map.fitBounds(
+        [
+          [sul, oeste],
+          [norte, leste],
+        ],
+        { padding: [18, 18], maxZoom: 14 }
+      );
     }
     return () => window.clearTimeout(timer);
   }, [chave, cidade, map]);

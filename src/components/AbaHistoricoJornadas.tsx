@@ -18,6 +18,7 @@ import {
 } from 'lucide-react';
 import { formatarMoeda, formatarDataHora } from '../lib/thermalPrinter';
 import { TopBarActions } from './TopBarPortal';
+import { DataTable, DataTableColumn } from './DataTable';
 
 interface Props {
   turnos: TurnoEntregador[];
@@ -179,153 +180,147 @@ export const AbaHistoricoJornadas: React.FC<Props> = ({ turnos, buscaExterno, on
 
       {/* Table of Turnos */}
       <div className="bg-[#eaecf0] dark:bg-slate-900/90 rounded-2xl border border-slate-300 dark:border-slate-800 shadow-xs overflow-hidden">
-        {turnosFiltrados.length === 0 ? (
-          <div className="text-center py-12">
-            <History className="w-12 h-12 text-slate-300 dark:text-slate-600 mx-auto mb-3" />
-            <p className="text-base font-bold text-slate-700 dark:text-slate-200">Nenhuma jornada encontrada</p>
-            <p className="text-xs text-slate-500 dark:text-slate-400 mt-1">
-              Ajuste os filtros de pesquisa ou inicie um novo turno para registrar as atividades.
-            </p>
-          </div>
-        ) : (
-          <div className="overflow-x-auto">
-            <table className="w-full text-left border-collapse text-xs">
-              <thead>
-                <tr className="bg-slate-50/80 dark:bg-slate-800/60 border-b border-slate-200 dark:border-slate-800 text-[11px] font-bold uppercase tracking-wider text-slate-500 dark:text-slate-400 select-none">
-                  <th className="py-2 px-3">Status / Data</th>
-                  <th className="py-2 px-3">Entregador</th>
-                  <th className="py-2 px-3">Veículo & Placa</th>
-                  <th className="py-2 px-3 text-center">Odômetro (KM)</th>
-                  <th className="py-2 px-3 text-right">Troco Inicial</th>
-                  <th className="py-2 px-3 text-right">Prestação / Diferença</th>
-                  <th className="py-2 px-3 text-center">Observações</th>
-                </tr>
-              </thead>
-              <tbody className="divide-y divide-slate-100 dark:divide-slate-800/80 font-medium">
-                {turnosFiltrados.map((t) => {
-                  const dataAberturaFmt = formatarDataHora(t.dataHoraAbertura);
-                  const dataFechamentoFmt = t.dataHoraFechamento ? formatarDataHora(t.dataHoraFechamento) : 'Em Andamento';
-
-                  return (
-                    <tr key={t.id} className="hover:bg-blue-50/40 dark:hover:bg-slate-800/40 transition-colors">
-                      {/* Status / Data */}
-                      <td className="py-1.5 px-3 whitespace-nowrap">
-                        <div className="flex flex-col gap-0.5">
-                          {t.status === 'EM_ANDAMENTO' ? (
-                            <span className="inline-flex items-center gap-1.5 px-2 py-0.5 rounded-full text-[10px] font-bold bg-emerald-100 text-emerald-800 dark:bg-emerald-950 dark:text-emerald-300 w-fit">
-                              <span className="w-1.5 h-1.5 rounded-full bg-emerald-500 animate-pulse" />
-                              EM ANDAMENTO
-                            </span>
-                          ) : (
-                            <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-bold bg-slate-100 text-slate-700 dark:bg-slate-800 dark:text-slate-300 w-fit">
-                              <CheckCircle2 className="w-3 h-3 text-emerald-500" />
-                              FECHADO
-                            </span>
-                          )}
-                          <span className="text-[10px] text-slate-500 dark:text-slate-400 font-mono">
-                            Início: {dataAberturaFmt}
-                          </span>
-                        </div>
-                      </td>
-
-                      {/* Entregador */}
-                      <td className="py-1.5 px-3 font-bold text-slate-900 dark:text-white">
-                        {t.entregadorNome}
-                      </td>
-
-                      {/* Veículo & Placa */}
-                      <td className="py-1.5 px-3">
-                        <div className="flex items-center gap-1.5">
-                          <Bike className="w-3.5 h-3.5 text-blue-500 shrink-0" />
-                          <div>
-                            <span className="font-semibold text-slate-900 dark:text-white text-xs block">{t.veiculoModelo}</span>
-                            <span className="font-mono text-[10px] text-slate-500 dark:text-slate-400">
-                              {t.veiculoPlaca}
-                            </span>
-                          </div>
-                        </div>
-                      </td>
-
-                      {/* Odômetro */}
-                      <td className="py-1.5 px-3 text-center font-mono text-xs">
-                        <div>
-                          <span className="text-slate-500">Inicial:</span> {t.kmInicial} km
-                        </div>
-                        {t.kmFinal !== undefined ? (
-                          <div className="font-bold text-emerald-600 dark:text-emerald-400 text-[11px]">
-                            <span className="text-slate-500 font-normal">Final:</span> {t.kmFinal} km ({t.kmRodados} km)
-                          </div>
-                        ) : (
-                          <div className="text-amber-600 dark:text-amber-400 text-[10px]">Em aberto</div>
-                        )}
-                      </td>
-
-                      {/* Troco Inicial */}
-                      <td className="py-1.5 px-3 text-right font-bold text-slate-900 dark:text-white">
-                        {formatarMoeda(t.trocoInicial)}
-                      </td>
-
-                      {/* Prestação e Diferença */}
-                      <td className="py-1.5 px-3 text-right font-mono text-xs">
-                        {t.status === 'FECHADO' ? (
-                          <div>
-                            <span className="text-slate-700 dark:text-slate-300 font-medium block">
-                              {formatarMoeda(t.totalDinheiroInformado || 0)}
-                            </span>
-                            {t.diferencaDinheiro !== undefined && (
-                              <span
-                                className={`font-bold text-[10px] ${
-                                  t.diferencaDinheiro === 0
-                                    ? 'text-emerald-600 dark:text-emerald-400'
-                                    : t.diferencaDinheiro > 0
-                                    ? 'text-blue-600 dark:text-blue-400'
-                                    : 'text-rose-600 dark:text-rose-400'
-                                }`}
-                              >
-                                {t.diferencaDinheiro === 0
-                                  ? 'Exato'
-                                  : t.diferencaDinheiro > 0
-                                  ? `+${formatarMoeda(t.diferencaDinheiro)}`
-                                  : formatarMoeda(t.diferencaDinheiro)}
-                              </span>
-                            )}
-                          </div>
-                        ) : onIrParaAcerto ? (
-                          <button
-                            type="button"
-                            onClick={onIrParaAcerto}
-                            className="px-2 py-1 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white font-bold text-[10px] transition-colors cursor-pointer font-sans"
-                          >
-                            Fechar Turno / Caixa ➔
-                          </button>
-                        ) : (
-                          <span className="text-slate-400 italic text-xs">Aberto</span>
-                        )}
-                      </td>
-
-                      {/* Observações */}
-                      <td className="py-1.5 px-3 text-center">
-                        {t.observacoes ? (
-                          <span className="text-slate-600 dark:text-slate-300 text-xs italic block truncate max-w-xs" title={t.observacoes}>
-                            {t.observacoes}
-                          </span>
-                        ) : (
-                          <span className="text-slate-400 text-xs">—</span>
-                        )}
-                      </td>
-                    </tr>
-                  );
-                })}
-              </tbody>
-            </table>
-          </div>
-        )}
-
-        <div className="py-2 px-3.5 border-t border-slate-200 dark:border-slate-800 bg-slate-50/50 dark:bg-slate-800/40 flex flex-col sm:flex-row items-center justify-between text-xs text-slate-500 dark:text-slate-400 gap-2">
-          <span>
-            Mostrando <strong>{turnosFiltrados.length}</strong> de <strong>{turnos.length}</strong> jornadas registradas
-          </span>
-        </div>
+        <DataTable
+          rows={turnosFiltrados}
+          rowKey={(t) => t.id}
+          exportFilename="historico-jornadas"
+          emptyMessage="Nenhuma jornada encontrada."
+          className="border-0 rounded-none shadow-none"
+          columns={[
+            {
+              key: 'statusData',
+              label: 'Status / Data',
+              type: 'date',
+              getter: (t) => t.dataHoraAbertura,
+              render: (t) => (
+                <div className="inline-flex items-center gap-1.5">
+                  {t.status === 'EM_ANDAMENTO' ? (
+                    <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded-full text-[10px] font-bold bg-emerald-100 text-emerald-800 dark:bg-emerald-950 dark:text-emerald-300">
+                      <span className="w-1.5 h-1.5 rounded-full bg-emerald-500 animate-pulse" />
+                      ABERTO
+                    </span>
+                  ) : (
+                    <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded-full text-[10px] font-bold bg-slate-100 text-slate-700 dark:bg-slate-800 dark:text-slate-300">
+                      <CheckCircle2 className="w-3 h-3 text-emerald-500" />
+                      FECHADO
+                    </span>
+                  )}
+                  <span className="text-[11px] text-slate-500 dark:text-slate-400 font-mono tabular-nums">
+                    {formatarDataHora(t.dataHoraAbertura)}
+                  </span>
+                </div>
+              ),
+            },
+            {
+              key: 'entregador',
+              label: 'Entregador',
+              getter: (t) => t.entregadorNome,
+              tdClassName: 'font-bold text-slate-900 dark:text-white',
+              render: (t) => t.entregadorNome,
+            },
+            {
+              key: 'veiculo',
+              label: 'Veículo & Placa',
+              getter: (t) => `${t.veiculoModelo} ${t.veiculoPlaca}`,
+              render: (t) => (
+                <span className="inline-flex items-center gap-1.5 font-semibold text-slate-900 dark:text-white text-xs">
+                  <Bike className="w-3.5 h-3.5 text-blue-500 shrink-0" />
+                  <span className="truncate max-w-[140px]">{t.veiculoModelo}</span>
+                  <span className="font-mono text-[10px] text-slate-500 dark:text-slate-400">
+                    ({t.veiculoPlaca})
+                  </span>
+                </span>
+              ),
+            },
+            {
+              key: 'odometro',
+              label: 'Odômetro (KM)',
+              type: 'number',
+              align: 'center',
+              getter: (t) => Number(t.kmRodados ?? t.kmInicial ?? 0),
+              tdClassName: 'font-mono text-xs',
+              render: (t) =>
+                t.kmFinal !== undefined ? (
+                  <span title={`Inicial: ${t.kmInicial} km • Final: ${t.kmFinal} km`} className="font-bold text-emerald-600 dark:text-emerald-400">
+                    {t.kmRodados} km
+                  </span>
+                ) : (
+                  <span title={`Inicial: ${t.kmInicial} km`} className="text-slate-500">
+                    {t.kmInicial} km (aberto)
+                  </span>
+                ),
+            },
+            {
+              key: 'trocoInicial',
+              label: 'Troco Inicial',
+              type: 'currency',
+              align: 'right',
+              getter: (t) => Number(t.trocoInicial) || 0,
+              tdClassName: 'font-bold text-slate-900 dark:text-white',
+              render: (t) => formatarMoeda(t.trocoInicial),
+            },
+            {
+              key: 'prestacao',
+              label: 'Prestação / Diferença',
+              type: 'currency',
+              align: 'right',
+              getter: (t) => (t.status === 'FECHADO' ? Number(t.totalDinheiroInformado || 0) : null),
+              tdClassName: 'font-mono text-xs',
+              render: (t) =>
+                t.status === 'FECHADO' ? (
+                  <span
+                    title={
+                      t.diferencaDinheiro !== undefined
+                        ? `Diferença: ${t.diferencaDinheiro === 0 ? 'Exato' : formatarMoeda(t.diferencaDinheiro)}`
+                        : undefined
+                    }
+                    className="inline-flex items-center gap-1.5"
+                  >
+                    <span className="text-slate-700 dark:text-slate-300 font-medium">
+                      {formatarMoeda(t.totalDinheiroInformado || 0)}
+                    </span>
+                    {t.diferencaDinheiro !== undefined && (
+                      <span
+                        className={`font-bold text-[10px] ${
+                          t.diferencaDinheiro === 0
+                            ? 'text-emerald-600 dark:text-emerald-400'
+                            : t.diferencaDinheiro > 0
+                            ? 'text-blue-600 dark:text-blue-400'
+                            : 'text-rose-600 dark:text-rose-400'
+                        }`}
+                      >
+                        ({t.diferencaDinheiro === 0 ? 'Exato' : t.diferencaDinheiro > 0 ? `+${formatarMoeda(t.diferencaDinheiro)}` : formatarMoeda(t.diferencaDinheiro)})
+                      </span>
+                    )}
+                  </span>
+                ) : onIrParaAcerto ? (
+                  <button
+                    type="button"
+                    onClick={onIrParaAcerto}
+                    className="px-2 py-0.5 rounded bg-emerald-600 hover:bg-emerald-500 text-white font-bold text-[10px] transition-colors cursor-pointer font-sans"
+                  >
+                    Fechar Turno
+                  </button>
+                ) : (
+                  <span className="text-slate-400 italic text-xs">Aberto</span>
+                ),
+            },
+            {
+              key: 'observacoes',
+              label: 'Observações',
+              align: 'center',
+              getter: (t) => t.observacoes || '',
+              render: (t) =>
+                t.observacoes ? (
+                  <span className="text-slate-600 dark:text-slate-300 text-xs italic block truncate max-w-xs" title={t.observacoes}>
+                    {t.observacoes}
+                  </span>
+                ) : (
+                  <span className="text-slate-400 text-xs">—</span>
+                ),
+            },
+          ] as DataTableColumn<TurnoEntregador>[]}
+        />
       </div>
     </div>
   );

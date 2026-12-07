@@ -60,9 +60,12 @@ if (typeof window !== 'undefined' && window.fetch) {
 
       const response = await originalFetch(input, modifiedInit);
 
-      if (response.status === 401 && !url.includes('/api/auth/login') && !avisouSessaoExpirada) {
-        avisouSessaoExpirada = true;
-        console.warn('[Auth] Sessão não autorizada. Entre novamente.');
+      if (response.status === 401 && !url.includes('/api/auth/login') && !url.includes('/api/usuarios/login-pin')) {
+        if (!avisouSessaoExpirada) {
+          avisouSessaoExpirada = true;
+          console.warn('[Auth] Sessão não autorizada. Entre novamente.');
+        }
+        window.dispatchEvent(new CustomEvent('auth-unauthorized'));
       }
 
       return response;

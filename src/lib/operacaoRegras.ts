@@ -707,3 +707,69 @@ export function motivoLimiteVenda(input: {
   }
   return null;
 }
+
+export interface RegrasOperacaoSistema {
+  aberturaCaixaBalcaoNoPdv: 'OPCIONAL' | 'AVISAR' | 'EXIGIR';
+  turnoEntregadorNoPdvDelivery: 'LIVRE' | 'AVISAR_CONFIRMAR' | 'BLOQUEAR';
+  fechamentoTurnoComEmRota: 'BLOQUEAR' | 'PERMITIR_COM_CONFIRMACAO';
+  alertarTurnosAbertosNoFechamentoBalcao: boolean;
+  conferenciaCegaNoFechamento: boolean;
+  exigirJustificativaDivergencia: boolean;
+  permitirBaixaEntregaNoHub: boolean;
+  permitirDespachoDiretoNoPdv: boolean;
+  exigirComprovanteEntrega: boolean;
+  exigirCascoOuValeNaRecarga: boolean;
+  modalidadePadraoPdv: 'ENTREGA' | 'BALCAO';
+  impressaoAutomaticaPdv: boolean;
+  exigirTelefoneCliente: boolean;
+  exigirEnderecoDelivery: boolean;
+  gerarCodigoProdutoAutomatico: boolean;
+  permitirIniciarOpSemInsumo: 'PERMITIR_COM_AVISO' | 'BLOQUEAR';
+  baixarInsumosAoConcluirOp: boolean;
+  gerarOpAutomaticaSemEstoque: boolean;
+  modoQtdOpAutomatica: 'FALTANTE_PEDIDO' | 'TOTAL_PEDIDO' | 'LOTE_MINIMO' | 'CONSUMO_MEDIO';
+  loteMinimoOpAutomatica: number;
+  diasHistoricoConsumoOp: number;
+  diasCoberturaConsumoOp: number;
+}
+
+export function regrasOperacaoDaEmpresa(empresa?: Pick<Empresa, 'configuracoes'> | null): RegrasOperacaoSistema {
+  const c = empresa?.configuracoes;
+  return {
+    aberturaCaixaBalcaoNoPdv:
+      c?.aberturaCaixaBalcaoNoPdv === 'AVISAR' || c?.aberturaCaixaBalcaoNoPdv === 'EXIGIR'
+        ? c.aberturaCaixaBalcaoNoPdv
+        : 'OPCIONAL',
+    turnoEntregadorNoPdvDelivery:
+      c?.turnoEntregadorNoPdvDelivery === 'LIVRE' || c?.turnoEntregadorNoPdvDelivery === 'BLOQUEAR'
+        ? c.turnoEntregadorNoPdvDelivery
+        : 'AVISAR_CONFIRMAR',
+    fechamentoTurnoComEmRota:
+      c?.fechamentoTurnoComEmRota === 'PERMITIR_COM_CONFIRMACAO' ? 'PERMITIR_COM_CONFIRMACAO' : 'BLOQUEAR',
+    alertarTurnosAbertosNoFechamentoBalcao: c?.alertarTurnosAbertosNoFechamentoBalcao !== false,
+    conferenciaCegaNoFechamento: c?.conferenciaCegaNoFechamento !== false,
+    exigirJustificativaDivergencia: c?.exigirJustificativaDivergencia !== false,
+    permitirBaixaEntregaNoHub: c?.permitirBaixaEntregaNoHub !== false,
+    permitirDespachoDiretoNoPdv: c?.permitirDespachoDiretoNoPdv !== false,
+    exigirComprovanteEntrega: c?.exigirComprovanteEntrega === true,
+    exigirCascoOuValeNaRecarga: c?.exigirCascoOuValeNaRecarga === true,
+    modalidadePadraoPdv: c?.modalidadePadraoPdv === 'BALCAO' ? 'BALCAO' : 'ENTREGA',
+    impressaoAutomaticaPdv: c?.impressaoAutomaticaPdv === true,
+    exigirTelefoneCliente: c?.exigirTelefoneCliente !== false,
+    exigirEnderecoDelivery: c?.exigirEnderecoDelivery !== false,
+    gerarCodigoProdutoAutomatico: c?.gerarCodigoProdutoAutomatico !== false,
+    permitirIniciarOpSemInsumo:
+      c?.permitirIniciarOpSemInsumo === 'BLOQUEAR' ? 'BLOQUEAR' : 'PERMITIR_COM_AVISO',
+    baixarInsumosAoConcluirOp: c?.baixarInsumosAoConcluirOp !== false,
+    gerarOpAutomaticaSemEstoque: c?.gerarOpAutomaticaSemEstoque !== false,
+    modoQtdOpAutomatica:
+      c?.modoQtdOpAutomatica === 'TOTAL_PEDIDO' ||
+      c?.modoQtdOpAutomatica === 'LOTE_MINIMO' ||
+      c?.modoQtdOpAutomatica === 'CONSUMO_MEDIO'
+        ? c.modoQtdOpAutomatica
+        : 'FALTANTE_PEDIDO',
+    loteMinimoOpAutomatica: Math.max(1, Number(c?.loteMinimoOpAutomatica) || 1),
+    diasHistoricoConsumoOp: Math.max(1, Math.round(Number(c?.diasHistoricoConsumoOp) || 30)),
+    diasCoberturaConsumoOp: Math.max(1, Math.round(Number(c?.diasCoberturaConsumoOp) || 3)),
+  };
+}

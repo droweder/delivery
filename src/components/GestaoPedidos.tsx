@@ -27,10 +27,12 @@ import {
   StatusPedido,
   Usuario,
 } from '../types';
+import { nomeItemComCodigo } from '../lib/produto';
 import { ModalEditarPedido } from './ModalEditarPedido';
 import { TopBarTabs } from './TopBarPortal';
 import { SegmentedTabs, TabItem } from './SegmentedTabs';
 import { useFeedback } from './FeedbackSystem';
+import { DataTable, DataTableColumn, RowActionItem, RowActionMenu } from './DataTable';
 
 interface Props {
   pedidos: Pedido[];
@@ -238,6 +240,145 @@ export const GestaoPedidos: React.FC<Props> = ({
     }
   };
 
+  const pedidoColumns: DataTableColumn<Pedido>[] = [
+    {
+      key: 'codigo',
+      label: 'Pedido',
+      getter: (p) => p.codigo,
+      tdClassName: 'font-black text-slate-900 dark:text-slate-100',
+      render: (pedido) => (
+        <span title={pedido.origemCanal === 'CATALOGO_WEB' ? 'Catálogo Web' : pedido.origemCanal === 'RECORRENCIA' ? 'Recorrência' : 'PDV'}>
+          {pedido.codigo}
+        </span>
+      ),
+    },
+    {
+      key: 'data',
+      label: 'Data',
+      type: 'date',
+      getter: (p) => p.criadoEm,
+      tdClassName: 'font-semibold text-slate-800 dark:text-slate-200',
+      render: (pedido) =>
+        new Date(pedido.criadoEm).toLocaleString('pt-BR', {
+          day: '2-digit',
+          month: '2-digit',
+          year: 'numeric',
+          hour: '2-digit',
+          minute: '2-digit',
+        }),
+    },
+    {
+      key: 'cliente',
+      label: 'Cliente',
+      getter: (p) => p.cliente?.nome || '',
+      tdClassName: 'font-bold text-slate-900 dark:text-slate-100 max-w-[160px] truncate',
+      render: (pedido) => <span title={pedido.cliente?.nome}>{pedido.cliente?.nome}</span>,
+    },
+    {
+      key: 'bairro',
+      label: 'Bairro',
+      getter: (p) => p.cliente?.bairroNome || '',
+      tdClassName: 'text-slate-700 dark:text-slate-300 max-w-[120px] truncate',
+      render: (pedido) => pedido.cliente?.bairroNome || '—',
+    },
+    {
+      key: 'itens',
+      label: 'Itens',
+      getter: (p) =>
+        p.itens.map((item) => `${item.quantidade}x ${nomeItemComCodigo(item, produtos)}`).join(', '),
+      tdClassName: 'max-w-[200px]',
+      render: (pedido) => {
+        const texto = pedido.itens.map((item) => `${item.quantidade}x ${nomeItemComCodigo(item, produtos)}`).join(', ');
+        return (
+          <div className="truncate max-w-[200px]" title={texto}>
+            {texto}
+          </div>
+        );
+      },
+    },
+    {
+      key: 'status',
+      label: 'Status',
+      getter: (p) => p.status.replace(/_/g, ' '),
+      tdClassName: 'font-black text-[10px] uppercase',
+      render: (pedido) => pedido.status.replace(/_/g, ' '),
+    },
+    {
+      key: 'entregador',
+      label: 'Entregador',
+      getter: (p) => p.entregadorNome || 'Sem entregador',
+      render: (pedido) =>
+        pedido.entregadorNome ? (
+          <span className="inline-flex items-center gap-1 font-bold text-slate-800 dark:text-slate-200">
+            <Truck className="w-3 h-3 text-blue-600 dark:text-blue-400" />
+            {pedido.entregadorNome.split('(')[0]}
+          </span>
+        ) : (
+          <span className="text-slate-400">Não atribuído</span>
+        ),
+    },
+    {
+      key: 'total',
+      label: 'Total',
+      type: 'currency',
+      align: 'right',
+      getter: (p) => Number(p.total ?? (p as any).valorTotal) || 0,
+      tdClassName: 'font-black',
+      render: (pedido) => `R$ ${pedido.total.toFixed(2)}`,
+    },
+    {
+      key: 'acoes',
+      label: 'Ações',
+      align: 'right',
+      filterable: false,
+      exportable: false,
+      render: (pedido) => {
+        const items: RowActionItem[] = [
+          {
+            label: 'Timeline de Eventos',
+            icon: <History className="w-3.5 h-3.5" />,
+            onClick: () => abrirTimeline(pedido),
+          },
+        ];
+        if (pedido.rastreioToken) {
+          items.push({
+            label: 'Copiar Link Rastreio',
+            icon: <Link2 className="w-3.5 h-3.5" />,
+            variant: 'success',
+            onClick: () => copiarLinkRastreio(pedido),
+          });
+        }
+        if (podeEditarPedidos) {
+          items.push({
+            label: 'Editar Pedido',
+            icon: <Edit3 className="w-3.5 h-3.5" />,
+            onClick: () => setPedidoEdicao(pedido),
+          });
+        }
+        if (podeExcluirPedidos) {
+          items.push({
+            label: 'Excluir Pedido',
+            icon: <Trash2 className="w-3.5 h-3.5" />,
+            variant: 'danger',
+            onClick: () => excluirPedido(pedido),
+          });
+        }
+        return (
+          <RowActionMenu
+            primary={{
+              label: 'Comanda',
+              icon: <Printer className="w-3 h-3" />,
+              onClick: () => onVisualizarComanda(pedido),
+              className:
+                'inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-slate-100 dark:bg-slate-800 hover:bg-slate-200 dark:hover:bg-slate-700 text-slate-700 dark:text-slate-200 border border-slate-200 dark:border-slate-700 text-[10px] font-bold cursor-pointer transition-colors',
+            }}
+            items={items}
+          />
+        );
+      },
+    },
+  ];
+
   return (
     <div className="space-y-3 animate-fade-in">
       <TopBarTabs>
@@ -282,148 +423,13 @@ export const GestaoPedidos: React.FC<Props> = ({
         </select>
       </div>
 
-      <div className="overflow-x-auto border border-slate-300 rounded-2xl bg-[#eaecf0]">
-        <table className="w-full text-left text-xs border-collapse">
-          <thead className="bg-slate-900 text-white">
-            <tr>
-              <th className="py-2 px-3">Pedido</th>
-              <th className="py-2 px-3">Data</th>
-              <th className="py-2 px-3">Cliente</th>
-              <th className="py-2 px-3">Itens</th>
-              <th className="py-2 px-3">Status</th>
-              <th className="py-2 px-3">Entregador</th>
-              <th className="py-2 px-3 text-right">Total</th>
-              <th className="py-2 px-3 text-center">Ações</th>
-            </tr>
-          </thead>
-          <tbody className="divide-y divide-slate-200">
-            {lista.length === 0 ? (
-              <tr>
-                <td colSpan={8} className="py-8 text-center text-slate-500">
-                  Nenhum pedido neste filtro.
-                </td>
-              </tr>
-            ) : (
-              lista.map((pedido) => (
-                <tr key={pedido.id} className="hover:bg-white/70">
-                  <td className="py-2 px-3 whitespace-nowrap">
-                    <div className="font-black text-slate-900">{pedido.codigo}</div>
-                    <div className="flex flex-wrap gap-1 mt-0.5">
-                      {pedido.origemCanal && pedido.origemCanal !== 'PDV' && (
-                        <span className="px-1.5 py-0.2 rounded text-[9px] font-black bg-indigo-100 text-indigo-800">
-                          {pedido.origemCanal === 'CATALOGO_WEB' ? 'CATÁLOGO WEB' : 'RECORRÊNCIA'}
-                        </span>
-                      )}
-                      {pedido.pixStatus && (
-                        <span
-                          className={`px-1.5 py-0.2 rounded text-[9px] font-black ${
-                            pedido.pixStatus === 'PAGO'
-                              ? 'bg-emerald-100 text-emerald-800'
-                              : 'bg-amber-100 text-amber-800'
-                          }`}
-                        >
-                          PIX {pedido.pixStatus}
-                        </span>
-                      )}
-                    </div>
-                  </td>
-                  <td className="py-2 px-3 whitespace-nowrap">
-                    <div className="font-semibold text-slate-800">
-                      {new Date(pedido.criadoEm).toLocaleString('pt-BR', { day: '2-digit', month: '2-digit', year: 'numeric', hour: '2-digit', minute: '2-digit' })}
-                    </div>
-                    {pedido.dataHoraEntregaAgendada && (
-                      <div className="text-[10px] text-blue-700 font-bold">
-                        Agenda {new Date(pedido.dataHoraEntregaAgendada).toLocaleString('pt-BR', { day: '2-digit', month: '2-digit', hour: '2-digit', minute: '2-digit' })}
-                      </div>
-                    )}
-                    {pedido.entregueEm && (
-                      <div className="text-[10px] text-emerald-700">
-                        Entregue {new Date(pedido.entregueEm).toLocaleString('pt-BR', { day: '2-digit', month: '2-digit', hour: '2-digit', minute: '2-digit' })}
-                      </div>
-                    )}
-                  </td>
-                  <td className="py-2 px-3">
-                    <div className="font-bold text-slate-900">{pedido.cliente?.nome}</div>
-                    <div className="text-[11px] text-slate-600 truncate max-w-[220px]">
-                      {pedido.cliente?.bairroNome} · {pedido.cliente?.telefone}
-                    </div>
-                  </td>
-                  <td className="py-2 px-3 max-w-[240px]">
-                    <div className="line-clamp-2">{pedido.itens.map((item) => `${item.quantidade}x ${item.nomeProduto}`).join(', ')}</div>
-                    {pedido.itens.some((item) => item.vasilhamesRecolhidosEsperados > 0) && (
-                      <span className="inline-flex items-center gap-1 text-[10px] text-amber-700 font-bold">
-                        <Layers className="w-3 h-3" /> Recolher embalagem
-                      </span>
-                    )}
-                  </td>
-                  <td className="py-2 px-3 font-black text-[10px] uppercase">{pedido.status.replace(/_/g, ' ')}</td>
-                  <td className="py-2 px-3">
-                    {pedido.entregadorNome ? (
-                      <span className="inline-flex items-center gap-1 font-bold text-slate-800">
-                        <Truck className="w-3 h-3 text-blue-600" />
-                        {pedido.entregadorNome.split('(')[0]}
-                      </span>
-                    ) : (
-                      <span className="text-slate-400">Não atribuído</span>
-                    )}
-                  </td>
-                  <td className="py-2 px-3 text-right font-black">R$ {pedido.total.toFixed(2)}</td>
-                  <td className="py-2 px-3">
-                    <div className="flex items-center justify-center gap-1">
-                      <button
-                        type="button"
-                        title="Timeline de Eventos"
-                        onClick={() => abrirTimeline(pedido)}
-                        className="p-1.5 rounded-md bg-indigo-50 text-indigo-700 border border-indigo-200 hover:bg-indigo-100 cursor-pointer"
-                      >
-                        <History className="w-3.5 h-3.5" />
-                      </button>
-                      {pedido.rastreioToken && (
-                        <button
-                          type="button"
-                          title="Copiar Link de Rastreio Público"
-                          onClick={() => copiarLinkRastreio(pedido)}
-                          className="p-1.5 rounded-md bg-emerald-50 text-emerald-700 border border-emerald-200 hover:bg-emerald-100 cursor-pointer"
-                        >
-                          <Link2 className="w-3.5 h-3.5" />
-                        </button>
-                      )}
-                      {podeEditarPedidos && (
-                        <button
-                          type="button"
-                          title="Editar"
-                          onClick={() => setPedidoEdicao(pedido)}
-                          className="p-1.5 rounded-md bg-blue-50 text-blue-700 border border-blue-200 hover:bg-blue-100 cursor-pointer"
-                        >
-                          <Edit3 className="w-3.5 h-3.5" />
-                        </button>
-                      )}
-                      <button
-                        type="button"
-                        title="Comanda"
-                        onClick={() => onVisualizarComanda(pedido)}
-                        className="p-1.5 rounded-md bg-slate-100 text-slate-700 border border-slate-200 hover:bg-slate-200 cursor-pointer"
-                      >
-                        <Printer className="w-3.5 h-3.5" />
-                      </button>
-                      {podeExcluirPedidos && (
-                        <button
-                          type="button"
-                          title="Excluir"
-                          onClick={() => excluirPedido(pedido)}
-                          className="p-1.5 rounded-md bg-rose-50 text-rose-600 border border-rose-200 hover:bg-rose-100 cursor-pointer"
-                        >
-                          <Trash2 className="w-3.5 h-3.5" />
-                        </button>
-                      )}
-                    </div>
-                  </td>
-                </tr>
-              ))
-            )}
-          </tbody>
-        </table>
-      </div>
+      <DataTable
+        rows={lista}
+        columns={pedidoColumns}
+        rowKey={(p) => p.id}
+        exportFilename="pedidos"
+        emptyMessage="Nenhum pedido neste filtro."
+      />
 
       {/* Modal de Timeline de Eventos & Rastreio */}
       {pedidoTimeline && (

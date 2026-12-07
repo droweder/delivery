@@ -7,6 +7,9 @@ import {
   FrotaManutencao,
 } from '../types';
 import { consultarFipeMarcas, MarcaFipe } from '../services/consultaApi';
+import { ExcelFilterBadgeBar, ExcelTh } from './ExcelColumnFilter';
+import { DataTableFooter, RowActionMenu, TABLE_TD_CLASS, TABLE_TH_CLASS, TABLE_THEAD_CLASS, TABLE_TR_CLASS, TableEmptyRow } from './DataTable';
+import { useExcelGrid } from '../lib/excelGrid';
 import { formatarDataHora, formatarMoeda } from '../lib/thermalPrinter';
 import {
   Car,
@@ -472,6 +475,49 @@ export const GestaoVeiculos: React.FC<Props> = ({
     (m) => filtroVeiculoExtra === 'TODOS' || m.veiculoId === filtroVeiculoExtra
   );
 
+  const excelVeiculos = useExcelGrid(
+    veiculosFiltrados,
+    {
+      modelo: (v) => v.modelo,
+      placa: (v) => v.placa,
+      status: (v) => v.status,
+      kmAtual: (v) => Number(v.kmAtual || 0),
+      kmRevisao: (v) => Number(v.kmUltimaRevisao || 0),
+      situacaoRevisao: (v) => {
+        const r = avaliarRevisaoVeiculo(v);
+        return r.vencida ? 'Vencida' : r.alertaProximo ? 'Próxima' : 'Em dia';
+      },
+    },
+    { columnTypes: { kmAtual: 'number', kmRevisao: 'number' }, defaultPageSize: 25 }
+  );
+
+  const excelAbastecimentos = useExcelGrid(
+    abastecimentosFiltrados,
+    {
+      data: (a) => a.dataAbastecimento,
+      placa: (a) => a.veiculoPlaca,
+      posto: (a) => `${a.posto || 'Posto não informado'}${a.entregadorNome ? ` • ${a.entregadorNome}` : ''}`,
+      odometro: (a) => Number(a.kmOdometro) || 0,
+      litros: (a) => Number(a.litros) || 0,
+      consumo: (a) => (a.consumoKml ? Number(a.consumoKml.toFixed(2)) : null),
+      valor: (a) => Number(a.valorTotal) || 0,
+    },
+    { columnTypes: { data: 'date', odometro: 'number', litros: 'number', consumo: 'number', valor: 'currency' }, defaultPageSize: 25 }
+  );
+
+  const excelManutencoes = useExcelGrid(
+    manutencoesFiltradas,
+    {
+      data: (m) => m.dataManutencao,
+      placa: (m) => m.veiculoPlaca,
+      tipo: (m) => `${m.tipo} - ${m.descricao}`,
+      odometro: (m) => Number(m.kmOdometro) || 0,
+      status: (m) => m.status,
+      valor: (m) => Number(m.valorTotal) || 0,
+    },
+    { columnTypes: { data: 'date', odometro: 'number', valor: 'currency' }, defaultPageSize: 25 }
+  );
+
   const getTipoIcon = (t: TipoVeiculo) => {
     switch (t) {
       case 'MOTO':
@@ -673,123 +719,107 @@ export const GestaoVeiculos: React.FC<Props> = ({
             </div>
           ) : (
             <div className="bg-[#eaecf0] dark:bg-slate-900/90 rounded-2xl border border-slate-300 dark:border-slate-800 shadow-xs overflow-hidden">
+              <div className="p-2 empty:hidden">
+                <ExcelFilterBadgeBar grid={excelVeiculos} />
+              </div>
               <div className="overflow-x-auto">
                 <table className="w-full text-left border-collapse text-xs">
-                  <thead>
-                    <tr className="border-b border-slate-200 dark:border-slate-800 bg-slate-50/80 dark:bg-slate-800/60 text-[11px] font-bold uppercase tracking-wider text-slate-500 dark:text-slate-400 select-none">
-                      <th className="py-2 px-3">Veículo / Modelo</th>
-                      <th className="py-2 px-3">Placa</th>
-                      <th className="py-2 px-3">Tipo</th>
-                      <th className="py-2 px-3 text-center">Status</th>
-                      <th className="py-2 px-3 text-right">Odômetro Atual</th>
-                      <th className="py-2 px-3 text-right">Revisão</th>
-                      <th className="py-2 px-3">Ano / Cor</th>
-                      <th className="py-2 px-3">Cadastro</th>
-                      <th className="py-2 px-3 text-right">Ações</th>
+                  <thead className={TABLE_THEAD_CLASS}>
+                    <tr>
+                      <ExcelTh label="Veículo" colKey="modelo" grid={excelVeiculos} />
+                      <ExcelTh label="Placa" colKey="placa" grid={excelVeiculos} />
+                      <ExcelTh label="Status" colKey="status" grid={excelVeiculos} align="center" />
+                      <ExcelTh label="Odômetro" colKey="kmAtual" grid={excelVeiculos} align="right" />
+                      <ExcelTh label="Última Revisão" colKey="kmRevisao" grid={excelVeiculos} align="right" />
+                      <ExcelTh label="Situação Revisão" colKey="situacaoRevisao" grid={excelVeiculos} />
+                      <th scope="col" className={`${TABLE_TH_CLASS} text-right`}>Ações</th>
                     </tr>
                   </thead>
                   <tbody className="divide-y divide-slate-100 dark:divide-slate-800/80 font-medium">
-                    {veiculosFiltrados.map((v) => {
+                    {excelVeiculos.pagedRows.length === 0 ? (
+                      <TableEmptyRow
+                        colSpan={7}
+                        hasActiveFilters={excelVeiculos.hasActiveFilters}
+                        onClearFilters={excelVeiculos.clearAllFilters}
+                        emptyMessage="Nenhum veículo encontrado."
+                      />
+                    ) : excelVeiculos.pagedRows.map((v) => {
                       const rev = avaliarRevisaoVeiculo(v);
                       return (
                         <tr
                           key={v.id}
-                          className="hover:bg-blue-50/40 dark:hover:bg-slate-800/40 transition-colors group"
+                          className={`${TABLE_TR_CLASS} group`}
                         >
-                          <td className="py-1.5 px-3">
-                            <div className="flex items-center gap-2">
-                              <div className="p-1.5 bg-slate-100 dark:bg-slate-800 rounded-lg text-slate-600 dark:text-slate-300 shrink-0">
+                          <td className={TABLE_TD_CLASS}>
+                            <div className="flex items-center gap-1.5">
+                              <span className="text-slate-500 dark:text-slate-400 shrink-0">
                                 {getTipoIcon(v.tipo)}
-                              </div>
-                              <div>
-                                <span className="font-bold text-slate-900 dark:text-white text-xs block">
-                                  {v.modelo}
-                                </span>
-                                {v.observacoes && (
-                                  <span className="text-[10px] text-slate-400 italic block truncate max-w-xs">
-                                    {v.observacoes}
-                                  </span>
-                                )}
-                              </div>
+                              </span>
+                              <span className="font-bold text-slate-900 dark:text-white text-xs truncate max-w-[180px]" title={`${v.modelo}${v.ano ? ` (${v.ano})` : ''}`}>
+                                {v.modelo}
+                              </span>
                             </div>
                           </td>
-                          <td className="py-1.5 px-3">
-                            <span className="font-mono text-xs font-bold text-slate-700 dark:text-slate-200 bg-slate-100 dark:bg-slate-800 px-2 py-0.5 rounded border border-slate-300 dark:border-slate-700">
+                          <td className={TABLE_TD_CLASS}>
+                            <span className="font-mono text-[11px] font-bold text-slate-700 dark:text-slate-200 bg-slate-100 dark:bg-slate-800 px-1.5 py-0.5 rounded border border-slate-300 dark:border-slate-700">
                               {v.placa}
                             </span>
                           </td>
-                          <td className="py-1.5 px-3">
-                            <span className="text-slate-600 dark:text-slate-300 font-semibold">
-                              {v.tipo}
-                            </span>
-                          </td>
-                          <td className="py-1.5 px-3 text-center">{getStatusBadge(v.status)}</td>
-                          <td className="py-1.5 px-3 text-right">
+                          <td className={`${TABLE_TD_CLASS} text-center`}>{getStatusBadge(v.status)}</td>
+                          <td className={`${TABLE_TD_CLASS} text-right tabular-nums`}>
                             <span className="font-black text-slate-900 dark:text-white text-xs">
                               {Number(v.kmAtual || 0).toLocaleString('pt-BR')} km
                             </span>
                           </td>
-                          <td className="py-1.5 px-3 text-right">
-                            <div className="flex flex-col items-end gap-0.5">
-                              <span className="text-slate-600 dark:text-slate-300 text-xs">
-                                {v.kmUltimaRevisao !== undefined
-                                  ? `${v.kmUltimaRevisao.toLocaleString('pt-BR')} km`
-                                  : '0 km'}
-                              </span>
-                              {rev.vencida ? (
-                                <span className="px-1.5 py-0.5 rounded bg-rose-100 text-rose-800 font-black text-[9px]">
-                                  ⚠️ Vencida (+{rev.kmDesdeRevisao.toLocaleString('pt-BR')} km)
-                                </span>
-                              ) : rev.alertaProximo ? (
-                                <span className="px-1.5 py-0.5 rounded bg-amber-100 text-amber-800 font-bold text-[9px]">
-                                  Revisão próxima ({rev.kmDesdeRevisao.toLocaleString('pt-BR')}/{rev.intervalo.toLocaleString('pt-BR')})
-                                </span>
-                              ) : (
-                                <span className="text-[10px] text-emerald-600 font-semibold">
-                                  Em dia
-                                </span>
-                              )}
-                            </div>
-                          </td>
-                          <td className="py-1.5 px-3">
+                          <td className={`${TABLE_TD_CLASS} text-right tabular-nums`}>
                             <span className="text-slate-600 dark:text-slate-300 text-xs">
-                              {v.ano || 'N/I'} • {v.cor || 'N/I'}
+                              {v.kmUltimaRevisao !== undefined
+                                ? `${v.kmUltimaRevisao.toLocaleString('pt-BR')} km`
+                                : '0 km'}
                             </span>
                           </td>
-                          <td className="py-1.5 px-3 whitespace-nowrap text-slate-600 dark:text-slate-300">
-                            {formatarDataHora(v.criadoEm)}
+                          <td className={TABLE_TD_CLASS}>
+                            {rev.vencida ? (
+                              <span className="px-1.5 py-0.5 rounded bg-rose-100 text-rose-800 font-black text-[10px]">
+                                Vencida (+{rev.kmDesdeRevisao.toLocaleString('pt-BR')} km)
+                              </span>
+                            ) : rev.alertaProximo ? (
+                              <span className="px-1.5 py-0.5 rounded bg-amber-100 text-amber-800 font-bold text-[10px]">
+                                Próxima ({rev.kmDesdeRevisao.toLocaleString('pt-BR')}/{rev.intervalo.toLocaleString('pt-BR')})
+                              </span>
+                            ) : (
+                              <span className="text-[10px] text-emerald-600 font-semibold">
+                                Em dia
+                              </span>
+                            )}
                           </td>
-                          <td className="py-1.5 px-3 text-right">
-                            <div className="flex items-center justify-end gap-1">
-                              <button
-                                onClick={() => abrirModalAbastecimento(v)}
-                                title="Registrar abastecimento"
-                                className="p-1.5 rounded-lg text-amber-600 hover:bg-amber-50 dark:hover:bg-amber-950/40 transition-colors cursor-pointer"
-                              >
-                                <Fuel className="w-3.5 h-3.5" />
-                              </button>
-                              <button
-                                onClick={() => abrirModalManutencao(v)}
-                                title="Registrar manutenção"
-                                className="p-1.5 rounded-lg text-indigo-600 hover:bg-indigo-50 dark:hover:bg-indigo-950/40 transition-colors cursor-pointer"
-                              >
-                                <Wrench className="w-3.5 h-3.5" />
-                              </button>
-                              <button
-                                onClick={() => abrirModalEdicao(v)}
-                                title="Editar veículo"
-                                className="p-1.5 rounded-lg text-blue-600 hover:bg-blue-50 dark:hover:bg-blue-950/40 transition-colors cursor-pointer"
-                              >
-                                <Edit2 className="w-3.5 h-3.5" />
-                              </button>
-                              <button
-                                onClick={() => handleExcluir(v)}
-                                title="Excluir veículo"
-                                className="p-1.5 rounded-lg text-rose-500 hover:bg-rose-50 dark:hover:bg-rose-950/40 transition-colors cursor-pointer"
-                              >
-                                <Trash2 className="w-3.5 h-3.5" />
-                              </button>
-                            </div>
+                          <td className={`${TABLE_TD_CLASS} text-right`}>
+                            <RowActionMenu
+                              primary={{
+                                label: 'Editar',
+                                icon: <Edit2 className="w-3 h-3" />,
+                                onClick: () => abrirModalEdicao(v),
+                              }}
+                              items={[
+                                {
+                                  label: 'Registrar Abastecimento',
+                                  icon: <Fuel className="w-3.5 h-3.5" />,
+                                  variant: 'warning',
+                                  onClick: () => abrirModalAbastecimento(v),
+                                },
+                                {
+                                  label: 'Registrar Manutenção',
+                                  icon: <Wrench className="w-3.5 h-3.5" />,
+                                  onClick: () => abrirModalManutencao(v),
+                                },
+                                {
+                                  label: 'Excluir Veículo',
+                                  icon: <Trash2 className="w-3.5 h-3.5" />,
+                                  variant: 'danger',
+                                  onClick: () => handleExcluir(v),
+                                },
+                              ]}
+                            />
                           </td>
                         </tr>
                       );
@@ -798,12 +828,18 @@ export const GestaoVeiculos: React.FC<Props> = ({
                 </table>
               </div>
 
-              <div className="py-2 px-3.5 border-t border-slate-200 dark:border-slate-800 bg-slate-50/50 dark:bg-slate-800/40 flex flex-col sm:flex-row items-center justify-between text-xs text-slate-500 dark:text-slate-400 gap-2">
-                <span>
-                  Mostrando <strong>{veiculosFiltrados.length}</strong> de{' '}
-                  <strong>{veiculos.length}</strong> veículos cadastrados
-                </span>
-              </div>
+              <DataTableFooter
+                grid={excelVeiculos}
+                exportFilename="veiculos"
+                exportColumns={[
+                  { label: 'Veículo', colKey: 'modelo' },
+                  { label: 'Placa', colKey: 'placa' },
+                  { label: 'Status', colKey: 'status' },
+                  { label: 'Odômetro', colKey: 'kmAtual' },
+                  { label: 'Última Revisão', colKey: 'kmRevisao' },
+                  { label: 'Situação Revisão', colKey: 'situacaoRevisao' },
+                ]}
+              />
             </div>
           )}
         </>
@@ -839,60 +875,80 @@ export const GestaoVeiculos: React.FC<Props> = ({
               Nenhum abastecimento registrado até o momento.
             </div>
           ) : (
-            <div className="overflow-x-auto">
-              <table className="w-full text-left border-collapse text-xs">
-                <thead>
-                  <tr className="bg-slate-50 dark:bg-slate-800/60 border-b border-slate-200 dark:border-slate-800 text-[10px] font-bold uppercase text-slate-500">
-                    <th className="py-2 px-3">Data</th>
-                    <th className="py-2 px-3">Veículo / Placa</th>
-                    <th className="py-2 px-3">Posto / Motorista</th>
-                    <th className="py-2 px-3 text-right">Odômetro</th>
-                    <th className="py-2 px-3 text-right">Litros</th>
-                    <th className="py-2 px-3 text-right">Consumo</th>
-                    <th className="py-2 px-3 text-right">Valor Total</th>
-                  </tr>
-                </thead>
-                <tbody className="divide-y divide-slate-200 dark:divide-slate-800">
-                  {abastecimentosFiltrados.map((a) => (
-                    <tr key={a.id} className="hover:bg-slate-50/70 dark:hover:bg-slate-800/40">
-                      <td className="py-2 px-3 whitespace-nowrap font-mono text-[11px]">
-                        {formatarDataHora(a.dataAbastecimento)}
-                      </td>
-                      <td className="py-2 px-3 font-bold text-slate-900 dark:text-white">
-                        {a.veiculoPlaca}
-                      </td>
-                      <td className="py-2 px-3 text-slate-600 dark:text-slate-300">
-                        {a.posto || 'Posto não informado'}
-                        {a.entregadorNome ? ` • ${a.entregadorNome}` : ''}
-                      </td>
-                      <td className="py-2 px-3 text-right font-mono">
-                        {a.kmOdometro.toLocaleString('pt-BR')} km
-                      </td>
-                      <td className="py-2 px-3 text-right font-mono">
-                        {Number(a.litros).toFixed(2)} L
-                      </td>
-                      <td className="py-2 px-3 text-right">
-                        {a.consumoKml ? (
-                          <span className="px-2 py-0.5 rounded-full bg-emerald-100 text-emerald-800 font-black font-mono text-[10px]">
-                            {a.consumoKml.toFixed(2)} km/L
-                          </span>
-                        ) : (
-                          <span className="text-slate-400">—</span>
-                        )}
-                      </td>
-                      <td className="py-2 px-3 text-right font-black font-mono text-slate-900 dark:text-white">
-                        {formatarMoeda(a.valorTotal)}
-                        {a.contaPagarId && (
-                          <span className="block text-[9px] text-blue-600 font-sans">
-                            Conta FROTA vinculada
-                          </span>
-                        )}
-                      </td>
+            <>
+              <div className="p-2 empty:hidden">
+                <ExcelFilterBadgeBar grid={excelAbastecimentos} />
+              </div>
+              <div className="overflow-x-auto">
+                <table className="w-full text-left border-collapse text-xs">
+                  <thead className={TABLE_THEAD_CLASS}>
+                    <tr>
+                      <ExcelTh label="Data" colKey="data" grid={excelAbastecimentos} />
+                      <ExcelTh label="Veículo / Placa" colKey="placa" grid={excelAbastecimentos} />
+                      <ExcelTh label="Posto / Motorista" colKey="posto" grid={excelAbastecimentos} />
+                      <ExcelTh label="Odômetro" colKey="odometro" grid={excelAbastecimentos} align="right" />
+                      <ExcelTh label="Litros" colKey="litros" grid={excelAbastecimentos} align="right" />
+                      <ExcelTh label="Consumo" colKey="consumo" grid={excelAbastecimentos} align="right" />
+                      <ExcelTh label="Valor Total" colKey="valor" grid={excelAbastecimentos} align="right" />
                     </tr>
-                  ))}
-                </tbody>
-              </table>
-            </div>
+                  </thead>
+                  <tbody className="divide-y divide-slate-200 dark:divide-slate-800">
+                    {excelAbastecimentos.pagedRows.length === 0 ? (
+                      <TableEmptyRow
+                        colSpan={7}
+                        hasActiveFilters={excelAbastecimentos.hasActiveFilters}
+                        onClearFilters={excelAbastecimentos.clearAllFilters}
+                        emptyMessage="Nenhum abastecimento encontrado."
+                      />
+                    ) : excelAbastecimentos.pagedRows.map((a) => (
+                      <tr key={a.id} className={TABLE_TR_CLASS}>
+                        <td className={`${TABLE_TD_CLASS} font-mono tabular-nums text-[11px]`}>
+                          {formatarDataHora(a.dataAbastecimento)}
+                        </td>
+                        <td className={`${TABLE_TD_CLASS} font-bold text-slate-900 dark:text-white`}>
+                          {a.veiculoPlaca}
+                        </td>
+                        <td className={`${TABLE_TD_CLASS} text-slate-600 dark:text-slate-300 max-w-[200px] truncate`} title={`${a.posto || 'Posto não informado'}${a.entregadorNome ? ` • ${a.entregadorNome}` : ''}`}>
+                          {a.posto || 'Posto não informado'}
+                          {a.entregadorNome ? ` • ${a.entregadorNome}` : ''}
+                        </td>
+                        <td className={`${TABLE_TD_CLASS} text-right font-mono tabular-nums`}>
+                          {a.kmOdometro.toLocaleString('pt-BR')} km
+                        </td>
+                        <td className={`${TABLE_TD_CLASS} text-right font-mono tabular-nums`}>
+                          {Number(a.litros).toFixed(2)} L
+                        </td>
+                        <td className={`${TABLE_TD_CLASS} text-right tabular-nums`}>
+                          {a.consumoKml ? (
+                            <span className="px-2 py-0.5 rounded-full bg-emerald-100 text-emerald-800 font-black font-mono text-[10px]">
+                              {a.consumoKml.toFixed(2)} km/L
+                            </span>
+                          ) : (
+                            <span className="text-slate-400">—</span>
+                          )}
+                        </td>
+                        <td className={`${TABLE_TD_CLASS} text-right font-black font-mono tabular-nums text-slate-900 dark:text-white`} title={a.contaPagarId ? 'Conta FROTA vinculada' : undefined}>
+                          {formatarMoeda(a.valorTotal)}
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+              <DataTableFooter
+                grid={excelAbastecimentos}
+                exportFilename="abastecimentos"
+                exportColumns={[
+                  { label: 'Data', colKey: 'data' },
+                  { label: 'Veículo / Placa', colKey: 'placa' },
+                  { label: 'Posto / Motorista', colKey: 'posto' },
+                  { label: 'Odômetro', colKey: 'odometro' },
+                  { label: 'Litros', colKey: 'litros' },
+                  { label: 'Consumo (km/L)', colKey: 'consumo' },
+                  { label: 'Valor Total', colKey: 'valor' },
+                ]}
+              />
+            </>
           )}
         </div>
       )}
@@ -927,29 +983,40 @@ export const GestaoVeiculos: React.FC<Props> = ({
               Nenhuma manutenção registrada até o momento.
             </div>
           ) : (
-            <div className="overflow-x-auto">
-              <table className="w-full text-left border-collapse text-xs">
-                <thead>
-                  <tr className="bg-slate-50 dark:bg-slate-800/60 border-b border-slate-200 dark:border-slate-800 text-[10px] font-bold uppercase text-slate-500">
-                    <th className="py-2 px-3">Data</th>
-                    <th className="py-2 px-3">Veículo</th>
-                    <th className="py-2 px-3">Tipo / Descrição</th>
-                    <th className="py-2 px-3 text-right">Odômetro / Próx.</th>
-                    <th className="py-2 px-3 text-center">Status</th>
-                    <th className="py-2 px-3 text-right">Valor</th>
-                    <th className="py-2 px-3 text-right">Ações</th>
-                  </tr>
-                </thead>
-                <tbody className="divide-y divide-slate-200 dark:divide-slate-800">
-                  {manutencoesFiltradas.map((m) => (
-                    <tr key={m.id} className="hover:bg-slate-50/70 dark:hover:bg-slate-800/40">
-                      <td className="py-2 px-3 whitespace-nowrap font-mono text-[11px]">
+            <>
+              <div className="p-2 empty:hidden">
+                <ExcelFilterBadgeBar grid={excelManutencoes} />
+              </div>
+              <div className="overflow-x-auto">
+                <table className="w-full text-left border-collapse text-xs">
+                  <thead className={TABLE_THEAD_CLASS}>
+                    <tr>
+                      <ExcelTh label="Data" colKey="data" grid={excelManutencoes} />
+                      <ExcelTh label="Veículo" colKey="placa" grid={excelManutencoes} />
+                      <ExcelTh label="Tipo / Descrição" colKey="tipo" grid={excelManutencoes} />
+                      <ExcelTh label="Odômetro / Próx." colKey="odometro" grid={excelManutencoes} align="right" />
+                      <ExcelTh label="Status" colKey="status" grid={excelManutencoes} align="center" />
+                      <ExcelTh label="Valor" colKey="valor" grid={excelManutencoes} align="right" />
+                      <th scope="col" className={`${TABLE_TH_CLASS} text-right`}>Ações</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-slate-200 dark:divide-slate-800">
+                    {excelManutencoes.pagedRows.length === 0 ? (
+                      <TableEmptyRow
+                        colSpan={7}
+                        hasActiveFilters={excelManutencoes.hasActiveFilters}
+                        onClearFilters={excelManutencoes.clearAllFilters}
+                        emptyMessage="Nenhuma manutenção encontrada."
+                      />
+                    ) : excelManutencoes.pagedRows.map((m) => (
+                      <tr key={m.id} className={TABLE_TR_CLASS}>
+                      <td className={`${TABLE_TD_CLASS} font-mono tabular-nums text-[11px]`}>
                         {formatarDataHora(m.dataManutencao)}
                       </td>
-                      <td className="py-2 px-3 font-bold text-slate-900 dark:text-white">
+                      <td className={`${TABLE_TD_CLASS} font-bold text-slate-900 dark:text-white`}>
                         {m.veiculoPlaca}
                       </td>
-                      <td className="py-2 px-3">
+                      <td className={`${TABLE_TD_CLASS} max-w-[240px] truncate`} title={`${m.descricao}${m.oficina ? ` • Oficina: ${m.oficina}` : ''}`}>
                         <span
                           className={`px-1.5 py-0.5 rounded text-[9px] font-black mr-1.5 ${
                             m.tipo === 'PREVENTIVA'
@@ -962,21 +1029,11 @@ export const GestaoVeiculos: React.FC<Props> = ({
                         <span className="font-semibold text-slate-800 dark:text-slate-200">
                           {m.descricao}
                         </span>
-                        {m.oficina && (
-                          <span className="block text-[10px] text-slate-500">
-                            Oficina: {m.oficina}
-                          </span>
-                        )}
                       </td>
-                      <td className="py-2 px-3 text-right font-mono">
-                        <div>{m.kmOdometro.toLocaleString('pt-BR')} km</div>
-                        {m.proximoKmRevisao && (
-                          <span className="text-[10px] text-slate-500">
-                            Próx: {m.proximoKmRevisao.toLocaleString('pt-BR')} km
-                          </span>
-                        )}
+                      <td className={`${TABLE_TD_CLASS} text-right font-mono tabular-nums`} title={m.proximoKmRevisao ? `Próx: ${m.proximoKmRevisao.toLocaleString('pt-BR')} km` : undefined}>
+                        {m.kmOdometro.toLocaleString('pt-BR')} km
                       </td>
-                      <td className="py-2 px-3 text-center">
+                      <td className={`${TABLE_TD_CLASS} text-center`}>
                         <span
                           className={`px-2 py-0.5 rounded-full text-[10px] font-black ${
                             m.status === 'CONCLUIDA'
@@ -989,34 +1046,52 @@ export const GestaoVeiculos: React.FC<Props> = ({
                           {m.status}
                         </span>
                       </td>
-                      <td className="py-2 px-3 text-right font-black font-mono text-slate-900 dark:text-white">
+                      <td className={`${TABLE_TD_CLASS} text-right font-black font-mono tabular-nums text-slate-900 dark:text-white`}>
                         {formatarMoeda(m.valorTotal)}
                       </td>
-                      <td className="py-2 px-3 text-right whitespace-nowrap">
-                        {m.status === 'AGENDADA' && (
-                          <button
-                            type="button"
-                            onClick={() => handleAtualizarStatusManutencao(m, 'EM_ANDAMENTO')}
-                            className="px-2 py-1 rounded bg-amber-600 hover:bg-amber-500 text-white font-bold text-[10px] mr-1 cursor-pointer"
-                          >
-                            Iniciar
-                          </button>
-                        )}
-                        {m.status !== 'CONCLUIDA' && (
-                          <button
-                            type="button"
-                            onClick={() => handleAtualizarStatusManutencao(m, 'CONCLUIDA')}
-                            className="px-2 py-1 rounded bg-emerald-600 hover:bg-emerald-500 text-white font-bold text-[10px] cursor-pointer"
-                          >
-                            Concluir
-                          </button>
-                        )}
+                      <td className={`${TABLE_TD_CLASS} text-right`}>
+                        <RowActionMenu
+                          primary={
+                            m.status !== 'CONCLUIDA'
+                              ? {
+                                  label: 'Concluir',
+                                  onClick: () => handleAtualizarStatusManutencao(m, 'CONCLUIDA'),
+                                  className:
+                                    'inline-flex items-center gap-1 px-2 py-0.5 rounded bg-emerald-600 hover:bg-emerald-500 text-white font-bold text-[10px] cursor-pointer',
+                                }
+                              : undefined
+                          }
+                          items={
+                            m.status === 'AGENDADA'
+                              ? [
+                                  {
+                                    label: 'Iniciar Manutenção',
+                                    variant: 'warning',
+                                    onClick: () => handleAtualizarStatusManutencao(m, 'EM_ANDAMENTO'),
+                                  },
+                                ]
+                              : []
+                          }
+                        />
                       </td>
                     </tr>
                   ))}
                 </tbody>
               </table>
             </div>
+            <DataTableFooter
+              grid={excelManutencoes}
+              exportFilename="manutencoes"
+              exportColumns={[
+                { label: 'Data', colKey: 'data' },
+                { label: 'Veículo', colKey: 'placa' },
+                { label: 'Tipo / Descrição', colKey: 'tipo' },
+                { label: 'Odômetro', colKey: 'odometro' },
+                { label: 'Status', colKey: 'status' },
+                { label: 'Valor', colKey: 'valor' },
+              ]}
+            />
+          </>
           )}
         </div>
       )}

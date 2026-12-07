@@ -8,6 +8,7 @@ import {
   Gauge,
   RotateCcw,
 } from 'lucide-react';
+import { DataTable, DataTableColumn } from './DataTable';
 import {
   ResponsiveContainer,
   AreaChart,
@@ -33,6 +34,7 @@ import {
   TurnoEntregador,
   Usuario,
 } from '../types';
+import { nomeItemComCodigo } from '../lib/produto';
 import { MainTab } from './Navbar';
 import { TopBarActions } from './TopBarPortal';
 import { useModules } from '../contexts/TenantContext';
@@ -113,6 +115,8 @@ function calcularLimitesPeriodo(periodo: PeriodoFiltro): { inicio?: string; fim?
 export const DashboardGerente: React.FC<Props> = ({
   pedidos,
   entregadores,
+  usuarioLogado,
+  isSuperAdmin = false,
   secao = 'dashboard',
 }) => {
   const { hasModule } = useModules();
@@ -146,8 +150,14 @@ export const DashboardGerente: React.FC<Props> = ({
   >(null);
   const limites = useMemo(() => calcularLimitesPeriodo(periodo), [periodo]);
 
+  const podeVerDreECustos =
+    isSuperAdmin || usuarioLogado?.perfil === 'ADMIN' || usuarioLogado?.perfil === 'SUPER_ADMIN';
+
   const carregarDre = useCallback(async () => {
-    if (!temFinanceiro) return;
+    if (!temFinanceiro || !podeVerDreECustos) {
+      setDreCompleto(null);
+      return;
+    }
     const qs = new URLSearchParams();
     if (limites.inicio) qs.set('inicio', limites.inicio);
     if (limites.fim) qs.set('fim', limites.fim);
@@ -482,7 +492,7 @@ export const DashboardGerente: React.FC<Props> = ({
     ];
 
     const linhas = pedidosFiltradosPeriodo.map((p) => {
-      const itensStr = p.itens.map((it) => `${it.quantidade}x ${it.nomeProduto}`).join(' | ');
+      const itensStr = p.itens.map((it) => `${it.quantidade}x ${nomeItemComCodigo(it)}`).join(' | ');
       return [
         p.codigo,
         new Date(p.criadoEm).toLocaleString('pt-BR'),
@@ -1056,36 +1066,61 @@ export const DashboardGerente: React.FC<Props> = ({
               </div>
             </div>
 
-            {recebimentosFiadoPeriodo.length === 0 ? (
-              <p className="text-xs text-slate-500 italic">Nenhum recebimento de fiado registrado no período selecionado.</p>
-            ) : (
-              <div className="overflow-x-auto">
-                <table className="w-full text-left border-collapse text-xs">
-                  <thead>
-                    <tr className="border-b border-slate-200 text-[10px] uppercase text-slate-500">
-                      <th className="py-1.5 px-2">Data/Hora</th>
-                      <th className="py-1.5 px-2">Cliente</th>
-                      <th className="py-1.5 px-2">Forma</th>
-                      <th className="py-1.5 px-2">Operador</th>
-                      <th className="py-1.5 px-2 text-right">Valor Recebido</th>
-                      <th className="py-1.5 px-2 text-right">Saldo Restante</th>
-                    </tr>
-                  </thead>
-                  <tbody className="divide-y divide-slate-200">
-                    {recebimentosFiadoPeriodo.map((r) => (
-                      <tr key={r.id}>
-                        <td className="py-1.5 px-2 text-slate-600 font-mono">{new Date(r.criadoEm).toLocaleString('pt-BR')}</td>
-                        <td className="py-1.5 px-2 font-bold text-slate-800">{r.clienteNome}</td>
-                        <td className="py-1.5 px-2 font-semibold text-slate-700">{String(r.formaPagamento).replace(/_/g, ' ')}</td>
-                        <td className="py-1.5 px-2 text-slate-600">{r.usuarioResponsavel}</td>
-                        <td className="py-1.5 px-2 text-right font-black text-emerald-700">R$ {Number(r.valorAbatido).toFixed(2)}</td>
-                        <td className="py-1.5 px-2 text-right font-semibold text-slate-700">R$ {Number(r.saldoAtual).toFixed(2)}</td>
-                      </tr>
-                    ))}
-                  </tbody>
-                </table>
-              </div>
-            )}
+            <DataTable
+              rows={recebimentosFiadoPeriodo}
+              rowKey={(r) => r.id}
+              exportFilename="recebimentos-fiado"
+              emptyMessage="Nenhum recebimento de fiado registrado no período selecionado."
+              columns={[
+                {
+                  key: 'data',
+                  label: 'Data/Hora',
+                  type: 'date',
+                  getter: (r) => r.criadoEm,
+                  tdClassName: 'text-slate-600 dark:text-slate-300 font-mono whitespace-nowrap',
+                  render: (r) => new Date(r.criadoEm).toLocaleString('pt-BR'),
+                },
+                {
+                  key: 'cliente',
+                  label: 'Cliente',
+                  getter: (r) => r.clienteNome,
+                  tdClassName: 'font-bold text-slate-800 dark:text-slate-100',
+                  render: (r) => r.clienteNome,
+                },
+                {
+                  key: 'forma',
+                  label: 'Forma',
+                  getter: (r) => String(r.formaPagamento).replace(/_/g, ' '),
+                  tdClassName: 'font-semibold text-slate-700 dark:text-slate-200',
+                  render: (r) => String(r.formaPagamento).replace(/_/g, ' '),
+                },
+                {
+                  key: 'operador',
+                  label: 'Operador',
+                  getter: (r) => r.usuarioResponsavel,
+                  tdClassName: 'text-slate-600 dark:text-slate-300',
+                  render: (r) => r.usuarioResponsavel,
+                },
+                {
+                  key: 'valorAbatido',
+                  label: 'Valor Recebido',
+                  type: 'currency',
+                  align: 'right',
+                  getter: (r) => Number(r.valorAbatido) || 0,
+                  tdClassName: 'font-black text-emerald-700 dark:text-emerald-400 whitespace-nowrap',
+                  render: (r) => `R$ ${Number(r.valorAbatido).toFixed(2)}`,
+                },
+                {
+                  key: 'saldoAtual',
+                  label: 'Saldo Restante',
+                  type: 'currency',
+                  align: 'right',
+                  getter: (r) => Number(r.saldoAtual) || 0,
+                  tdClassName: 'font-semibold text-slate-700 dark:text-slate-200 whitespace-nowrap',
+                  render: (r) => `R$ ${Number(r.saldoAtual).toFixed(2)}`,
+                },
+              ] as DataTableColumn<any>[]}
+            />
           </div>
         </div>
       )}

@@ -1,11 +1,15 @@
 import React, { useMemo, useState } from 'react';
-import { Calculator, Tags } from 'lucide-react';
-import { Produto } from '../types';
+import { Calculator, Edit, Plus, Tags, Trash2, X } from 'lucide-react';
+import { Empresa, Produto, TabelaPrecoConfig } from '../types';
+import { rotuloProduto } from '../lib/produto';
 import { useFeedback } from './FeedbackSystem';
 import { SegmentedTabs } from './SegmentedTabs';
 import { TopBarActions, TopBarTabs } from './TopBarPortal';
+import { ExcelFilterBadgeBar, ExcelTh } from './ExcelColumnFilter';
+import { DataTableFooter, TABLE_TD_CLASS, TABLE_THEAD_CLASS, TABLE_TR_CLASS, TableEmptyRow } from './DataTable';
+import { useExcelGrid } from '../lib/excelGrid';
+import { obterPrecoProdutoTabela, obterTabelasPrecoEmpresa } from '../lib/tabelasPreco';
 
-type TabelaPrecoId = 'DELIVERY' | 'BALCAO' | 'ATACADO';
 type MetodoPreco = 'MARKUP' | 'MARGEM' | 'ACRESCIMO' | 'DESCONTO_VENDA';
 type ArredondamentoPreco = 'CENTAVOS' | 'NOVENTA' | 'NOVENTA_NOVE' | 'INTEIRO';
 
@@ -18,6 +22,8 @@ interface Props {
   produtos: Produto[];
   podeEditar: boolean;
   busca?: string;
+  empresaAtual?: Empresa | null;
+  onAtualizarEmpresa?: (dadosEmpresa: any) => Promise<any>;
   onSalvarProduto: (produto: Partial<Produto> & { id?: string }) => Promise<Produto | void>;
 }
 
@@ -28,17 +34,15 @@ const METODOS: Array<{ id: MetodoPreco; label: string }> = [
   { id: 'DESCONTO_VENDA', label: 'Desconto sobre a venda' },
 ];
 
-function linhaDoProduto(produto: Produto, tabela: TabelaPrecoId): RascunhoLinha {
-  if (tabela === 'DELIVERY') {
-    return { preco: produto.precoRecarga != null ? String(produto.precoRecarga) : '', qtdMin: '' };
+function linhaDoProduto(produto: Produto, tabelaId: string): RascunhoLinha {
+  const val = obterPrecoProdutoTabela(produto, tabelaId);
+  if (tabelaId === 'ATACADO') {
+    return {
+      preco: val != null ? String(val) : '',
+      qtdMin: produto.qtdMinimaAtacado != null ? String(produto.qtdMinimaAtacado) : '',
+    };
   }
-  if (tabela === 'BALCAO') {
-    return { preco: produto.precoBalcao != null ? String(produto.precoBalcao) : '', qtdMin: '' };
-  }
-  return {
-    preco: produto.precoAtacado != null ? String(produto.precoAtacado) : '',
-    qtdMin: produto.qtdMinimaAtacado != null ? String(produto.qtdMinimaAtacado) : '',
-  };
+  return { preco: val != null ? String(val) : '', qtdMin: '' };
 }
 
 function formatarReais(valor: number) {
@@ -107,15 +111,35 @@ function textoDoMetodo(metodo: MetodoPreco) {
   return 'Aplica um desconto sobre o preço de venda atual do produto. Desconto de 10% em R$ 20 gera R$ 18.';
 }
 
-export const TabelasPrecoCadastro: React.FC<Props> = ({ produtos, podeEditar, busca = '', onSalvarProduto }) => {
-  const { toast } = useFeedback();
-  const [tabela, setTabela] = useState<TabelaPrecoId>('BALCAO');
+export const TabelasPrecoCadastro: React.FC<Props> = ({
+  produtos,
+  podeEditar,
+  busca = '',
+  empresaAtual,
+  onAtualizarEmpresa,
+  onSalvarProduto,
+}) => {
+  const { toast, confirmDialog } = useFeedback();
+  const tabelas = useMemo(() => obterTabelasPrecoEmpresa(empresaAtual), [empresaAtual]);
+  const [tabelaId, setTabelaId] = useState<string>('BALCAO');
   const [rascunho, setRascunho] = useState<Record<string, RascunhoLinha>>({});
   const [salvando, setSalvando] = useState(false);
   const [metodo, setMetodo] = useState<MetodoPreco>('MARKUP');
   const [parametroTexto, setParametroTexto] = useState('30');
   const [arredondamento, setArredondamento] = useState<ArredondamentoPreco>('CENTAVOS');
   const [somenteVazios, setSomenteVazios] = useState(false);
+
+  // Modal Criar / Editar Tabela de Preço
+  const [modalTabelaAberto, setModalTabelaAberto] = useState(false);
+  const [tabelaEditando, setTabelaEditando] = useState<TabelaPrecoConfig | null>(null);
+  const [formTabelaNome, setFormTabelaNome] = useState('');
+  const [formTabelaDescricao, setFormTabelaDescricao] = useState('');
+  const [salvandoTabela, setSalvandoTabela] = useState(false);
+
+  const tabelaAtiva = useMemo(
+    () => tabelas.find((t) => t.id === tabelaId) || tabelas[0],
+    [tabelas, tabelaId]
+  );
 
   const termo = busca.trim().toLowerCase();
   const visiveis = useMemo(
@@ -125,6 +149,7 @@ export const TabelasPrecoCadastro: React.FC<Props> = ({ produtos, podeEditar, bu
         return (
           produto.nome.toLowerCase().includes(termo) ||
           (produto.marca || '').toLowerCase().includes(termo) ||
+          (produto.categoria || '').toLowerCase().includes(termo) ||
           (produto.codigoBarras || '').toLowerCase().includes(termo) ||
           (produto.codigo || '').toLowerCase().includes(termo)
         );
@@ -132,10 +157,56 @@ export const TabelasPrecoCadastro: React.FC<Props> = ({ produtos, podeEditar, bu
     [produtos, termo]
   );
 
-  const lerLinha = (produto: Produto) => rascunho[produto.id] || linhaDoProduto(produto, tabela);
+  const lerLinha = (produto: Produto) => rascunho[produto.id] || linhaDoProduto(produto, tabelaAtiva.id);
+
+  const excelGrid = useExcelGrid(
+    visiveis,
+    {
+      codigo: (p) => p.codigo,
+      nome: (p) => p.nome,
+      categoria: (p) => p.categoria,
+      custo: (p) => custoDoProduto(p),
+      venda: (p) => Number(p.precoRecarga) || 0,
+      precoTabela: (p) => {
+        const l = lerLinha(p);
+        return l.preco === '' ? null : Number(l.preco);
+      },
+      markup: (p) => {
+        const l = lerLinha(p);
+        const ind = l.preco !== '' ? indicadoresPreco(custoDoProduto(p), Number(l.preco)) : null;
+        return ind ? Number(ind.markup.toFixed(1)) : null;
+      },
+      margem: (p) => {
+        const l = lerLinha(p);
+        const ind = l.preco !== '' ? indicadoresPreco(custoDoProduto(p), Number(l.preco)) : null;
+        return ind ? Number(ind.margem.toFixed(1)) : null;
+      },
+      lucro: (p) => {
+        const l = lerLinha(p);
+        const ind = l.preco !== '' ? indicadoresPreco(custoDoProduto(p), Number(l.preco)) : null;
+        return ind ? Number(ind.lucro.toFixed(2)) : null;
+      },
+      qtdMin: (p) => {
+        const l = lerLinha(p);
+        return l.qtdMin === '' ? null : Number(l.qtdMin);
+      },
+    },
+    {
+      columnTypes: {
+        custo: 'currency',
+        venda: 'currency',
+        precoTabela: 'currency',
+        markup: 'number',
+        margem: 'number',
+        lucro: 'currency',
+        qtdMin: 'number',
+      },
+      defaultPageSize: 25,
+    }
+  );
 
   const alterados = produtos.filter((produto) => {
-    const atual = linhaDoProduto(produto, tabela);
+    const atual = linhaDoProduto(produto, tabelaAtiva.id);
     const editado = rascunho[produto.id];
     if (!editado) return false;
     return editado.preco !== atual.preco || editado.qtdMin !== atual.qtdMin;
@@ -144,8 +215,111 @@ export const TabelasPrecoCadastro: React.FC<Props> = ({ produtos, podeEditar, bu
   const atualizar = (produto: Produto, patch: Partial<RascunhoLinha>) => {
     setRascunho((prev) => ({
       ...prev,
-      [produto.id]: { ...(prev[produto.id] || linhaDoProduto(produto, tabela)), ...patch },
+      [produto.id]: { ...(prev[produto.id] || linhaDoProduto(produto, tabelaAtiva.id)), ...patch },
     }));
+  };
+
+  const abrirCriarTabela = () => {
+    setTabelaEditando(null);
+    setFormTabelaNome('');
+    setFormTabelaDescricao('');
+    setModalTabelaAberto(true);
+  };
+
+  const abrirEditarTabela = (tab: TabelaPrecoConfig) => {
+    setTabelaEditando(tab);
+    setFormTabelaNome(tab.nome);
+    setFormTabelaDescricao(tab.descricao || '');
+    setModalTabelaAberto(true);
+  };
+
+  const salvarConfigTabela = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const nomeLimpo = formTabelaNome.trim();
+    if (!nomeLimpo) {
+      toast.aviso('Informe o nome da tabela de preço.');
+      return;
+    }
+    if (!empresaAtual || !onAtualizarEmpresa) {
+      toast.erro('Contexto da empresa não disponível para salvar a tabela.');
+      return;
+    }
+
+    setSalvandoTabela(true);
+    try {
+      let novasTabelas: TabelaPrecoConfig[];
+      let alvoId = tabelaEditando?.id;
+
+      if (tabelaEditando) {
+        novasTabelas = tabelas.map((t) =>
+          t.id === tabelaEditando.id
+            ? { ...t, nome: nomeLimpo, descricao: formTabelaDescricao.trim() || undefined }
+            : t
+        );
+      } else {
+        const slugId = nomeLimpo
+          .toUpperCase()
+          .normalize('NFD')
+          .replace(/[\u0300-\u036f]/g, '')
+          .replace(/[^A-Z0-9]+/g, '_')
+          .replace(/^_+|_+$/g, '');
+        alvoId = tabelas.some((t) => t.id === slugId) ? `${slugId}_${Date.now().toString().slice(-4)}` : slugId || `TAB_${Date.now()}`;
+        novasTabelas = [
+          ...tabelas,
+          {
+            id: alvoId,
+            nome: nomeLimpo,
+            descricao: formTabelaDescricao.trim() || undefined,
+            fixa: false,
+          },
+        ];
+      }
+
+      await onAtualizarEmpresa({
+        id: empresaAtual.id,
+        configuracoes: {
+          ...(empresaAtual.configuracoes || {}),
+          tabelasPreco: novasTabelas,
+        },
+      });
+
+      if (alvoId) {
+        setTabelaId(alvoId);
+        setRascunho({});
+      }
+      setModalTabelaAberto(false);
+      toast.sucesso(tabelaEditando ? 'Tabela de preço atualizada!' : 'Nova tabela de preço criada!');
+    } catch (err: any) {
+      toast.erro(err?.message || 'Erro ao salvar configuração da tabela.');
+    } finally {
+      setSalvandoTabela(false);
+    }
+  };
+
+  const excluirTabelaCustomizada = async (tab: TabelaPrecoConfig) => {
+    if (tab.fixa || !empresaAtual || !onAtualizarEmpresa) return;
+    const ok = await confirmDialog({
+      titulo: 'Excluir Tabela de Preço?',
+      mensagem: `Deseja remover a tabela "${tab.nome}"? Os preços personalizados vinculados a ela deixarão de ser exibidos.`,
+      textoConfirmar: 'Excluir',
+      variante: 'perigo',
+    });
+    if (!ok) return;
+    try {
+      const novasTabelas = tabelas.filter((t) => t.id !== tab.id);
+      await onAtualizarEmpresa({
+        id: empresaAtual.id,
+        configuracoes: {
+          ...(empresaAtual.configuracoes || {}),
+          tabelasPreco: novasTabelas,
+        },
+      });
+      setTabelaId('DELIVERY');
+      setRascunho({});
+      toast.sucesso(`Tabela "${tab.nome}" excluída.`);
+    } catch (err: any) {
+      toast.erro(err?.message || 'Erro ao excluir tabela.');
+    }
   };
 
   const parametro = Number(parametroTexto.replace(',', '.'));
@@ -188,8 +362,8 @@ export const TabelasPrecoCadastro: React.FC<Props> = ({ produtos, podeEditar, bu
     let aplicados = 0;
     let semBase = 0;
     const proximo = { ...rascunho };
-    visiveis.forEach((produto) => {
-      const atual = linhaDoProduto(produto, tabela);
+    excelGrid.processedRows.forEach((produto) => {
+      const atual = linhaDoProduto(produto, tabelaAtiva.id);
       if (somenteVazios && atual.preco !== '') return;
       const sugerido = sugerirPreco(produto, metodo, parametro, arredondamento);
       if (sugerido == null) {
@@ -226,13 +400,21 @@ export const TabelasPrecoCadastro: React.FC<Props> = ({ produtos, podeEditar, bu
       const montarPayload = (produto: Produto) => {
         const linha = rascunho[produto.id];
         const payload: Record<string, unknown> = { id: produto.id };
-        if (tabela === 'DELIVERY') {
+        if (tabelaAtiva.id === 'DELIVERY') {
           payload.precoRecarga = Number(linha.preco) || 0;
-        } else if (tabela === 'BALCAO') {
+        } else if (tabelaAtiva.id === 'BALCAO') {
           payload.precoBalcao = linha.preco === '' ? null : Number(linha.preco) || 0;
-        } else {
+        } else if (tabelaAtiva.id === 'ATACADO') {
           payload.precoAtacado = linha.preco === '' ? null : Number(linha.preco) || 0;
           payload.qtdMinimaAtacado = linha.qtdMin === '' ? null : Math.max(1, Number(linha.qtdMin) || 1);
+        } else {
+          const mapaAtual = { ...(produto.precosTabelas || {}) };
+          if (linha.preco === '') {
+            delete mapaAtual[tabelaAtiva.id];
+          } else {
+            mapaAtual[tabelaAtiva.id] = Number(linha.preco) || 0;
+          }
+          payload.precosTabelas = mapaAtual;
         }
         return payload;
       };
@@ -264,13 +446,6 @@ export const TabelasPrecoCadastro: React.FC<Props> = ({ produtos, podeEditar, bu
     }
   };
 
-  const textoTabela =
-    tabela === 'DELIVERY'
-      ? 'Preço de venda usado no delivery. O preço de entrada ajuda a compor esse valor.'
-      : tabela === 'BALCAO'
-        ? 'Preço de retirada no balcão. Vazio faz o PDV usar o preço de venda.'
-        : 'Preço de atacado e a quantidade mínima para ele valer. Vazio usa o preço de venda.';
-
   const rotuloParametro =
     metodo === 'MARKUP' ? 'Markup (%)' : metodo === 'MARGEM' ? 'Margem (%)' : metodo === 'ACRESCIMO' ? 'Acréscimo (R$)' : 'Desconto (%)';
 
@@ -278,14 +453,10 @@ export const TabelasPrecoCadastro: React.FC<Props> = ({ produtos, podeEditar, bu
     <div className="space-y-3 text-xs">
       <TopBarTabs>
         <SegmentedTabs
-          tabs={[
-            { id: 'DELIVERY', label: 'Delivery' },
-            { id: 'BALCAO', label: 'Balcão' },
-            { id: 'ATACADO', label: 'Atacado' },
-          ]}
-          activeTab={tabela}
+          tabs={tabelas.map((t) => ({ id: t.id, label: t.nome }))}
+          activeTab={tabelaAtiva.id}
           onChange={(id) => {
-            setTabela(id);
+            setTabelaId(id);
             setRascunho({});
           }}
           variant="topbar"
@@ -295,6 +466,14 @@ export const TabelasPrecoCadastro: React.FC<Props> = ({ produtos, podeEditar, bu
 
       {podeEditar && (
         <TopBarActions>
+          <button
+            type="button"
+            onClick={abrirCriarTabela}
+            className="px-3 py-1.5 rounded-xl bg-amber-500 hover:bg-amber-400 text-slate-950 font-black text-xs shadow-xs flex items-center gap-1"
+          >
+            <Plus className="w-3.5 h-3.5" />
+            <span>Nova Tabela</span>
+          </button>
           <button
             type="button"
             onClick={() => void salvar()}
@@ -377,57 +556,104 @@ export const TabelasPrecoCadastro: React.FC<Props> = ({ produtos, podeEditar, bu
       </section>
 
       <section className="p-3 rounded-2xl border border-slate-300 dark:border-slate-800 bg-[#eaecf0] dark:bg-slate-900/90 space-y-3">
-        <div className="flex items-center gap-2">
-          <Tags className="w-4 h-4 text-amber-700" />
-          <h3 className="font-black text-slate-900 dark:text-white">
-            Tabela {tabela === 'DELIVERY' ? 'Delivery' : tabela === 'BALCAO' ? 'Balcão' : 'Atacado'}
-          </h3>
-        </div>
-        <p className="text-[11px] text-slate-500">{textoTabela}</p>
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div className="flex items-center gap-2">
+            <Tags className="w-4 h-4 text-amber-700" />
+            <div>
+              <h3 className="font-black text-slate-900 dark:text-white">Tabela {tabelaAtiva.nome}</h3>
+              {tabelaAtiva.descricao && (
+                <p className="text-[11px] text-slate-500">{tabelaAtiva.descricao}</p>
+              )}
+            </div>
+          </div>
 
-        {visiveis.length === 0 ? (
-          <p className="py-8 text-center text-slate-500">Nenhum produto encontrado para esta tabela.</p>
-        ) : (
-          <div className="overflow-x-auto">
-            <table className="w-full text-left">
-              <thead className="text-[10px] uppercase tracking-wide text-slate-500">
-                <tr>
-                  <th className="py-2 pr-2">Produto</th>
-                  <th className="py-2 pr-2">Preço de entrada</th>
-                  {tabela !== 'DELIVERY' && <th className="py-2 pr-2">Preço de venda</th>}
-                  <th className="py-2 pr-2">Preço nesta tabela</th>
-                  <th className="py-2 pr-2">Markup</th>
-                  <th className="py-2 pr-2">Margem</th>
-                  <th className="py-2 pr-2">Lucro</th>
-                  {tabela === 'ATACADO' && <th className="py-2 pr-2">Qtd. mínima</th>}
-                </tr>
-              </thead>
-              <tbody>
-                {visiveis.map((produto) => {
+          {podeEditar && (
+            <div className="flex items-center gap-1.5">
+              <button
+                type="button"
+                onClick={() => abrirEditarTabela(tabelaAtiva)}
+                className="px-2.5 py-1 rounded-lg bg-white dark:bg-slate-800 border border-slate-300 dark:border-slate-700 text-slate-700 dark:text-slate-200 font-bold text-[11px] flex items-center gap-1 hover:bg-slate-100"
+              >
+                <Edit className="w-3 h-3" />
+                <span>Editar Tabela</span>
+              </button>
+              {!tabelaAtiva.fixa && (
+                <button
+                  type="button"
+                  onClick={() => void excluirTabelaCustomizada(tabelaAtiva)}
+                  className="px-2.5 py-1 rounded-lg bg-rose-50 dark:bg-rose-950/40 border border-rose-200 dark:border-rose-800 text-rose-700 dark:text-rose-300 font-bold text-[11px] flex items-center gap-1 hover:bg-rose-100"
+                >
+                  <Trash2 className="w-3 h-3" />
+                  <span>Excluir</span>
+                </button>
+              )}
+            </div>
+          )}
+        </div>
+
+        <ExcelFilterBadgeBar grid={excelGrid} />
+
+        <div className="overflow-x-auto rounded-xl border border-slate-200 dark:border-slate-800">
+          <table className="w-full text-left border-collapse">
+            <thead className={TABLE_THEAD_CLASS}>
+              <tr>
+                <ExcelTh label="Código" colKey="codigo" grid={excelGrid} />
+                <ExcelTh label="Produto" colKey="nome" grid={excelGrid} />
+                <ExcelTh label="Categoria" colKey="categoria" grid={excelGrid} />
+                <ExcelTh label="Entrada" colKey="custo" grid={excelGrid} align="right" />
+                {tabelaAtiva.id !== 'DELIVERY' && (
+                  <ExcelTh label="Venda Delivery" colKey="venda" grid={excelGrid} align="right" />
+                )}
+                <ExcelTh label="Preço Tabela" colKey="precoTabela" grid={excelGrid} align="right" />
+                <ExcelTh label="Markup" colKey="markup" grid={excelGrid} align="right" />
+                <ExcelTh label="Margem" colKey="margem" grid={excelGrid} align="right" />
+                <ExcelTh label="Lucro" colKey="lucro" grid={excelGrid} align="right" />
+                {tabelaAtiva.id === 'ATACADO' && (
+                  <ExcelTh label="Qtd. Mín." colKey="qtdMin" grid={excelGrid} align="right" />
+                )}
+              </tr>
+            </thead>
+            <tbody className="divide-y divide-slate-100 dark:divide-slate-800/80">
+              {excelGrid.pagedRows.length === 0 ? (
+                <TableEmptyRow
+                  colSpan={tabelaAtiva.id === 'DELIVERY' ? 8 : tabelaAtiva.id === 'ATACADO' ? 10 : 9}
+                  hasActiveFilters={excelGrid.hasActiveFilters}
+                  onClearFilters={excelGrid.clearAllFilters}
+                  emptyMessage="Nenhum produto encontrado para esta tabela."
+                />
+              ) : (
+                excelGrid.pagedRows.map((produto) => {
                   const linha = lerLinha(produto);
                   const custo = custoDoProduto(produto);
                   const preco = Number(linha.preco);
-                  const indicadores = Number.isFinite(preco) ? indicadoresPreco(custo, preco) : null;
+                  const indicadores = Number.isFinite(preco) && linha.preco !== '' ? indicadoresPreco(custo, preco) : null;
                   const abaixoDoCusto = indicadores != null && indicadores.lucro < 0;
                   return (
-                    <tr key={produto.id} className="border-t border-slate-200 dark:border-slate-800">
-                      <td className="py-2 pr-2">
-                        <p className="font-black text-slate-900 dark:text-white">{produto.nome}</p>
-                        <p className="text-[10px] text-slate-500">{produto.categoria}</p>
+                    <tr key={produto.id} className={TABLE_TR_CLASS}>
+                      <td className={`${TABLE_TD_CLASS} font-mono text-[11px] font-bold text-slate-500`}>
+                        {produto.codigo}
                       </td>
-                      <td className="py-2 pr-2">
+                      <td className={`${TABLE_TD_CLASS} font-black text-slate-900 dark:text-white max-w-[200px] truncate`} title={produto.nome}>
+                        {produto.nome}
+                      </td>
+                      <td className={TABLE_TD_CLASS}>
+                        <span className="px-2 py-0.5 rounded-md bg-slate-100 dark:bg-slate-800 text-slate-700 dark:text-slate-300 font-bold text-[10px] uppercase">
+                          {produto.categoria || 'OUTROS'}
+                        </span>
+                      </td>
+                      <td className={`${TABLE_TD_CLASS} text-right tabular-nums`}>
                         {custo > 0 ? (
                           <span className="font-bold text-slate-700 dark:text-slate-200">{formatarReais(custo)}</span>
                         ) : (
                           <span className="text-[10px] font-bold text-amber-700">Sem custo</span>
                         )}
                       </td>
-                      {tabela !== 'DELIVERY' && (
-                        <td className="py-2 pr-2 font-bold text-slate-600 dark:text-slate-300">
+                      {tabelaAtiva.id !== 'DELIVERY' && (
+                        <td className={`${TABLE_TD_CLASS} text-right tabular-nums font-bold text-slate-600 dark:text-slate-300`}>
                           {formatarReais(Number(produto.precoRecarga) || 0)}
                         </td>
                       )}
-                      <td className="py-2 pr-2">
+                      <td className={`${TABLE_TD_CLASS} text-right`}>
                         <input
                           type="number"
                           min={0}
@@ -435,42 +661,121 @@ export const TabelasPrecoCadastro: React.FC<Props> = ({ produtos, podeEditar, bu
                           disabled={!podeEditar}
                           value={linha.preco}
                           onChange={(e) => atualizar(produto, { preco: e.target.value })}
-                          aria-label={`Preço de ${produto.nome}`}
-                          placeholder={tabela === 'DELIVERY' ? '0,00' : 'Usa o preço de venda'}
-                          className="w-28 p-2 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 text-slate-900 dark:text-white font-bold"
+                          aria-label={`Preço de ${rotuloProduto(produto)}`}
+                          placeholder={tabelaAtiva.id === 'DELIVERY' ? '0,00' : 'Usa Delivery'}
+                          className="w-24 px-2 py-0.5 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 text-slate-900 dark:text-white font-bold text-right text-xs"
                         />
                       </td>
-                      <td className={`py-2 pr-2 font-bold ${abaixoDoCusto ? 'text-rose-700' : 'text-slate-700 dark:text-slate-200'}`}>
+                      <td className={`${TABLE_TD_CLASS} text-right tabular-nums font-bold ${abaixoDoCusto ? 'text-rose-700' : 'text-slate-700 dark:text-slate-200'}`}>
                         {indicadores ? formatarPercentual(indicadores.markup) : '—'}
                       </td>
-                      <td className={`py-2 pr-2 font-bold ${abaixoDoCusto ? 'text-rose-700' : 'text-slate-700 dark:text-slate-200'}`}>
+                      <td className={`${TABLE_TD_CLASS} text-right tabular-nums font-bold ${abaixoDoCusto ? 'text-rose-700' : 'text-slate-700 dark:text-slate-200'}`}>
                         {indicadores ? formatarPercentual(indicadores.margem) : '—'}
                       </td>
-                      <td className={`py-2 pr-2 font-bold ${abaixoDoCusto ? 'text-rose-700' : 'text-emerald-700'}`}>
+                      <td className={`${TABLE_TD_CLASS} text-right tabular-nums font-bold ${abaixoDoCusto ? 'text-rose-700' : 'text-emerald-700'}`}>
                         {indicadores ? formatarReais(indicadores.lucro) : '—'}
                       </td>
-                      {tabela === 'ATACADO' && (
-                        <td className="py-2 pr-2">
+                      {tabelaAtiva.id === 'ATACADO' && (
+                        <td className={`${TABLE_TD_CLASS} text-right`}>
                           <input
                             type="number"
                             min={1}
                             disabled={!podeEditar}
                             value={linha.qtdMin}
                             onChange={(e) => atualizar(produto, { qtdMin: e.target.value })}
-                            aria-label={`Quantidade mínima de ${produto.nome}`}
+                            aria-label={`Quantidade mínima de ${rotuloProduto(produto)}`}
                             placeholder="1"
-                            className="w-20 p-2 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 text-slate-900 dark:text-white font-bold"
+                            className="w-16 px-2 py-0.5 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 text-slate-900 dark:text-white font-bold text-right text-xs"
                           />
                         </td>
                       )}
                     </tr>
                   );
-                })}
+                })
+              )}
               </tbody>
             </table>
-          </div>
-        )}
+          <DataTableFooter
+            grid={excelGrid}
+            exportFilename={`tabela-preco-${tabelaAtiva.nome.toLowerCase().replace(/\s+/g, '-')}`}
+            exportColumns={[
+              { label: 'Código', colKey: 'codigo' },
+              { label: 'Produto', colKey: 'nome' },
+              { label: 'Categoria', colKey: 'categoria' },
+              { label: 'Entrada', colKey: 'custo' },
+              { label: 'Preço Tabela', colKey: 'precoTabela' },
+              { label: 'Markup (%)', colKey: 'markup' },
+              { label: 'Margem (%)', colKey: 'margem' },
+              { label: 'Lucro', colKey: 'lucro' },
+            ]}
+          />
+        </div>
       </section>
+
+      {modalTabelaAberto && (
+        <div className="fixed inset-0 z-50 bg-black/60 backdrop-blur-xs flex items-center justify-center p-4">
+          <form
+            onSubmit={salvarConfigTabela}
+            className="w-full max-w-md rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 shadow-2xl p-5 space-y-4"
+          >
+            <div className="flex items-center justify-between">
+              <h3 className="text-sm font-black text-slate-900 dark:text-white flex items-center gap-2">
+                <Tags className="w-4 h-4 text-amber-600" />
+                <span>{tabelaEditando ? 'Editar Tabela de Preço' : 'Nova Tabela de Preço'}</span>
+              </h3>
+              <button
+                type="button"
+                onClick={() => setModalTabelaAberto(false)}
+                className="p-1 rounded-lg text-slate-400 hover:text-slate-700 dark:hover:text-white"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <div className="space-y-3">
+              <div>
+                <label className="block font-bold text-slate-700 dark:text-slate-300 mb-1">Nome da Tabela *</label>
+                <input
+                  type="text"
+                  required
+                  value={formTabelaNome}
+                  onChange={(e) => setFormTabelaNome(e.target.value)}
+                  placeholder="Ex: iFood, Parceiros, VIP"
+                  className="w-full p-2.5 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 text-slate-900 dark:text-white font-bold"
+                />
+              </div>
+
+              <div>
+                <label className="block font-bold text-slate-700 dark:text-slate-300 mb-1">Descrição (Opcional)</label>
+                <input
+                  type="text"
+                  value={formTabelaDescricao}
+                  onChange={(e) => setFormTabelaDescricao(e.target.value)}
+                  placeholder="Ex: Preços especiais para clientes recorrentes"
+                  className="w-full p-2.5 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 text-slate-900 dark:text-white"
+                />
+              </div>
+            </div>
+
+            <div className="flex items-center justify-end gap-2 pt-2 border-t border-slate-200 dark:border-slate-800">
+              <button
+                type="button"
+                onClick={() => setModalTabelaAberto(false)}
+                className="px-3.5 py-2 rounded-xl bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300 font-bold"
+              >
+                Cancelar
+              </button>
+              <button
+                type="submit"
+                disabled={salvandoTabela}
+                className="px-4 py-2 rounded-xl bg-amber-500 hover:bg-amber-400 text-slate-950 font-black disabled:opacity-50"
+              >
+                {salvandoTabela ? 'Salvando...' : tabelaEditando ? 'Salvar Tabela' : 'Criar Tabela'}
+              </button>
+            </div>
+          </form>
+        </div>
+      )}
     </div>
   );
 };

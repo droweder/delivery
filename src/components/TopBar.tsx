@@ -74,19 +74,14 @@ export const TopBar: React.FC<TopBarProps> = ({
 
   const hora = agora.toLocaleTimeString('pt-BR', { hour: '2-digit', minute: '2-digit' });
   const dataHoje = agora.toLocaleDateString('pt-BR', { day: '2-digit', month: '2-digit', year: 'numeric' });
-  const linhaCaixa = [
-    operadorNome || 'Caixa',
-    dataHoje,
-    hora,
-    turnosNaRua > 0 ? `${turnosNaRua} turno${turnosNaRua > 1 ? 's' : ''} na rua` : 'sem turno na rua',
-  ].join(' · ');
+  const linhaPrefixo = `${operadorNome || 'Caixa'} · ${dataHoje} · ${hora}`;
 
   return (
     <>
       <header className="sticky top-0 z-30 glass-topbar text-white shadow-lg">
-        <div className="w-full px-3 sm:px-4 lg:px-5 h-14 flex items-center gap-2.5">
+        <div className="w-full px-2.5 sm:px-4 lg:px-5 min-h-14 py-1.5 md:py-0 md:h-14 flex flex-wrap md:flex-nowrap items-center justify-between gap-x-2.5 gap-y-1.5">
           {/* Left Side: Mobile Menu Button + Current Active Module Title */}
-          <div className="flex items-center gap-2 sm:gap-2.5 min-w-0 shrink-0 max-w-[220px] lg:max-w-[260px]">
+          <div className="flex items-center gap-2 sm:gap-2.5 min-w-0 flex-1 md:flex-initial md:max-w-[270px]">
             {/* Toggle Mobile Menu Button */}
             <button
               onClick={() => setMobileSidebarOpen(true)}
@@ -115,8 +110,12 @@ export const TopBar: React.FC<TopBarProps> = ({
                     </span>
                   )}
                 </div>
-                <p className="text-[11px] font-medium text-slate-300 truncate">
-                  {linhaCaixa}
+                <p className="text-[11px] font-medium text-slate-300 truncate flex items-center gap-1.5">
+                  <span className="truncate">{linhaPrefixo}</span>
+                  <span className="text-slate-500">·</span>
+                  <span className={turnosNaRua > 0 ? 'text-emerald-300 font-bold shrink-0' : 'text-amber-300 font-bold shrink-0'}>
+                    {turnosNaRua > 0 ? `${turnosNaRua} turno${turnosNaRua > 1 ? 's' : ''} na rua` : 'sem turno na rua'}
+                  </span>
                 </p>
               </div>
             </div>
@@ -124,12 +123,12 @@ export const TopBar: React.FC<TopBarProps> = ({
 
           <div
             id="topbar-tabs-slot"
-            className="flex-1 min-w-0 flex items-center justify-end overflow-x-auto [scrollbar-width:none] [-ms-overflow-style:none] [&::-webkit-scrollbar]:hidden"
+            className="order-3 w-full md:order-none md:w-auto md:flex-1 min-w-0 flex items-center md:justify-end overflow-x-auto [scrollbar-width:none] [-ms-overflow-style:none] [&::-webkit-scrollbar]:hidden empty:hidden"
           />
 
           <div
             id="topbar-actions-slot"
-            className="flex items-center justify-end gap-1.5 shrink-0 max-w-[58%] overflow-x-auto [scrollbar-width:none] [-ms-overflow-style:none] [&::-webkit-scrollbar]:hidden"
+            className="order-2 md:order-none flex items-center justify-end gap-1.5 shrink-0 md:max-w-[58%] overflow-x-auto [scrollbar-width:none] [-ms-overflow-style:none] [&::-webkit-scrollbar]:hidden empty:hidden"
           />
         </div>
       </header>

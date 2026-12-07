@@ -90,11 +90,20 @@ export interface ServerRouteContext {
     perfil: string;
     login: string;
     tokenVersion?: number;
+    [key: string]: any;
   }, expiresInSeconds?: number) => string;
+  verificarTokenJwt: (token: string) => any;
   hashSenha: (plain: string) => string;
   verificarSenha: (plain: string, stored?: string) => boolean;
   gerarProximoCodigoPedido: (empresaId?: string) => Promise<string>;
   gerarProximoNumeroOp: (empresaId?: string) => Promise<string>;
+  gerarOpsAutomaticasParaPedido: (params: {
+    pedido: Pedido;
+    empId: string;
+    origemLabel?: string;
+    estoqueAntesPorProduto?: Map<string, number>;
+    persistirSupabase?: boolean;
+  }) => Promise<OrdemProducao[]>;
   registrarMovimentacaoEstoque: (params: {
     produtoId: string;
     empresaId?: string;

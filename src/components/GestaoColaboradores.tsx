@@ -1,5 +1,8 @@
 import React, { useState, useRef, useEffect } from 'react';
 import { Colaborador, Role, Usuario } from '../types';
+import { ExcelFilterBadgeBar, ExcelTh } from './ExcelColumnFilter';
+import { DataTableFooter, RowActionMenu, TABLE_TD_CLASS, TABLE_TH_CLASS, TABLE_THEAD_CLASS, TABLE_TR_CLASS, TableEmptyRow } from './DataTable';
+import { useExcelGrid } from '../lib/excelGrid';
 import {
   Users,
   UserPlus,
@@ -334,6 +337,18 @@ export const GestaoColaboradores: React.FC<Props> = ({
 
   const cargosUnicos = Array.from(new Set(colaboradores.map((c) => c.cargo).filter(Boolean)));
 
+  const excelColab = useExcelGrid(
+    colaboradoresFiltrados,
+    {
+      nome: (c) => c.nome,
+      cargo: (c) => c.cargo || '',
+      status: (c) => c.status,
+      telefone: (c) => c.telefone || '',
+      usuario: (c) => usuarios.find((u) => u.id === c.usuarioIdVinculado)?.nome || '',
+    },
+    { defaultPageSize: 25 }
+  );
+
   return (
     <div className="space-y-4 animate-fade-in">
       {/* Hidden File Input for OCR */}
@@ -407,42 +422,50 @@ export const GestaoColaboradores: React.FC<Props> = ({
         </div>
       ) : (
         <div className="bg-[#eaecf0] dark:bg-slate-900/90 rounded-2xl border border-slate-300 dark:border-slate-800 shadow-xs overflow-hidden">
+          <div className="p-2 empty:hidden">
+            <ExcelFilterBadgeBar grid={excelColab} />
+          </div>
           <div className="overflow-x-auto">
             <table className="w-full text-left border-collapse text-xs">
-              <thead>
-                <tr className="border-b border-slate-200 dark:border-slate-800 bg-slate-50/80 dark:bg-slate-800/60 text-[11px] font-bold uppercase tracking-wider text-slate-500 dark:text-slate-400 select-none">
-                  <th className="py-2 px-3">Colaborador / Cargo</th>
-                  <th className="py-2 px-3 text-center">Status</th>
-                  <th className="py-2 px-3">Telefone</th>
-                  <th className="py-2 px-3">Documentos (CPF / CNH)</th>
-                  <th className="py-2 px-3">Usuário App Vinculado</th>
-                  <th className="py-2 px-3 text-center">Admissão</th>
-                  <th className="py-2 px-3 text-center">Demissão</th>
-                  <th className="py-2 px-3 text-right">Ações</th>
+              <thead className={TABLE_THEAD_CLASS}>
+                <tr>
+                  <ExcelTh label="Colaborador" colKey="nome" grid={excelColab} />
+                  <ExcelTh label="Cargo" colKey="cargo" grid={excelColab} />
+                  <ExcelTh label="Status" colKey="status" grid={excelColab} align="center" />
+                  <ExcelTh label="Telefone" colKey="telefone" grid={excelColab} />
+                  <ExcelTh label="Usuário App" colKey="usuario" grid={excelColab} />
+                  <th scope="col" className={`${TABLE_TH_CLASS} text-right`}>Ações</th>
                 </tr>
               </thead>
               <tbody className="divide-y divide-slate-100 dark:divide-slate-800/80 font-medium">
-                {colaboradoresFiltrados.map((c) => {
+                {excelColab.pagedRows.length === 0 ? (
+                  <TableEmptyRow
+                    colSpan={6}
+                    hasActiveFilters={excelColab.hasActiveFilters}
+                    onClearFilters={excelColab.clearAllFilters}
+                    emptyMessage="Nenhum colaborador encontrado."
+                  />
+                ) : excelColab.pagedRows.map((c) => {
                   const usuarioVinculado = usuarios.find((u) => u.id === c.usuarioIdVinculado);
 
                   return (
                     <tr
                       key={c.id}
-                      className="hover:bg-blue-50/40 dark:hover:bg-slate-800/40 transition-colors group"
+                      className={`${TABLE_TR_CLASS} group`}
                     >
-                      <td className="py-1.5 px-3">
-                        <div>
-                          <span className="font-bold text-slate-900 dark:text-white text-xs block">
-                            {c.nome}
-                          </span>
-                          <span className="text-[11px] font-semibold text-blue-600 dark:text-blue-400">
-                            {c.cargo}
-                          </span>
-                        </div>
+                      <td className={TABLE_TD_CLASS}>
+                        <span className="font-bold text-slate-900 dark:text-white text-xs truncate max-w-[180px] block" title={c.nome}>
+                          {c.nome}
+                        </span>
                       </td>
-                      <td className="py-1.5 px-3 text-center">
+                      <td className={TABLE_TD_CLASS}>
+                        <span className="text-[11px] font-semibold text-blue-600 dark:text-blue-400">
+                          {c.cargo || '—'}
+                        </span>
+                      </td>
+                      <td className={`${TABLE_TD_CLASS} text-center`}>
                         <span
-                          className={`inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full text-[10px] font-semibold ${
+                          className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-semibold ${
                             c.status === 'ATIVO'
                               ? 'bg-emerald-100 text-emerald-800 dark:bg-emerald-950/80 dark:text-emerald-300'
                               : c.status === 'INATIVO'
@@ -458,28 +481,14 @@ export const GestaoColaboradores: React.FC<Props> = ({
                           {c.status}
                         </span>
                       </td>
-                      <td className="py-1.5 px-3">
+                      <td className={TABLE_TD_CLASS}>
                         <span className="text-slate-600 dark:text-slate-300 font-semibold">
                           {c.telefone || 'Sem telefone'}
                         </span>
                       </td>
-                      <td className="py-1.5 px-3">
-                        <div className="flex flex-col gap-0.5">
-                          {c.cpf && (
-                            <span className="font-mono text-slate-700 dark:text-slate-300">
-                              CPF: {c.cpf}
-                            </span>
-                          )}
-                          {c.cnh && (
-                            <span className="font-mono text-slate-500 dark:text-slate-400 text-[10px]">
-                              CNH: {c.cnh} ({c.categoriaCnh || 'N/I'})
-                            </span>
-                          )}
-                        </div>
-                      </td>
-                      <td className="py-1.5 px-3">
+                      <td className={TABLE_TD_CLASS}>
                         {usuarioVinculado ? (
-                          <span className="inline-flex items-center gap-1.5 text-emerald-600 dark:text-emerald-400 font-bold text-xs">
+                          <span className="inline-flex items-center gap-1 text-emerald-600 dark:text-emerald-400 font-bold text-xs">
                             <UserCheck className="w-3.5 h-3.5 shrink-0" />
                             <span>{usuarioVinculado.nome}</span>
                           </span>
@@ -487,33 +496,22 @@ export const GestaoColaboradores: React.FC<Props> = ({
                           <span className="text-slate-400 text-[11px]">—</span>
                         )}
                       </td>
-                      <td className="py-1.5 px-3 text-center whitespace-nowrap">
-                        <span className="text-slate-600 dark:text-slate-300 text-xs">
-                          {formatarDataPtBr(c.dataAdmissao)}
-                        </span>
-                      </td>
-                      <td className="py-1.5 px-3 text-center whitespace-nowrap">
-                        <span className={`text-xs ${c.dataDemissao ? 'text-rose-600 dark:text-rose-400 font-semibold' : 'text-slate-400'}`}>
-                          {formatarDataPtBr(c.dataDemissao)}
-                        </span>
-                      </td>
-                      <td className="py-1.5 px-3 text-right">
-                        <div className="flex items-center justify-end gap-1">
-                          <button
-                            onClick={() => abrirModalEdicao(c)}
-                            title="Editar colaborador"
-                            className="p-1.5 rounded-lg text-blue-600 hover:bg-blue-50 dark:hover:bg-blue-950/40 transition-colors"
-                          >
-                            <Edit2 className="w-3.5 h-3.5" />
-                          </button>
-                          <button
-                            onClick={() => handleExcluir(c)}
-                            title="Excluir colaborador"
-                            className="p-1.5 rounded-lg text-rose-500 hover:bg-rose-50 dark:hover:bg-rose-950/40 transition-colors"
-                          >
-                            <Trash2 className="w-3.5 h-3.5" />
-                          </button>
-                        </div>
+                      <td className={`${TABLE_TD_CLASS} text-right`}>
+                        <RowActionMenu
+                          primary={{
+                            label: 'Editar',
+                            icon: <Edit2 className="w-3 h-3" />,
+                            onClick: () => abrirModalEdicao(c),
+                          }}
+                          items={[
+                            {
+                              label: 'Excluir Colaborador',
+                              icon: <Trash2 className="w-3.5 h-3.5" />,
+                              variant: 'danger',
+                              onClick: () => handleExcluir(c),
+                            },
+                          ]}
+                        />
                       </td>
                     </tr>
                   );
@@ -522,11 +520,17 @@ export const GestaoColaboradores: React.FC<Props> = ({
             </table>
           </div>
 
-          <div className="py-2 px-3.5 border-t border-slate-200 dark:border-slate-800 bg-slate-50/50 dark:bg-slate-800/40 flex flex-col sm:flex-row items-center justify-between text-xs text-slate-500 dark:text-slate-400 gap-2">
-            <span>
-              Mostrando <strong>{colaboradoresFiltrados.length}</strong> de <strong>{colaboradores.length}</strong> colaboradores cadastrados
-            </span>
-          </div>
+          <DataTableFooter
+            grid={excelColab}
+            exportFilename="colaboradores"
+            exportColumns={[
+              { label: 'Colaborador', colKey: 'nome' },
+              { label: 'Cargo', colKey: 'cargo' },
+              { label: 'Status', colKey: 'status' },
+              { label: 'Telefone', colKey: 'telefone' },
+              { label: 'Usuário App', colKey: 'usuario' },
+            ]}
+          />
         </div>
       )}
 

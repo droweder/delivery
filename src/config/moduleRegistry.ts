@@ -7,6 +7,7 @@ import {
   ClipboardList,
   DollarSign,
   Factory,
+  FileSpreadsheet,
   Layers,
   MapPin,
   Package,
@@ -23,7 +24,7 @@ import {
 import { Empresa, MainTab, ModuloSistema, Usuario } from '../types';
 import { empresaPossuiModulo } from './modulesCatalog';
 
-export type ModuleMenuGroup = 'operacional' | 'estoque' | 'gestao' | 'cadastros' | 'config' | 'campo';
+export type ModuleMenuGroup = 'operacional' | 'financeiro' | 'estoque' | 'cadastros' | 'gestao';
 
 export interface ModuleTabDefinition {
   id: MainTab;
@@ -58,8 +59,8 @@ export const MODULE_TABS: ModuleTabDefinition[] = [
   {
     id: 'pdv',
     requiredModule: 'core_pdv',
-    label: 'Atendimento',
-    shortLabel: 'Atendimento',
+    label: 'PDV / Atendimento',
+    shortLabel: 'PDV',
     subtitle: 'Emissão rápida de vendas e atendimento ao cliente',
     descricao: 'Emissão rápida de vendas e atendimento ao cliente',
     group: 'operacional',
@@ -89,8 +90,8 @@ export const MODULE_TABS: ModuleTabDefinition[] = [
   {
     id: 'producao',
     requiredModule: 'producao',
-    label: 'Gestão de Produtos',
-    shortLabel: 'Produtos',
+    label: 'Ordens de Produção',
+    shortLabel: 'Produção',
     subtitle: 'Ordens de produção, preparo e consumo de insumos',
     descricao: 'Ordens de produção, receitas e fichas técnicas',
     group: 'operacional',
@@ -105,8 +106,8 @@ export const MODULE_TABS: ModuleTabDefinition[] = [
   {
     id: 'despacho',
     requiredModule: 'delivery_rotas',
-    label: 'Expedição & Rotas',
-    shortLabel: 'Expedição',
+    label: 'Despacho & Rotas',
+    shortLabel: 'Despacho',
     subtitle: 'Controle de entregadores e despacho em tempo real',
     descricao: 'Despacho Kanban e rastreamento de entregas',
     group: 'operacional',
@@ -120,17 +121,58 @@ export const MODULE_TABS: ModuleTabDefinition[] = [
   {
     id: 'acerto',
     requiredModule: 'acerto_financeiro',
-    label: 'Fechamento de Caixa',
-    shortLabel: 'Fechamento',
-    subtitle: 'Conferência de valores, trocos e prestação de contas',
-    descricao: 'Conferência de valores, trocos e entregadores',
+    label: 'Acerto & Jornadas',
+    shortLabel: 'Acerto',
+    subtitle: 'Acerto de entregadores, jornadas de frota e histórico',
+    descricao: 'Conferência de caixa dos entregadores e jornadas de frota',
     group: 'operacional',
     icon: DollarSign,
     color: 'text-emerald-400',
     badgeType: 'entregues',
     badgeClass: 'bg-emerald-400 text-slate-950 font-black',
     canUserAccess: (u, isSuper) =>
-      isSuper || u.perfil === 'ADMIN' || Boolean(u.permissoes?.realizarAcertoCaixa),
+      isSuper ||
+      u.perfil === 'ADMIN' ||
+      Boolean(u.permissoes?.realizarAcertoCaixa || u.permissoes?.gerenciarJornadas),
+  },
+  {
+    id: 'contas_pagar',
+    requiredModule: 'acerto_financeiro',
+    label: 'Contas a Pagar',
+    shortLabel: 'A Pagar',
+    subtitle: 'Lançamentos, vencimentos e baixa de despesas e fornecedores',
+    descricao: 'Gestão de títulos e despesas a pagar',
+    group: 'financeiro',
+    icon: FileSpreadsheet,
+    color: 'text-rose-400',
+    canUserAccess: (u, isSuper) =>
+      isSuper || u.perfil === 'ADMIN' || Boolean(u.permissoes?.gerenciarContasPagar),
+  },
+  {
+    id: 'contas_receber',
+    requiredModule: 'acerto_financeiro',
+    label: 'Contas a Receber / Fiado',
+    shortLabel: 'A Receber',
+    subtitle: 'Régua de cobrança, aging de dívidas e baixa de fiado',
+    descricao: 'Cobrança e recebimento de clientes no fiado',
+    group: 'financeiro',
+    icon: Users,
+    color: 'text-amber-400',
+    canUserAccess: (u, isSuper) =>
+      isSuper || u.perfil === 'ADMIN' || Boolean(u.permissoes?.gerenciarContasReceber),
+  },
+  {
+    id: 'ger_dre',
+    requiredModule: 'acerto_financeiro',
+    label: 'DRE & Fechamento',
+    shortLabel: 'DRE',
+    subtitle: 'Demonstrativo de resultados e conciliação do período',
+    descricao: 'DRE e conciliação financeira',
+    group: 'financeiro',
+    icon: DollarSign,
+    color: 'text-emerald-400',
+    canUserAccess: (u, isSuper) =>
+      isSuper || u.perfil === 'ADMIN' || Boolean(u.permissoes?.verDreFinanceiro),
   },
   {
     id: 'estoque',
@@ -148,8 +190,8 @@ export const MODULE_TABS: ModuleTabDefinition[] = [
   {
     id: 'vasilhames',
     requiredModule: 'vasilhames',
-    label: 'Controle de Embalagens',
-    shortLabel: 'Embalagens',
+    label: 'Vasilhames & Cascos',
+    shortLabel: 'Vasilhames',
     subtitle: 'Gestão de retornáveis, botijões P13, galões 20L e comodatos',
     descricao: 'Balanço de botijões P13, P45, galões 20L e cascos',
     group: 'estoque',
@@ -161,7 +203,7 @@ export const MODULE_TABS: ModuleTabDefinition[] = [
   {
     id: 'gerencia',
     requiredModule: 'acerto_financeiro',
-    label: 'Indicadores',
+    label: 'Dashboard Gerencial',
     shortLabel: 'Indicadores',
     subtitle: 'Faturamento, volume e meios de pagamento do período',
     descricao: 'Indicadores de vendas e operação',
@@ -181,19 +223,6 @@ export const MODULE_TABS: ModuleTabDefinition[] = [
     group: 'gestao',
     icon: Truck,
     color: 'text-sky-400',
-    canUserAccess: (u, isSuper) =>
-      isSuper || u.perfil === 'ADMIN' || Boolean(u.permissoes?.verDashboardGerencial),
-  },
-  {
-    id: 'ger_dre',
-    requiredModule: 'acerto_financeiro',
-    label: 'DRE & Fechamento',
-    shortLabel: 'DRE',
-    subtitle: 'Demonstrativo de resultados e conciliação do período',
-    descricao: 'DRE e conciliação financeira',
-    group: 'gestao',
-    icon: DollarSign,
-    color: 'text-emerald-400',
     canUserAccess: (u, isSuper) =>
       isSuper || u.perfil === 'ADMIN' || Boolean(u.permissoes?.verDashboardGerencial),
   },
@@ -219,30 +248,18 @@ export const MODULE_TABS: ModuleTabDefinition[] = [
     group: 'cadastros',
     icon: Tags,
     color: 'text-amber-300',
-    canUserAccess: acessoCadastro,
+    canUserAccess: (u, isSuper) => isSuper || u.perfil === 'ADMIN',
   },
   {
     id: 'cad_clientes',
     requiredModule: 'core_pdv',
     label: 'Clientes',
     shortLabel: 'Clientes',
-    subtitle: 'Cadastro, endereço, fiado e último pedido',
-    descricao: 'Cadastro de clientes e fiado',
+    subtitle: 'Cadastro, endereço, cashback e último pedido',
+    descricao: 'Cadastro de clientes',
     group: 'cadastros',
     icon: Users,
     color: 'text-blue-400',
-    canUserAccess: acessoCadastro,
-  },
-  {
-    id: 'cad_regras',
-    requiredModule: 'core_pdv',
-    label: 'Regras de Negócio',
-    shortLabel: 'Regras',
-    subtitle: 'Promoções, cashback e limite de venda',
-    descricao: 'Regras comerciais da empresa',
-    group: 'cadastros',
-    icon: BadgePercent,
-    color: 'text-rose-400',
     canUserAccess: acessoCadastro,
   },
   {
@@ -308,17 +325,29 @@ export const MODULE_TABS: ModuleTabDefinition[] = [
     canUserAccess: acessoCadastro,
   },
   {
+    id: 'config_regras',
+    requiredModule: 'core_pdv',
+    label: 'Regras de Negócio',
+    shortLabel: 'Regras',
+    subtitle: 'Operação, canais de venda, promoções, cupons e limites',
+    descricao: 'Regras operacionais e comerciais da empresa',
+    group: 'gestao',
+    icon: BadgePercent,
+    color: 'text-rose-400',
+    canUserAccess: (u, isSuper) =>
+      isSuper || u.perfil === 'ADMIN' || Boolean(u.permissoes?.configurarRegrasNegocio),
+  },
+  {
     id: 'plano',
     requiredModule: 'core_pdv',
     label: 'Meu Plano & Módulos',
     shortLabel: 'Meu Plano',
     subtitle: 'Assinatura, quotas de uso, testes grátis e contratação de módulos',
     descricao: 'Consumo do plano, módulos contratados e upgrades',
-    group: 'config',
+    group: 'gestao',
     icon: Sparkles,
     color: 'text-amber-400',
-    canUserAccess: (u, isSuper) =>
-      isSuper || u.perfil === 'ADMIN' || u.perfil === 'GERENTE',
+    canUserAccess: (u, isSuper) => isSuper || u.perfil === 'ADMIN',
   },
   {
     id: 'entregador',
@@ -327,7 +356,7 @@ export const MODULE_TABS: ModuleTabDefinition[] = [
     shortLabel: 'Entregador',
     subtitle: 'Interface mobile otimizada para campo e entregas offline',
     descricao: 'Aplicativo móvel de entregas offline-first',
-    group: 'campo',
+    group: 'operacional',
     icon: Smartphone,
     color: 'text-amber-400',
     badgeType: 'campo',
@@ -348,12 +377,11 @@ export const MODULE_TABS_BY_ID: Record<MainTab, ModuleTabDefinition> = MODULE_TA
 );
 
 export const MODULE_GROUPS: Array<{ key: ModuleMenuGroup; title: string }> = [
-  { key: 'operacional', title: 'Operação' },
+  { key: 'operacional', title: 'Operacional' },
+  { key: 'financeiro', title: 'Financeiro' },
   { key: 'estoque', title: 'Estoque' },
-  { key: 'gestao', title: 'Gestão' },
   { key: 'cadastros', title: 'Cadastros' },
-  { key: 'config', title: 'Configurações' },
-  { key: 'campo', title: 'Campo' },
+  { key: 'gestao', title: 'Gestão & Sistema' },
 ];
 
 export function isTabAllowed(
@@ -390,22 +418,24 @@ export function getFirstAllowedTab(
     'pdv',
     'pedidos',
     'despacho',
+    'acerto',
+    'contas_pagar',
+    'contas_receber',
+    'ger_dre',
     'gerencia',
     'ger_produtividade',
-    'ger_dre',
-    'acerto',
     'estoque',
     'vasilhames',
     'producao',
     'cad_produtos',
     'cad_tabelas',
     'cad_clientes',
-    'cad_regras',
     'cad_colaboradores',
     'cad_usuarios',
     'cad_cargos',
     'cad_veiculos',
     'cad_bairros',
+    'config_regras',
     'plano',
     'entregador',
   ];
@@ -425,14 +455,18 @@ export function parseTabFromUrl(): MainTab | null {
   const queryTab = params.get('tab');
   if (queryTab === 'usuarios') return 'cad_usuarios';
   if (queryTab === 'cadastros') return 'cad_produtos';
+  if (queryTab === 'cad_regras') return 'config_regras';
   if (queryTab === 'jornadas') return 'acerto';
+  if (queryTab === 'caixa_balcao') return 'pdv';
   if (queryTab && queryTab in MODULE_TABS_BY_ID) {
     return queryTab as MainTab;
   }
   const segment = window.location.pathname.replace(/^\/+|\/+$/g, '').split('/')[0];
   if (segment === 'usuarios') return 'cad_usuarios';
   if (segment === 'cadastros') return 'cad_produtos';
+  if (segment === 'cad_regras') return 'config_regras';
   if (segment === 'jornadas') return 'acerto';
+  if (segment === 'caixa_balcao') return 'pdv';
   if (segment && segment in MODULE_TABS_BY_ID) {
     return segment as MainTab;
   }

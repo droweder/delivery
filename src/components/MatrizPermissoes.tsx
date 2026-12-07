@@ -1,4 +1,5 @@
 import React, { useCallback, useEffect, useState } from 'react';
+import { TABLE_TH_CLASS, TABLE_THEAD_CLASS, TABLE_TR_CLASS } from './DataTable';
 import {
   Activity,
   Building2,
@@ -295,12 +296,12 @@ export const MatrizPermissoes: React.FC<MatrizPermissoesProps> = ({
           ) : (
             <div className="overflow-x-auto">
               <table className="w-full text-left border-collapse text-xs">
-                <thead>
-                  <tr className="border-b border-slate-800 bg-slate-800/60 text-[11px] font-bold uppercase tracking-wider text-slate-400 select-none">
-                    <th className="py-2.5 px-3">Funcionalidade / Regra</th>
-                    <th className="py-2.5 px-3">Categoria</th>
+                <thead className={TABLE_THEAD_CLASS}>
+                  <tr>
+                    <th scope="col" className={TABLE_TH_CLASS}>Funcionalidade / Regra</th>
+                    <th scope="col" className={TABLE_TH_CLASS}>Categoria</th>
                     {colunas.map((c) => (
-                      <th key={c.perfil} className="py-2.5 px-3 text-center">
+                      <th key={c.perfil} scope="col" className={`${TABLE_TH_CLASS} text-center`}>
                         <div>{c.label}</div>
                         {!c.editavel && (
                           <span className="text-[9px] text-slate-500 font-normal lowercase">fixo</span>
@@ -438,19 +439,19 @@ export const MatrizPermissoes: React.FC<MatrizPermissoesProps> = ({
           ) : (
             <div className="overflow-x-auto max-h-[520px]">
               <table className="w-full text-left border-collapse text-xs">
-                <thead className="sticky top-0 bg-slate-900 border-b border-slate-800 text-[11px] font-bold uppercase tracking-wider text-slate-400">
+                <thead className={TABLE_THEAD_CLASS}>
                   <tr>
-                    <th className="py-2 px-3">Data / Hora</th>
-                    <th className="py-2 px-3">Usuário</th>
-                    <th className="py-2 px-3">Ação</th>
-                    <th className="py-2 px-3">Entidade</th>
-                    <th className="py-2 px-3">Detalhes</th>
+                    <th scope="col" className={TABLE_TH_CLASS}>Data / Hora</th>
+                    <th scope="col" className={TABLE_TH_CLASS}>Usuário</th>
+                    <th scope="col" className={TABLE_TH_CLASS}>Ação</th>
+                    <th scope="col" className={TABLE_TH_CLASS}>Entidade</th>
+                    <th scope="col" className={TABLE_TH_CLASS}>Detalhes</th>
                   </tr>
                 </thead>
-                <tbody className="divide-y divide-slate-800/80">
+                <tbody className="divide-y divide-slate-200 dark:divide-slate-800/80">
                   {logs.map((log) => (
-                    <tr key={log.id} className="hover:bg-slate-800/40">
-                      <td className="py-2 px-3 whitespace-nowrap font-mono text-[11px] text-slate-400">
+                    <tr key={log.id} className={TABLE_TR_CLASS}>
+                      <td className="py-2 px-3 whitespace-nowrap font-mono tabular-nums text-[11px] text-slate-500 dark:text-slate-400">
                         {new Date(log.criadoEm).toLocaleString('pt-BR')}
                       </td>
                       <td className="py-2 px-3 whitespace-nowrap font-bold text-white">

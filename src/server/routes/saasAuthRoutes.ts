@@ -28,11 +28,17 @@ const DEFAULT_PERMISSOES_PERFIL: Record<PerfilUsuario, PermissoesUsuario> = {
     cancelarPedidos: true,
     editarPedidos: true,
     devolverPedidos: true,
+    operarCaixaBalcao: true,
     realizarAcertoCaixa: true,
+    gerenciarJornadas: true,
+    gerenciarContasPagar: true,
+    gerenciarContasReceber: true,
+    verDreFinanceiro: true,
     ajustarEstoque: true,
     verDashboardGerencial: true,
     acessarCadastros: true,
     gerenciarUsuarios: true,
+    configurarRegrasNegocio: true,
     importarErp: true,
   },
   ADMIN: {
@@ -41,11 +47,17 @@ const DEFAULT_PERMISSOES_PERFIL: Record<PerfilUsuario, PermissoesUsuario> = {
     cancelarPedidos: true,
     editarPedidos: true,
     devolverPedidos: true,
+    operarCaixaBalcao: true,
     realizarAcertoCaixa: true,
+    gerenciarJornadas: true,
+    gerenciarContasPagar: true,
+    gerenciarContasReceber: true,
+    verDreFinanceiro: true,
     ajustarEstoque: true,
     verDashboardGerencial: true,
     acessarCadastros: true,
     gerenciarUsuarios: true,
+    configurarRegrasNegocio: true,
     importarErp: true,
   },
   GERENTE: {
@@ -54,11 +66,17 @@ const DEFAULT_PERMISSOES_PERFIL: Record<PerfilUsuario, PermissoesUsuario> = {
     cancelarPedidos: true,
     editarPedidos: true,
     devolverPedidos: true,
+    operarCaixaBalcao: true,
     realizarAcertoCaixa: true,
+    gerenciarJornadas: true,
+    gerenciarContasPagar: false,
+    gerenciarContasReceber: true,
+    verDreFinanceiro: false,
     ajustarEstoque: true,
     verDashboardGerencial: true,
     acessarCadastros: true,
     gerenciarUsuarios: false,
+    configurarRegrasNegocio: false,
     importarErp: true,
   },
   ATENDENTE_PDV: {
@@ -67,11 +85,17 @@ const DEFAULT_PERMISSOES_PERFIL: Record<PerfilUsuario, PermissoesUsuario> = {
     cancelarPedidos: false,
     editarPedidos: true,
     devolverPedidos: false,
+    operarCaixaBalcao: false,
     realizarAcertoCaixa: false,
+    gerenciarJornadas: false,
+    gerenciarContasPagar: false,
+    gerenciarContasReceber: false,
+    verDreFinanceiro: false,
     ajustarEstoque: false,
     verDashboardGerencial: false,
-    acessarCadastros: true,
+    acessarCadastros: false,
     gerenciarUsuarios: false,
+    configurarRegrasNegocio: false,
     importarErp: false,
   },
   ENTREGADOR: {
@@ -80,11 +104,17 @@ const DEFAULT_PERMISSOES_PERFIL: Record<PerfilUsuario, PermissoesUsuario> = {
     cancelarPedidos: false,
     editarPedidos: false,
     devolverPedidos: true,
+    operarCaixaBalcao: false,
     realizarAcertoCaixa: false,
+    gerenciarJornadas: false,
+    gerenciarContasPagar: false,
+    gerenciarContasReceber: false,
+    verDreFinanceiro: false,
     ajustarEstoque: false,
     verDashboardGerencial: false,
     acessarCadastros: false,
     gerenciarUsuarios: false,
+    configurarRegrasNegocio: false,
     importarErp: false,
   },
 };
@@ -889,6 +919,9 @@ export function registerSaasAuthSecurityRoutes(app: Express, ctx: ServerRouteCon
       if (alvo.perfil === 'SUPER_ADMIN' && !req.isSuperAdmin) {
         return res.status(403).json({ error: 'Operação não permitida.' });
       }
+      if (alvo.perfil === 'ADMIN' && !req.isSuperAdmin && req.user?.perfil !== 'ADMIN') {
+        return res.status(403).json({ error: 'Apenas o proprietário (ADMIN) pode assumir a sessão de outro ADMIN.' });
+      }
 
       const tokenJwt = ctx.gerarTokenJwt({
         userId: alvo.id,
@@ -1419,8 +1452,18 @@ export function registerSaasAuthSecurityRoutes(app: Express, ctx: ServerRouteCon
       Record<PerfilUsuario, Partial<PermissoesUsuario>>
     >;
 
-    const perfisEditaveis: PerfilUsuario[] = ['ADMIN', 'GERENTE', 'ATENDENTE_PDV', 'ENTREGADOR'];
+    const podeEditarAdminTemplate = req.isSuperAdmin || req.user?.perfil === 'ADMIN';
+    if (payload.ADMIN && !podeEditarAdminTemplate) {
+      return res.status(403).json({ error: 'Apenas o proprietário (ADMIN) pode alterar as permissões do perfil ADMIN.' });
+    }
+
+    const perfisEditaveis: PerfilUsuario[] = podeEditarAdminTemplate
+      ? ['ADMIN', 'GERENTE', 'ATENDENTE_PDV', 'ENTREGADOR']
+      : ['GERENTE', 'ATENDENTE_PDV', 'ENTREGADOR'];
     const sanitizado: Partial<Record<PerfilUsuario, Partial<PermissoesUsuario>>> = {};
+    if (!podeEditarAdminTemplate && emp.permissoesCustomPerfil?.ADMIN) {
+      sanitizado.ADMIN = emp.permissoesCustomPerfil.ADMIN;
+    }
     const chavesValidas = Object.keys(DEFAULT_PERMISSOES_PERFIL.ADMIN) as Array<keyof PermissoesUsuario>;
 
     for (const perfil of perfisEditaveis) {

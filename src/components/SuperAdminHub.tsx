@@ -1,4 +1,5 @@
 import React, { useState, useEffect } from 'react';
+import { DataTable, DataTableColumn } from './DataTable';
 import {
   AlertTriangle,
   ArrowRight,
@@ -17,6 +18,7 @@ import {
   EyeOff,
   Flame,
   Globe,
+  Image as ImageIcon,
   KeyRound,
   Loader2,
   Lock,
@@ -38,6 +40,7 @@ import {
   Trash2,
   TrendingUp,
   Unlock,
+  Upload,
   UserCheck,
   Users,
   X,
@@ -69,8 +72,11 @@ import {
   consultarCnpj,
   formatarCep,
   formatarCnpj,
+  formatarCpfCnpj,
   formatarTelefone,
   isCepValido,
+  validarCpf,
+  validarCnpj,
 } from '../services/consultaApi';
 import { useFeedback } from './FeedbackSystem';
 import { MatrizPermissoes } from './MatrizPermissoes';
@@ -313,6 +319,14 @@ export const SuperAdminHub: React.FC<SuperAdminHubProps> = ({
   const [formLimitePedidosMes, setFormLimitePedidosMes] = useState(5000);
   const [formValorMensalidade, setFormValorMensalidade] = useState(199);
   const [formObservacoes, setFormObservacoes] = useState('');
+  const [formSlug, setFormSlug] = useState('');
+  const [formLogoUrl, setFormLogoUrl] = useState('');
+  const [enviandoLogo, setEnviandoLogo] = useState(false);
+  const [formCorTema, setFormCorTema] = useState('#1d4ed8');
+  const [formChavePix, setFormChavePix] = useState('');
+  const [formWebhookWhatsappUrl, setFormWebhookWhatsappUrl] = useState('');
+  const [formAssinaturaStatus, setFormAssinaturaStatus] = useState<'ATIVA' | 'ATRASADA' | 'SUSPENSA' | 'TRIAL'>('ATIVA');
+  const [formProximoVencimento, setFormProximoVencimento] = useState('');
   const [formModulosAtivos, setFormModulosAtivos] = useState<ModuloSistema[]>(PLANOS_PRESETS.PRO.modulos);
 
   // Form State do Administrador (Acesso da Empresa)
@@ -392,6 +406,13 @@ export const SuperAdminHub: React.FC<SuperAdminHubProps> = ({
     setFormLimitePedidosMes(5000);
     setFormValorMensalidade(199);
     setFormObservacoes('');
+    setFormSlug('');
+    setFormLogoUrl('');
+    setFormCorTema('#1d4ed8');
+    setFormChavePix('');
+    setFormWebhookWhatsappUrl('');
+    setFormAssinaturaStatus('ATIVA');
+    setFormProximoVencimento('');
     setFormModulosAtivos([...PLANOS_PRESETS.PRO.modulos]);
     
     // Reset Admin Inicial com senha forte gerada aleatoriamente
@@ -409,9 +430,9 @@ export const SuperAdminHub: React.FC<SuperAdminHubProps> = ({
     setModalAberto(true);
   };
 
-  const abrirModalEdicao = async (emp: Empresa) => {
+  const abrirModalEdicao = async (emp: Empresa, abaInicial: AbaModalEmpresa = 'empresa') => {
     setEmpresaEditando(emp);
-    setAbaAtivaModal('empresa');
+    setAbaAtivaModal(abaInicial);
     setFormRazaoSocial(emp.razaoSocial || emp.nomeFantasia);
     setFormNomeFantasia(emp.nomeFantasia);
     setFormCnpj(emp.cnpj);
@@ -430,6 +451,13 @@ export const SuperAdminHub: React.FC<SuperAdminHubProps> = ({
     setFormLimitePedidosMes(emp.limitePedidosMes || 5000);
     setFormValorMensalidade(emp.valorMensalidade || 199);
     setFormObservacoes(emp.observacoes || '');
+    setFormSlug(emp.slug || '');
+    setFormLogoUrl(emp.configuracoes?.logoUrl || '');
+    setFormCorTema(emp.configuracoes?.corTema || '#1d4ed8');
+    setFormChavePix(emp.chavePix || '');
+    setFormWebhookWhatsappUrl(emp.webhookWhatsappUrl || '');
+    setFormAssinaturaStatus(emp.assinaturaStatus || (emp.status === 'ATIVO' ? 'ATIVA' : 'SUSPENSA'));
+    setFormProximoVencimento(emp.proximoVencimento ? String(emp.proximoVencimento).slice(0, 10) : '');
     setFormModulosAtivos(resolverModulosAtivosEmpresa(emp));
     setCnpjInfo(null);
     setErroCnpj(null);
@@ -562,6 +590,94 @@ export const SuperAdminHub: React.FC<SuperAdminHubProps> = ({
     }
   };
 
+  const gerarSlugEmpresa = (nome: string) =>
+    nome
+      .trim()
+      .toLowerCase()
+      .normalize('NFD')
+      .replace(/[\u0300-\u036f]/g, '')
+      .replace(/[^a-z0-9]+/g, '-')
+      .replace(/^-+|-+$/g, '');
+
+  const copiarLinkLoja = async (slug: string) => {
+    const clean = slug.trim();
+    if (!clean) return;
+    const url = `${window.location.origin}/loja/${clean}`;
+    try {
+      await navigator.clipboard.writeText(url);
+      toast.sucesso(`Link copiado: /loja/${clean}`);
+    } catch {
+      toast.aviso(`Copie manualmente: ${url}`);
+    }
+  };
+
+  const handleUploadLogoArquivo = async (file: File) => {
+    if (!file) return;
+    if (file.size > 5 * 1024 * 1024) {
+      toast.erro('O logotipo deve ter no máximo 5 MB.');
+      return;
+    }
+    setEnviandoLogo(true);
+    try {
+      const dataUrl = await new Promise<string>((resolve, reject) => {
+        const reader = new FileReader();
+        reader.onload = () => resolve(String(reader.result || ''));
+        reader.onerror = () => reject(new Error('Falha ao ler arquivo de imagem.'));
+        reader.readAsDataURL(file);
+      });
+
+      const res = await fetch('/api/superadmin/empresas/logo', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ dataUrl, empresaId: empresaEditando?.id || 'nova' }),
+      });
+      const json = await res.json();
+      if (!res.ok) throw new Error(json?.error || 'Falha ao enviar logotipo.');
+      if (json.logoUrl) {
+        setFormLogoUrl(json.logoUrl);
+        toast.sucesso(
+          json.hospedada
+            ? 'Logotipo salvo no Supabase Storage!'
+            : 'Logotipo carregado (armazenamento local).'
+        );
+      }
+    } catch (err: any) {
+      toast.erro(err?.message || 'Erro ao enviar logotipo.');
+    } finally {
+      setEnviandoLogo(false);
+    }
+  };
+
+  const handleHospedarLogoUrl = async () => {
+    const raw = formLogoUrl.trim();
+    if (!/^https?:\/\//i.test(raw)) {
+      toast.aviso('Informe uma URL http:// ou https:// válida para hospedar no Supabase.');
+      return;
+    }
+    setEnviandoLogo(true);
+    try {
+      const res = await fetch('/api/superadmin/empresas/logo', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ url: raw, empresaId: empresaEditando?.id || 'nova' }),
+      });
+      const json = await res.json();
+      if (!res.ok) throw new Error(json?.error || 'Falha ao hospedar logotipo.');
+      if (json.logoUrl) {
+        setFormLogoUrl(json.logoUrl);
+        toast.sucesso(
+          json.hospedada
+            ? 'Logotipo importado e salvo no Supabase Storage!'
+            : 'URL mantida (Storage indisponível).'
+        );
+      }
+    } catch (err: any) {
+      toast.erro(err?.message || 'Erro ao hospedar logotipo.');
+    } finally {
+      setEnviandoLogo(false);
+    }
+  };
+
   const handleSubmeterForm = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!formNomeFantasia.trim() || !formCnpj.trim()) {
@@ -589,8 +705,28 @@ export const SuperAdminHub: React.FC<SuperAdminHubProps> = ({
       return;
     }
 
+    const docDigitos = apenasDigitos(formCnpj);
+    if (docDigitos.length === 11 && !validarCpf(docDigitos)) {
+      await priorityAlert({ titulo: 'CPF Inválido', mensagem: 'Confira os dígitos do CPF informado.', nivel: 'alerta' });
+      setAbaAtivaModal('empresa');
+      return;
+    }
+    if (docDigitos.length === 14 && !validarCnpj(docDigitos)) {
+      await priorityAlert({ titulo: 'CNPJ Inválido', mensagem: 'Confira os dígitos do CNPJ informado.', nivel: 'alerta' });
+      setAbaAtivaModal('empresa');
+      return;
+    }
+
     setSalvando(true);
     try {
+      const slugLimpo = formSlug
+        .trim()
+        .toLowerCase()
+        .normalize('NFD')
+        .replace(/[\u0300-\u036f]/g, '')
+        .replace(/[^a-z0-9-]+/g, '-')
+        .replace(/^-+|-+$/g, '');
+
       const payload: any = {
         id: empresaEditando?.id,
         razaoSocial: formRazaoSocial.trim() || formNomeFantasia.trim(),
@@ -611,6 +747,16 @@ export const SuperAdminHub: React.FC<SuperAdminHubProps> = ({
         limitePedidosMes: Number(formLimitePedidosMes),
         valorMensalidade: Number(formValorMensalidade),
         observacoes: formObservacoes.trim(),
+        slug: slugLimpo || undefined,
+        chavePix: formChavePix.trim() || undefined,
+        webhookWhatsappUrl: formWebhookWhatsappUrl.trim() || undefined,
+        assinaturaStatus: formAssinaturaStatus,
+        proximoVencimento: formProximoVencimento || undefined,
+        configuracoes: {
+          ...(empresaEditando?.configuracoes || {}),
+          logoUrl: formLogoUrl.trim() || '',
+          corTema: formCorTema || '#1d4ed8',
+        },
         modulosAtivos: normalizarModulosComDependencias(formModulosAtivos),
       };
 
@@ -1102,76 +1248,91 @@ Em caso de dúvidas, estamos à disposição!`;
               const listaFiltrada = faturasSaas.filter(
                 (f) => filtroStatusFatura === 'TODOS' || f.status === filtroStatusFatura
               );
-              if (listaFiltrada.length === 0) {
-                return (
-                  <div className="p-10 text-center border border-dashed border-slate-700 rounded-2xl text-slate-400 text-xs">
-                    Nenhuma fatura encontrada para o filtro selecionado.
-                  </div>
-                );
-              }
               return (
-                <div className="overflow-x-auto">
-                  <table className="w-full text-left border-collapse text-xs">
-                    <thead>
-                      <tr className="border-b border-slate-800 bg-slate-800/60 text-[11px] font-bold uppercase tracking-wider text-slate-400">
-                        <th className="py-2 px-3">Empresa</th>
-                        <th className="py-2 px-3">Competência</th>
-                        <th className="py-2 px-3">Vencimento</th>
-                        <th className="py-2 px-3">Valor</th>
-                        <th className="py-2 px-3">Status</th>
-                        <th className="py-2 px-3 text-right">Ações</th>
-                      </tr>
-                    </thead>
-                    <tbody className="divide-y divide-slate-800/80">
-                      {listaFiltrada.map((fat) => (
-                        <tr key={fat.id} className="hover:bg-slate-800/40">
-                          <td className="py-2.5 px-3 font-bold text-white">{fat.empresaNome}</td>
-                          <td className="py-2.5 px-3 font-mono text-slate-300">{fat.competencia}</td>
-                          <td className="py-2.5 px-3 font-mono text-slate-300">
-                            {new Date(`${fat.vencimento.slice(0, 10)}T12:00:00`).toLocaleDateString('pt-BR')}
-                          </td>
-                          <td className="py-2.5 px-3 font-black text-emerald-400">
-                            R$ {fat.valor.toFixed(2).replace('.', ',')}
-                          </td>
-                          <td className="py-2.5 px-3">
-                            <span
-                              className={`px-2 py-0.5 rounded-full text-[10px] font-black border ${
-                                fat.status === 'PAGA'
-                                  ? 'bg-emerald-500/20 text-emerald-300 border-emerald-500/40'
-                                  : fat.status === 'ATRASADA'
-                                  ? 'bg-rose-500/20 text-rose-300 border-rose-500/40'
-                                  : 'bg-amber-500/20 text-amber-300 border-amber-500/40'
-                              }`}
-                            >
-                              {fat.status}
-                            </span>
-                          </td>
-                          <td className="py-2.5 px-3 text-right">
-                            {fat.status !== 'PAGA' && fat.status !== 'CANCELADA' ? (
-                              <button
-                                type="button"
-                                disabled={confirmandoFaturaId === fat.id}
-                                onClick={() => handleConfirmarFaturaSaas(fat)}
-                                className="px-3 py-1.5 rounded-xl bg-emerald-600 hover:bg-emerald-500 disabled:opacity-50 text-white font-black text-[11px] inline-flex items-center gap-1 cursor-pointer"
-                              >
-                                {confirmandoFaturaId === fat.id ? (
-                                  <Loader2 className="w-3.5 h-3.5 animate-spin" />
-                                ) : (
-                                  <Check className="w-3.5 h-3.5" />
-                                )}
-                                <span>Confirmar Pagamento</span>
-                              </button>
+                <DataTable
+                  rows={listaFiltrada}
+                  rowKey={(fat) => fat.id}
+                  exportFilename="faturas-saas"
+                  emptyMessage="Nenhuma fatura encontrada para o filtro selecionado."
+                  columns={[
+                    {
+                      key: 'empresa',
+                      label: 'Empresa',
+                      getter: (fat) => fat.empresaNome,
+                      tdClassName: 'font-bold text-slate-900 dark:text-white',
+                      render: (fat) => fat.empresaNome,
+                    },
+                    {
+                      key: 'competencia',
+                      label: 'Competência',
+                      getter: (fat) => fat.competencia,
+                      tdClassName: 'font-mono text-slate-600 dark:text-slate-300',
+                      render: (fat) => fat.competencia,
+                    },
+                    {
+                      key: 'vencimento',
+                      label: 'Vencimento',
+                      type: 'date',
+                      getter: (fat) => fat.vencimento,
+                      tdClassName: 'font-mono text-slate-600 dark:text-slate-300 whitespace-nowrap',
+                      render: (fat) => new Date(`${fat.vencimento.slice(0, 10)}T12:00:00`).toLocaleDateString('pt-BR'),
+                    },
+                    {
+                      key: 'valor',
+                      label: 'Valor',
+                      type: 'currency',
+                      align: 'right',
+                      getter: (fat) => Number(fat.valor) || 0,
+                      tdClassName: 'font-black text-emerald-600 dark:text-emerald-400 whitespace-nowrap',
+                      render: (fat) => `R$ ${fat.valor.toFixed(2).replace('.', ',')}`,
+                    },
+                    {
+                      key: 'status',
+                      label: 'Status',
+                      getter: (fat) => fat.status,
+                      render: (fat) => (
+                        <span
+                          className={`px-2 py-0.5 rounded-full text-[10px] font-black border ${
+                            fat.status === 'PAGA'
+                              ? 'bg-emerald-500/20 text-emerald-700 dark:text-emerald-300 border-emerald-500/40'
+                              : fat.status === 'ATRASADA'
+                              ? 'bg-rose-500/20 text-rose-700 dark:text-rose-300 border-rose-500/40'
+                              : 'bg-amber-500/20 text-amber-700 dark:text-amber-300 border-amber-500/40'
+                          }`}
+                        >
+                          {fat.status}
+                        </span>
+                      ),
+                    },
+                    {
+                      key: 'acoes',
+                      label: 'Ações',
+                      align: 'right',
+                      filterable: false,
+                      exportable: false,
+                      render: (fat) =>
+                        fat.status !== 'PAGA' && fat.status !== 'CANCELADA' ? (
+                          <button
+                            type="button"
+                            disabled={confirmandoFaturaId === fat.id}
+                            onClick={() => handleConfirmarFaturaSaas(fat)}
+                            className="px-3 py-1.5 rounded-xl bg-emerald-600 hover:bg-emerald-500 disabled:opacity-50 text-white font-black text-[11px] inline-flex items-center gap-1 cursor-pointer"
+                          >
+                            {confirmandoFaturaId === fat.id ? (
+                              <Loader2 className="w-3.5 h-3.5 animate-spin" />
                             ) : (
-                              <span className="text-[11px] text-slate-400">
-                                {fat.pagoEm ? `Pago ${new Date(fat.pagoEm).toLocaleDateString('pt-BR')}` : 'Quitada'}
-                              </span>
+                              <Check className="w-3.5 h-3.5" />
                             )}
-                          </td>
-                        </tr>
-                      ))}
-                    </tbody>
-                  </table>
-                </div>
+                            <span>Confirmar Pagamento</span>
+                          </button>
+                        ) : (
+                          <span className="text-[11px] text-slate-400">
+                            {fat.pagoEm ? `Pago ${new Date(fat.pagoEm).toLocaleDateString('pt-BR')}` : 'Quitada'}
+                          </span>
+                        ),
+                    },
+                  ] as DataTableColumn<any>[]}
+                />
               );
             })()}
           </div>
@@ -1477,14 +1638,38 @@ Em caso de dúvidas, estamos à disposição!`;
                     }`}
                   >
                     <div>
-                      {/* Card Top: Nome Fantasia & Badges */}
+                      {/* Card Top: Logo, Nome Fantasia & Badges */}
                       <div className="flex items-start justify-between gap-2 mb-3">
-                        <div className="min-w-0">
-                          <h3 className="text-base font-black text-white truncate flex items-center gap-1.5">
-                            <Building2 className="w-4 h-4 text-amber-400 shrink-0" />
-                            <span>{emp.nomeFantasia}</span>
-                          </h3>
-                          <p className="text-xs text-slate-400 truncate">{emp.razaoSocial}</p>
+                        <div className="flex items-center gap-2.5 min-w-0">
+                          {emp.configuracoes?.logoUrl ? (
+                            <img
+                              src={emp.configuracoes.logoUrl}
+                              alt={emp.nomeFantasia}
+                              className="w-10 h-10 rounded-xl object-cover border border-slate-700 bg-slate-950 shrink-0"
+                            />
+                          ) : (
+                            <div className="w-10 h-10 rounded-xl bg-amber-500/10 border border-amber-500/20 flex items-center justify-center shrink-0">
+                              <Building2 className="w-5 h-5 text-amber-400" />
+                            </div>
+                          )}
+                          <div className="min-w-0">
+                            <h3 className="text-base font-black text-white truncate">
+                              {emp.nomeFantasia}
+                            </h3>
+                            <p className="text-xs text-slate-400 truncate">{emp.razaoSocial}</p>
+                            {emp.slug && (
+                              <button
+                                type="button"
+                                onClick={() => copiarLinkLoja(emp.slug!)}
+                                className="inline-flex items-center gap-1 text-[10px] font-bold text-amber-400 hover:text-amber-300 mt-0.5"
+                                title="Copiar link da loja online"
+                              >
+                                <Globe className="w-3 h-3" />
+                                <span>/loja/{emp.slug}</span>
+                                <Copy className="w-2.5 h-2.5" />
+                              </button>
+                            )}
+                          </div>
                         </div>
 
                         <div className="flex flex-col items-end gap-1 shrink-0">
@@ -1609,10 +1794,7 @@ Em caso de dúvidas, estamos à disposição!`;
 
                         <button
                           type="button"
-                          onClick={() => {
-                            abrirModalEdicao(emp);
-                            setAbaAtivaModal('admin');
-                          }}
+                          onClick={() => abrirModalEdicao(emp, 'admin')}
                           title="Alterar senha e dados de login do Administrador da empresa"
                           className="py-1.5 px-2 bg-slate-800 hover:bg-amber-950/40 text-amber-300 font-bold text-xs rounded-lg transition-colors flex items-center justify-center gap-1 border border-amber-500/30"
                         >
@@ -1654,12 +1836,12 @@ Em caso de dúvidas, estamos à disposição!`;
         )}
       </main>
 
-      {/* Modal de Cadastro e Edição de Empresa com Abas (Sem rolagem) */}
+      {/* Modal de Cadastro e Edição de Empresa com Abas */}
       {modalAberto && (
-        <div className="fixed inset-0 z-50 bg-black/85 backdrop-blur-md flex items-center justify-center p-3 sm:p-4 animate-in fade-in duration-150">
-          <div className="bg-slate-900 border border-slate-700/80 rounded-3xl max-w-2xl w-full p-5 sm:p-6 shadow-2xl animate-in zoom-in-95 duration-150 flex flex-col">
-            {/* Header Modal */}
-            <div className="flex items-center justify-between pb-3.5 border-b border-slate-800 shrink-0">
+        <div className="fixed inset-0 z-50 bg-black/85 backdrop-blur-md flex items-center justify-center p-3 sm:p-5 animate-in fade-in duration-150">
+          <div className="bg-slate-900 border border-slate-700/80 rounded-3xl max-w-4xl w-full max-h-[92vh] overflow-hidden shadow-2xl animate-in zoom-in-95 duration-150 flex flex-col">
+            {/* Header Modal (Fixo) */}
+            <div className="flex items-center justify-between px-5 sm:px-6 py-4 border-b border-slate-800 shrink-0">
               <div className="flex items-center gap-2.5">
                 <div className="p-2 bg-amber-500/20 text-amber-400 rounded-xl border border-amber-500/30">
                   <Building2 className="w-5 h-5" />
@@ -1689,8 +1871,9 @@ Em caso de dúvidas, estamos à disposição!`;
               </button>
             </div>
 
-            {/* TAB NAVIGATION BAR */}
-            <div className="grid grid-cols-2 sm:grid-cols-5 gap-1.5 p-1.5 bg-slate-950/80 border border-slate-800 rounded-2xl my-3 shrink-0 text-xs">
+            {/* TAB NAVIGATION BAR (Fixa) */}
+            <div className="px-5 sm:px-6 pt-3 shrink-0">
+              <div className="grid grid-cols-2 sm:grid-cols-5 gap-1.5 p-1.5 bg-slate-950/80 border border-slate-800 rounded-2xl text-xs">
               <button
                 type="button"
                 onClick={() => setAbaAtivaModal('empresa')}
@@ -1764,10 +1947,12 @@ Em caso de dúvidas, estamos à disposição!`;
                 <KeyRound className="w-3.5 h-3.5" />
                 <span className="truncate">5. Acesso Master</span>
               </button>
+              </div>
             </div>
 
-            {/* Form Body - Conteúdo das Abas */}
-            <form onSubmit={handleSubmeterForm} className="space-y-3 flex-1 text-xs">
+            {/* Form Wrapper (Corpo Rolável + Rodapé Fixo) */}
+            <form onSubmit={handleSubmeterForm} noValidate className="flex flex-col flex-1 min-h-0">
+              <div className="flex-1 overflow-y-auto px-5 sm:px-6 py-4 space-y-4 text-xs">
               {/* ABA 1: IDENTIFICAÇÃO E CNPJ */}
               {abaAtivaModal === 'empresa' && (
                 <div className="space-y-3 animate-in fade-in duration-150">
@@ -1776,7 +1961,7 @@ Em caso de dúvidas, estamos à disposição!`;
                     <div className="flex items-center justify-between">
                       <label className="font-bold text-amber-300 flex items-center gap-1.5 text-xs">
                         <Sparkles className="w-3.5 h-3.5 text-amber-400" />
-                        <span>CNPJ da Empresa (Preenchimento Automático pela Receita)</span>
+                        <span>CNPJ ou CPF da Empresa (Consulta Automática p/ CNPJ)</span>
                       </label>
                       {cnpjInfo?.situacao && (
                         <span className="text-[10px] px-2 py-0.5 rounded-md bg-emerald-500/20 text-emerald-300 border border-emerald-500/30 font-bold flex items-center gap-1">
@@ -1793,7 +1978,7 @@ Em caso de dúvidas, estamos à disposição!`;
                         value={formCnpj}
                         onChange={(e) => {
                           const raw = e.target.value;
-                          const formatted = formatarCnpj(raw);
+                          const formatted = formatarCpfCnpj(raw);
                           setFormCnpj(formatted);
                           const clean = apenasDigitos(raw);
                           if (erroCnpj) setErroCnpj(null);
@@ -1801,7 +1986,7 @@ Em caso de dúvidas, estamos à disposição!`;
                             handleConsultarCnpjEmpresa(clean);
                           }
                         }}
-                        placeholder="Digite CNPJ (14 dígitos) para preenchimento automático"
+                        placeholder="Digite CNPJ (14 dígitos) ou CPF (11 dígitos)"
                         className="w-full px-3 py-2 pr-12 bg-slate-950 border border-slate-700 rounded-xl text-white text-xs focus:outline-none focus:ring-2 focus:ring-amber-500 font-mono font-bold"
                       />
                       {consultandoCnpj && (
@@ -1884,6 +2069,169 @@ Em caso de dúvidas, estamos à disposição!`;
                         placeholder="contato@empresa.com.br"
                         className="w-full px-3 py-2 bg-slate-950 border border-slate-700 rounded-xl text-white text-xs focus:outline-none focus:ring-2 focus:ring-amber-500"
                       />
+                    </div>
+                  </div>
+
+                  {/* Loja Online, Marca & Onboarding PIX / WhatsApp */}
+                  <div className="p-3 bg-slate-950/70 border border-slate-800 rounded-2xl space-y-2.5">
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="font-bold text-slate-200 flex items-center gap-1.5">
+                        <Globe className="w-3.5 h-3.5 text-blue-400" />
+                        Loja Online, Marca (Supabase Storage) e Integrações
+                      </span>
+                      {formSlug.trim() && (
+                        <div className="flex items-center gap-2">
+                          <button
+                            type="button"
+                            onClick={() => copiarLinkLoja(formSlug)}
+                            className="inline-flex items-center gap-1 text-[10px] font-bold text-slate-300 hover:text-white bg-slate-800 px-2 py-0.5 rounded-md border border-slate-700"
+                          >
+                            <Copy className="w-3 h-3" />
+                            <span>Copiar link</span>
+                          </button>
+                          <a
+                            href={`/loja/${formSlug.trim()}`}
+                            target="_blank"
+                            rel="noreferrer"
+                            className="inline-flex items-center gap-1 text-[10px] font-bold text-amber-400 hover:underline"
+                          >
+                            <span>Abrir /loja/{formSlug.trim()}</span>
+                            <ExternalLink className="w-3 h-3" />
+                          </a>
+                        </div>
+                      )}
+                    </div>
+
+                    {/* Logotipo da Empresa (Upload Supabase Storage + URL + Preview) */}
+                    <div className="p-2.5 bg-slate-900/90 border border-slate-800 rounded-xl flex flex-col sm:flex-row items-start sm:items-center gap-3">
+                      <div className="w-16 h-16 rounded-xl bg-slate-950 border border-slate-700 flex items-center justify-center overflow-hidden shrink-0">
+                        {formLogoUrl.trim() ? (
+                          <img
+                            src={formLogoUrl.trim()}
+                            alt="Preview do logotipo"
+                            className="w-full h-full object-contain"
+                          />
+                        ) : (
+                          <ImageIcon className="w-6 h-6 text-slate-600" />
+                        )}
+                      </div>
+
+                      <div className="flex-1 w-full space-y-2">
+                        <div className="flex flex-wrap items-center justify-between gap-2">
+                          <span className="font-bold text-slate-300">Logotipo da Empresa (Supabase Storage)</span>
+                          <div className="flex items-center gap-1.5">
+                            <label className="px-2.5 py-1 bg-amber-500 hover:bg-amber-400 text-slate-950 font-black rounded-lg text-[11px] cursor-pointer inline-flex items-center gap-1 transition-colors">
+                              {enviandoLogo ? (
+                                <Loader2 className="w-3 h-3 animate-spin" />
+                              ) : (
+                                <Upload className="w-3 h-3" />
+                              )}
+                              <span>{enviandoLogo ? 'Enviando...' : 'Enviar Imagem'}</span>
+                              <input
+                                type="file"
+                                accept="image/png,image/jpeg,image/webp,image/svg+xml"
+                                disabled={enviandoLogo}
+                                className="hidden"
+                                onChange={(e) => {
+                                  const f = e.target.files?.[0];
+                                  if (f) handleUploadLogoArquivo(f);
+                                  e.target.value = '';
+                                }}
+                              />
+                            </label>
+                            {formLogoUrl.trim() && (
+                              <button
+                                type="button"
+                                onClick={() => setFormLogoUrl('')}
+                                className="px-2 py-1 bg-red-950/60 hover:bg-red-900/80 text-red-300 border border-red-800/70 rounded-lg text-[11px] font-bold"
+                              >
+                                Remover
+                              </button>
+                            )}
+                          </div>
+                        </div>
+
+                        <div className="flex gap-1.5">
+                          <input
+                            type="url"
+                            value={formLogoUrl}
+                            onChange={(e) => setFormLogoUrl(e.target.value)}
+                            placeholder="Ou cole uma URL externa: https://.../logo.png"
+                            className="flex-1 px-3 py-1.5 bg-slate-950 border border-slate-700 rounded-xl text-white text-xs"
+                          />
+                          {/^https?:\/\//i.test(formLogoUrl.trim()) && !formLogoUrl.includes('supabase.co/storage') && (
+                            <button
+                              type="button"
+                              disabled={enviandoLogo}
+                              onClick={handleHospedarLogoUrl}
+                              className="px-2.5 py-1.5 bg-slate-800 hover:bg-slate-700 text-amber-300 border border-slate-700 rounded-xl text-[11px] font-bold shrink-0 disabled:opacity-50"
+                              title="Baixar URL externa e salvar no Supabase Storage"
+                            >
+                              Salvar no Supabase
+                            </button>
+                          )}
+                        </div>
+                      </div>
+                    </div>
+
+                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                      <div>
+                        <div className="flex items-center justify-between mb-1">
+                          <label className="block font-bold text-slate-400">Slug da Loja (/loja/...)</label>
+                          <button
+                            type="button"
+                            onClick={() => {
+                              const gerado = gerarSlugEmpresa(formNomeFantasia || formRazaoSocial);
+                              if (gerado) setFormSlug(gerado);
+                            }}
+                            className="text-[10px] font-bold text-amber-400 hover:underline"
+                          >
+                            Gerar do Nome
+                          </button>
+                        </div>
+                        <input
+                          type="text"
+                          value={formSlug}
+                          onChange={(e) => setFormSlug(e.target.value.toLowerCase().replace(/[^a-z0-9-]/g, '-'))}
+                          placeholder="minha-distribuidora"
+                          className="w-full px-3 py-1.5 bg-slate-900 border border-slate-700 rounded-xl text-white text-xs font-mono"
+                        />
+                      </div>
+                      <div>
+                        <label className="block font-bold text-slate-400 mb-1">Cor da Loja</label>
+                        <div className="flex items-center gap-2">
+                          <input
+                            type="color"
+                            value={formCorTema}
+                            onChange={(e) => setFormCorTema(e.target.value)}
+                            className="h-8 w-12 rounded border border-slate-700 bg-slate-900 cursor-pointer"
+                          />
+                          <span className="text-[11px] font-mono text-slate-300">{formCorTema}</span>
+                        </div>
+                      </div>
+                    </div>
+
+                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                      <div>
+                        <label className="block font-bold text-slate-400 mb-1">Chave PIX da Empresa</label>
+                        <input
+                          type="text"
+                          value={formChavePix}
+                          onChange={(e) => setFormChavePix(e.target.value)}
+                          placeholder="CNPJ, telefone, e-mail ou aleatória"
+                          className="w-full px-3 py-1.5 bg-slate-900 border border-slate-700 rounded-xl text-white text-xs"
+                        />
+                      </div>
+                      <div>
+                        <label className="block font-bold text-slate-400 mb-1">Webhook WhatsApp (URL)</label>
+                        <input
+                          type="url"
+                          value={formWebhookWhatsappUrl}
+                          onChange={(e) => setFormWebhookWhatsappUrl(e.target.value)}
+                          placeholder="https://api.z-api.io/..."
+                          className="w-full px-3 py-1.5 bg-slate-900 border border-slate-700 rounded-xl text-white text-xs"
+                        />
+                      </div>
                     </div>
                   </div>
                 </div>
@@ -2028,7 +2376,19 @@ Em caso de dúvidas, estamos à disposição!`;
                       </div>
                       <select
                         value={formPlano}
-                        onChange={(e) => setFormPlano(e.target.value as PlanoEmpresa)}
+                        onChange={(e) => {
+                          const novoPlano = e.target.value as PlanoEmpresa;
+                          setFormPlano(novoPlano);
+                          if (!empresaEditando) {
+                            const preset = PLANOS_PRESETS[novoPlano];
+                            if (preset) {
+                              setFormValorMensalidade(preset.valorMensalidade);
+                              setFormLimiteUsuarios(preset.limiteUsuarios);
+                              setFormLimitePedidosMes(preset.limitePedidosMes);
+                              setFormModulosAtivos([...preset.modulos]);
+                            }
+                          }
+                        }}
                         className="w-full px-3 py-2 bg-slate-950 border border-slate-700 rounded-xl text-white text-xs focus:outline-none focus:ring-2 focus:ring-amber-500"
                       >
                         <option value="BASICO">Básico (Até 5 usuários / R$ 99/mês)</option>
@@ -2048,6 +2408,30 @@ Em caso de dúvidas, estamos à disposição!`;
                         <option value="BLOQUEADO">Bloqueado (Inadimplente / Pausado)</option>
                         <option value="PENDENTE">Pendente (Aguardando Aprovação)</option>
                       </select>
+                    </div>
+
+                    <div>
+                      <label className="block font-bold text-slate-300 mb-1">Status da Assinatura</label>
+                      <select
+                        value={formAssinaturaStatus}
+                        onChange={(e) => setFormAssinaturaStatus(e.target.value as any)}
+                        className="w-full px-3 py-2 bg-slate-950 border border-slate-700 rounded-xl text-white text-xs focus:outline-none focus:ring-2 focus:ring-amber-500"
+                      >
+                        <option value="ATIVA">ATIVA</option>
+                        <option value="TRIAL">TRIAL</option>
+                        <option value="ATRASADA">ATRASADA</option>
+                        <option value="SUSPENSA">SUSPENSA</option>
+                      </select>
+                    </div>
+
+                    <div>
+                      <label className="block font-bold text-slate-300 mb-1">Próximo Vencimento</label>
+                      <input
+                        type="date"
+                        value={formProximoVencimento}
+                        onChange={(e) => setFormProximoVencimento(e.target.value)}
+                        className="w-full px-3 py-2 bg-slate-950 border border-slate-700 rounded-xl text-white text-xs focus:outline-none focus:ring-2 focus:ring-amber-500"
+                      />
                     </div>
 
                     <div>
@@ -2109,7 +2493,7 @@ Em caso de dúvidas, estamos à disposição!`;
               {/* ABA 4: MÓDULOS CONTRATADOS */}
               {abaAtivaModal === 'modulos' && (
                 <div className="space-y-3 animate-in fade-in duration-150">
-                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5 max-h-[340px] overflow-y-auto pr-1">
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
                     {CATALOGO_MODULOS.map((mod) => {
                       const ativo = formModulosAtivos.includes(mod.codigo);
                       const isCore = mod.obrigatorio;
@@ -2335,8 +2719,10 @@ Em caso de dúvidas, estamos à disposição!`;
                 </div>
               )}
 
-              {/* Modal Actions */}
-              <div className="flex items-center justify-between gap-2 pt-3 border-t border-slate-800 shrink-0">
+              </div>
+
+              {/* Modal Actions (Rodapé Fixo) */}
+              <div className="flex items-center justify-between gap-2 px-5 sm:px-6 py-3.5 border-t border-slate-800 bg-slate-900/95 shrink-0">
                 <button
                   type="button"
                   onClick={() => setModalAberto(false)}

@@ -1,4 +1,5 @@
 import { Empresa, Pedido } from '../types';
+import { nomeItemComCodigo } from './produto';
 
 function escapeHtml(value: unknown): string {
   return String(value ?? '')
@@ -195,7 +196,7 @@ export function gerarTextoComandaTermica(pedido: Pedido, empresa?: Empresa | nul
       it.tipoVasilhame && it.tipoVasilhame !== 'NENHUM'
         ? ` (${it.tipoVenda === 'RECARGA' ? 'RECARGA' : 'COMPLETO'})`
         : '';
-    const desc = `${it.quantidade}x ${it.nomeProduto}${tipoCascoLabel}`;
+    const desc = `${it.quantidade}x ${nomeItemComCodigo(it)}${tipoCascoLabel}`;
     const vlr = formatarMoeda(it.subtotal).padStart(10, ' ');
     txt += `${desc.slice(0, 28).padEnd(28, ' ')} ${vlr}\n`;
     if (it.vasilhamesRecolhidosEsperados > 0) {
@@ -269,7 +270,7 @@ export function gerarTextoViaProducao(pedido: Pedido, empresa?: Empresa | null):
       it.tipoVasilhame && it.tipoVasilhame !== 'NENHUM'
         ? ` (${it.tipoVenda === 'RECARGA' ? 'RECARGA' : 'COMPLETO'})`
         : '';
-    txt += `${String(it.quantidade).padStart(2, ' ')}x   ${it.nomeProduto}${tipoCascoLabel}\n`;
+    txt += `${String(it.quantidade).padStart(2, ' ')}x   ${nomeItemComCodigo(it)}${tipoCascoLabel}\n`;
   });
 
   if (pedido.observacoes) {
@@ -327,7 +328,7 @@ export function imprimirViaProducao(pedido: Pedido, empresa?: Empresa | null): b
           .map(
             (it) => `
           <div class="item-row">
-            ${escapeHtml(it.quantidade)}x ${escapeHtml(it.nomeProduto)}${
+            ${escapeHtml(it.quantidade)}x ${escapeHtml(nomeItemComCodigo(it))}${
               it.tipoVasilhame && it.tipoVasilhame !== 'NENHUM'
                 ? ` <small>(${it.tipoVenda === 'RECARGA' ? 'RECARGA' : 'COMPLETO'})</small>`
                 : ''
@@ -418,7 +419,7 @@ export function imprimirComanda(pedido: Pedido, empresa?: Empresa | null): boole
           .map(
             (it) => `
           <div class="flex-between">
-            <span>${escapeHtml(it.quantidade)}x ${escapeHtml(it.nomeProduto)}${
+            <span>${escapeHtml(it.quantidade)}x ${escapeHtml(nomeItemComCodigo(it))}${
               it.tipoVasilhame && it.tipoVasilhame !== 'NENHUM'
                 ? ` <small>(${it.tipoVenda === 'RECARGA' ? 'RECARGA' : 'COMPLETO'})</small>`
                 : ''

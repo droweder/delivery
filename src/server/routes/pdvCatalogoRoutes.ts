@@ -607,6 +607,7 @@ export function registerPdvCatalogoRoutes(app: Express, ctx: ServerRouteContext)
               const unit = it.tipoVenda === 'COMPLETO' && p.permiteVendaCasco ? p.precoCompleto : p.precoRecarga;
               return {
                 produtoId: p.id,
+                codigoProduto: p.codigo,
                 nomeProduto: p.nome,
                 tipoVenda: it.tipoVenda || 'RECARGA',
                 quantidade: it.quantidade,
@@ -673,6 +674,7 @@ export function registerPdvCatalogoRoutes(app: Express, ctx: ServerRouteContext)
             diasAtraso: diasDesdeUltimo - cicloMedio,
             itensSugeridos: ultimo.itens.map((it) => ({
               produtoId: it.produtoId,
+              codigoProduto: it.codigoProduto,
               nomeProduto: it.nomeProduto,
               tipoVenda: it.tipoVenda,
               quantidade: it.quantidade,
@@ -780,6 +782,7 @@ export function registerPdvCatalogoRoutes(app: Express, ctx: ServerRouteContext)
             id: `it_rec_${Date.now()}_${idx}`,
             empresaId: empId,
             produtoId: prod.id,
+            codigoProduto: prod.codigo,
             nomeProduto: prod.nome,
             categoria: prod.categoria,
             tipoVasilhame: prod.tipoVasilhame,
@@ -837,6 +840,12 @@ export function registerPdvCatalogoRoutes(app: Express, ctx: ServerRouteContext)
         };
 
         state.pedidos.unshift(novoPedido);
+        await ctx.gerarOpsAutomaticasParaPedido({
+          pedido: novoPedido,
+          empId,
+          origemLabel: 'Recorrência',
+          persistirSupabase: true,
+        });
         cli.totalPedidos = (cli.totalPedidos || 0) + 1;
         if (rec?.intervaloDias && rec.intervaloDias > 0) {
           rec.proximaData = somarDiasIso(hoje, rec.intervaloDias);
@@ -1132,6 +1141,7 @@ export function registerPdvCatalogoRoutes(app: Express, ctx: ServerRouteContext)
         .filter((p) => {
           if (!ctx.belongsToTenant(p.empresaId, emp.id)) return false;
           if (p.tipoItem === 'INSUMO_MATERIA_PRIMA') return false;
+          if (p.exibirNoCatalogo === false) return false;
           if (bloquearSemEstoque && !p.geraOpAutomatica && (p.estoqueCheio ?? 0) <= 0) return false;
           return true;
         })
@@ -1147,6 +1157,7 @@ export function registerPdvCatalogoRoutes(app: Express, ctx: ServerRouteContext)
           precoCompleto: p.precoCompleto,
           permiteVendaCasco: p.permiteVendaCasco,
           imagemUrl: p.imagemUrl,
+          descricao: p.descricao,
           maisUtilizado: p.maisUtilizado,
           estoqueDisponivel: p.estoqueCheio,
           ehCombo: p.ehCombo,
@@ -1272,6 +1283,7 @@ export function registerPdvCatalogoRoutes(app: Express, ctx: ServerRouteContext)
         trocoPara,
         observacoes,
         cupomCodigo,
+        usarCashback,
       } = req.body || {};
 
       const telLimpo = limparDigitos(telefone);
@@ -1425,6 +1437,7 @@ export function registerPdvCatalogoRoutes(app: Express, ctx: ServerRouteContext)
           id: `it_web_${Date.now()}_${idx}`,
           empresaId: emp.id,
           produtoId: prod.id,
+          codigoProduto: prod.codigo,
           nomeProduto: prod.nome,
           categoria: prod.categoria,
           tipoVasilhame: prod.tipoVasilhame,
@@ -1464,7 +1477,26 @@ export function registerPdvCatalogoRoutes(app: Express, ctx: ServerRouteContext)
         ? Number(bairroSelecionado.taxaEntrega || 0)
         : Number(emp.configuracoes?.cobrarTaxaEntregaPadrao ?? 0);
 
-      const total = Math.max(0, Number((subtotal + taxaEntrega - descontoCupom).toFixed(2)));
+      let descontoCashbackUsado = 0;
+      const authHeaderCli = req.headers?.authorization ? String(req.headers.authorization) : '';
+      const tokenCli = authHeaderCli.startsWith('Bearer ') ? authHeaderCli.slice(7).trim() : '';
+      const payloadCli = tokenCli ? ctx.verificarTokenJwt(tokenCli) : null;
+      const clienteAutenticado =
+        payloadCli && payloadCli.scope === 'CLIENTE_LOJA' && payloadCli.empresaId === emp.id && payloadCli.clienteId === cliente.id;
+      if (clienteAutenticado && Boolean(usarCashback) && (cliente.saldoCashback || 0) > 0) {
+        const disponivelCb = Number(cliente.saldoCashback || 0);
+        const maximoRestante = Math.max(0, subtotal - descontoCupom);
+        descontoCashbackUsado = Number(Math.min(disponivelCb, maximoRestante).toFixed(2));
+        if (descontoCashbackUsado > 0) {
+          cliente.saldoCashback = Number(Math.max(0, disponivelCb - descontoCashbackUsado).toFixed(2));
+          if (supabase) {
+            await supabase.from('clientes').update({ saldo_cashback: cliente.saldoCashback }).eq('id', cliente.id);
+          }
+        }
+      }
+
+      const desconto = Number((descontoCupom + descontoCashbackUsado).toFixed(2));
+      const total = Math.max(0, Number((subtotal + taxaEntrega - desconto).toFixed(2)));
       const formaAllowed: FormaPagamento[] = ['PIX', 'DINHEIRO', 'CARTAO_DEBITO', 'CARTAO_CREDITO'];
       const formaFinal: FormaPagamento = formaAllowed.includes(formaPagamentoPrevista)
         ? formaPagamentoPrevista
@@ -1500,9 +1532,10 @@ export function registerPdvCatalogoRoutes(app: Express, ctx: ServerRouteContext)
         itens: itensProcessados,
         subtotal,
         taxaEntrega,
-        desconto: descontoCupom,
+        desconto,
         cupomCodigo: cupomAplicado?.codigo,
         descontoCupom,
+        descontoCashbackUsado: descontoCashbackUsado > 0 ? descontoCashbackUsado : undefined,
         total,
         formaPagamentoPrevista: formaFinal,
         pagamentosPrevistos: [
@@ -1530,6 +1563,12 @@ export function registerPdvCatalogoRoutes(app: Express, ctx: ServerRouteContext)
       };
 
       state.pedidos.unshift(novoPedido);
+      await ctx.gerarOpsAutomaticasParaPedido({
+        pedido: novoPedido,
+        empId: emp.id,
+        origemLabel: 'Loja Web',
+        persistirSupabase: true,
+      });
 
       if (cupomAplicado) {
         cupomAplicado.usosAtuais += 1;
@@ -1612,6 +1651,641 @@ export function registerPdvCatalogoRoutes(app: Express, ctx: ServerRouteContext)
       });
     } catch (err: any) {
       res.status(500).json({ error: err?.message || 'Erro ao registrar pedido no catálogo público.' });
+    }
+  });
+
+  // --------------------------------------------------------------------------
+  // 8. BUSCA E IMPORTAÇÃO DE IMAGENS PARA CATÁLOGO DE PRODUTOS
+  // --------------------------------------------------------------------------
+  type ImagemCandidata = { url: string; thumbUrl: string; title: string; source: string };
+
+  function limparConsultaImagem(bruto: string): string {
+    return String(bruto || '')
+      .replace(/\b(PROD-\d+|SKU[:\s]*[A-Z0-9-]+)\b/gi, ' ')
+      .replace(/\([^)]*\)/g, ' ')
+      .replace(/\s+/g, ' ')
+      .trim()
+      .slice(0, 90);
+  }
+
+  async function fetchJsonComTimeout(url: string, init: RequestInit = {}, timeoutMs = 4500): Promise<any> {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), timeoutMs);
+    try {
+      const res = await fetch(url, { ...init, signal: controller.signal });
+      if (!res.ok) return null;
+      return await res.json().catch(() => null);
+    } catch {
+      return null;
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
+  async function buscarImagensWebPorTermo(termo: string): Promise<ImagemCandidata[]> {
+    const qEnc = encodeURIComponent(termo);
+    const tarefas: Array<Promise<ImagemCandidata[]>> = [];
+
+    // 1. Google Custom Search (opcional via .env; descontinuado pelo Google para projetos novos)
+    const googleKey = (process.env.GOOGLE_CSE_KEY || '').trim();
+    const googleCx = (process.env.GOOGLE_CSE_CX || '').trim();
+    if (googleKey && googleCx) {
+      tarefas.push(
+        fetchJsonComTimeout(
+          `https://www.googleapis.com/customsearch/v1?key=${encodeURIComponent(googleKey)}&cx=${encodeURIComponent(googleCx)}&searchType=image&num=6&q=${qEnc}`
+        ).then((data) =>
+          Array.isArray(data?.items)
+            ? data.items
+                .filter((it: any) => it?.link)
+                .map((it: any) => ({
+                  url: String(it.link),
+                  thumbUrl: String(it.image?.thumbnailLink || it.link),
+                  title: String(it.title || termo),
+                  source: 'Google',
+                }))
+            : []
+        )
+      );
+    }
+
+    // 2. Pexels (opcional via .env)
+    const pexelsKey = (process.env.PEXELS_API_KEY || '').trim();
+    if (pexelsKey) {
+      tarefas.push(
+        fetchJsonComTimeout(`https://api.pexels.com/v1/search?query=${qEnc}&per_page=6`, {
+          headers: { Authorization: pexelsKey },
+        }).then((data) =>
+          Array.isArray(data?.photos)
+            ? data.photos.map((p: any) => ({
+                url: String(p.src?.medium || p.src?.large || p.src?.original),
+                thumbUrl: String(p.src?.small || p.src?.medium),
+                title: String(p.alt || termo),
+                source: 'Pexels',
+              }))
+            : []
+        )
+      );
+    }
+
+    // 3. Unsplash (opcional via .env)
+    const unsplashKey = (process.env.UNSPLASH_ACCESS_KEY || '').trim();
+    if (unsplashKey) {
+      tarefas.push(
+        fetchJsonComTimeout(
+          `https://api.unsplash.com/search/photos?query=${qEnc}&per_page=6`,
+          { headers: { Authorization: `Client-ID ${unsplashKey}` } }
+        ).then((data) =>
+          Array.isArray(data?.results)
+            ? data.results.map((p: any) => ({
+                url: String(p.urls?.regular || p.urls?.small),
+                thumbUrl: String(p.urls?.thumb || p.urls?.small),
+                title: String(p.alt_description || termo),
+                source: 'Unsplash',
+              }))
+            : []
+        )
+      );
+    }
+
+    // 4. Bing Images (público, sem chave, suporte pt-BR)
+    tarefas.push(
+      (async (): Promise<ImagemCandidata[]> => {
+        const ctrl = new AbortController();
+        const timer = setTimeout(() => ctrl.abort(), 5500);
+        try {
+          const r = await fetch(
+            `https://www.bing.com/images/search?q=${qEnc}&mkt=pt-BR&form=HDRSC2`,
+            {
+              signal: ctrl.signal,
+              headers: {
+                'User-Agent':
+                  'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/125.0.0.0 Safari/537.36',
+                'Accept-Language': 'pt-BR,pt;q=0.9',
+              },
+            }
+          );
+          if (!r.ok) return [];
+          const html = await r.text();
+          const encontrados: ImagemCandidata[] = [];
+          const regex =
+            /murl&quot;:&quot;(https?:\/\/(?:(?!&quot;).)+)&quot;.*?turl&quot;:&quot;(https?:\/\/(?:(?!&quot;).)+)&quot;/g;
+          let m: RegExpExecArray | null;
+          while ((m = regex.exec(html)) !== null && encontrados.length < 10) {
+            const url = m[1].replace(/\\u002f/gi, '/').replace(/&amp;/gi, '&');
+            const thumbUrl = m[2].replace(/\\u002f/gi, '/').replace(/&amp;/gi, '&');
+            if (/^https?:\/\//i.test(url)) {
+              encontrados.push({ url, thumbUrl, title: termo, source: 'Bing' });
+            }
+          }
+          return encontrados;
+        } catch {
+          return [];
+        } finally {
+          clearTimeout(timer);
+        }
+      })()
+    );
+
+    const blocosPrincipais = await Promise.all(tarefas);
+    const vistos = new Set<string>();
+    const imagens: ImagemCandidata[] = [];
+    for (const lista of blocosPrincipais) {
+      for (const item of lista) {
+        if (!item?.url || vistos.has(item.url)) continue;
+        if (!/^https?:\/\//i.test(item.url)) continue;
+        vistos.add(item.url);
+        imagens.push(item);
+        if (imagens.length >= 10) break;
+      }
+      if (imagens.length >= 10) break;
+    }
+
+    if (imagens.length > 0) {
+      return imagens;
+    }
+
+    // Fallback: Openverse e Wikimedia Commons apenas se fontes comerciais não retornarem nada
+    const fallbacks: Array<Promise<ImagemCandidata[]>> = [
+      fetchJsonComTimeout(
+        `https://api.openverse.org/v1/images/?q=${qEnc}&page_size=6`,
+        { headers: { 'User-Agent': 'MoveDeliveryCatalog/1.0' } }
+      ).then((data) =>
+        Array.isArray(data?.results)
+          ? data.results
+              .filter((r: any) => r?.url)
+              .map((r: any) => ({
+                url: String(r.url),
+                thumbUrl: String(r.thumbnail || r.url),
+                title: String(r.title || termo),
+                source: 'Openverse',
+              }))
+          : []
+      ),
+      fetchJsonComTimeout(
+        `https://commons.wikimedia.org/w/api.php?action=query&generator=search&gsrnamespace=6&gsrsearch=${qEnc}&gsrlimit=6&prop=imageinfo&iiprop=url|mime&iiurlwidth=600&format=json`,
+        { headers: { 'User-Agent': 'MoveDeliveryCatalog/1.0' } }
+      ).then((data) => {
+        const pages = data?.query?.pages ? Object.values(data.query.pages) : [];
+        return (pages as any[])
+          .map((pg) => {
+            const info = Array.isArray(pg?.imageinfo) ? pg.imageinfo[0] : null;
+            const mime = String(info?.mime || '');
+            if (!info?.url || !mime.startsWith('image/') || mime.includes('svg')) return null;
+            return {
+              url: String(info.thumburl || info.url),
+              thumbUrl: String(info.thumburl || info.url),
+              title: String(pg?.title || termo).replace(/^File:/i, ''),
+              source: 'Wikimedia',
+            };
+          })
+          .filter(Boolean) as ImagemCandidata[];
+      }),
+    ];
+
+    const blocosFallback = await Promise.all(fallbacks);
+    for (const lista of blocosFallback) {
+      for (const item of lista) {
+        if (!item?.url || vistos.has(item.url)) continue;
+        if (!/^https?:\/\//i.test(item.url)) continue;
+        vistos.add(item.url);
+        imagens.push(item);
+        if (imagens.length >= 10) break;
+      }
+      if (imagens.length >= 10) break;
+    }
+    return imagens;
+  }
+
+  app.post(
+    '/api/produtos/buscar-imagens',
+    ctx.requirePermission('acessarCadastros', 'ajustarEstoque'),
+    async (req: any, res) => {
+      try {
+        const { query, nome, marca } = req.body || {};
+        const marcaLimpa = marca && String(marca).trim().toLowerCase() !== 'genérica' ? String(marca).trim() : '';
+        const candidatosTermo = [
+          limparConsultaImagem(query),
+          limparConsultaImagem([nome, marcaLimpa].filter(Boolean).join(' ')),
+          limparConsultaImagem(nome),
+        ].filter((t, idx, arr) => Boolean(t) && arr.indexOf(t) === idx);
+
+        if (candidatosTermo.length === 0) {
+          return res.status(400).json({ error: 'Informe o nome ou descrição do produto para buscar imagens.' });
+        }
+
+        let termoUsado = candidatosTermo[0];
+        let imagens: ImagemCandidata[] = [];
+        for (const termo of candidatosTermo) {
+          termoUsado = termo;
+          imagens = await buscarImagensWebPorTermo(termo);
+          if (imagens.length > 0) break;
+        }
+
+        res.json({ query: termoUsado, imagens });
+      } catch (err: any) {
+        res.status(500).json({ error: err?.message || 'Erro ao buscar imagens para o produto.' });
+      }
+    }
+  );
+
+  app.post(
+    '/api/produtos/importar-imagem',
+    ctx.requirePermission('acessarCadastros', 'ajustarEstoque'),
+    async (req: any, res) => {
+      try {
+        const empId = ctx.getTargetEmpresaId(req) || 'emp1';
+        const { url, dataUrl, produtoId } = req.body || {};
+        let buffer: Buffer | null = null;
+        let contentType = 'image/jpeg';
+
+        if (typeof dataUrl === 'string' && dataUrl.startsWith('data:image/')) {
+          const match = dataUrl.match(/^data:(image\/(?:jpeg|jpg|png|webp|gif));base64,(.+)$/i);
+          if (!match) {
+            return res.status(400).json({ error: 'Formato de imagem inválido (use JPG, PNG, WEBP ou GIF).' });
+          }
+          contentType = match[1].toLowerCase() === 'image/jpg' ? 'image/jpeg' : match[1].toLowerCase();
+          buffer = Buffer.from(match[2], 'base64');
+        } else if (typeof url === 'string' && /^https?:\/\//i.test(url.trim())) {
+          const controller = new AbortController();
+          const timer = setTimeout(() => controller.abort(), 8000);
+          try {
+            const imgRes = await fetch(url.trim(), {
+              signal: controller.signal,
+              headers: { 'User-Agent': 'MoveDeliveryCatalog/1.0' },
+            });
+            if (imgRes.ok) {
+              const ct = (imgRes.headers.get('content-type') || '').split(';')[0].trim().toLowerCase();
+              if (ct.startsWith('image/') && !ct.includes('svg')) {
+                contentType = ct === 'image/jpg' ? 'image/jpeg' : ct;
+                const ab = await imgRes.arrayBuffer();
+                buffer = Buffer.from(ab);
+              }
+            }
+          } catch {
+            buffer = null;
+          } finally {
+            clearTimeout(timer);
+          }
+        } else {
+          return res.status(400).json({ error: 'Informe uma URL válida ou arquivo de imagem.' });
+        }
+
+        if (buffer && buffer.length > 5 * 1024 * 1024) {
+          return res.status(400).json({ error: 'A imagem excede o limite máximo de 5 MB.' });
+        }
+
+        const supabase = ctx.getSupabase();
+        if (supabase && buffer) {
+          try {
+            const bucket = 'imagens_produtos';
+            const { data: buckets } = await supabase.storage.listBuckets();
+            if (!buckets?.some((b: any) => b.name === bucket)) {
+              await supabase.storage.createBucket(bucket, { public: true });
+            }
+            const ext = contentType.split('/')[1] || 'jpg';
+            const caminho = `${empId}/${produtoId || 'prod'}_${Date.now()}_${crypto.randomBytes(2).toString('hex')}.${ext}`;
+            const { error: upErr } = await supabase.storage.from(bucket).upload(caminho, buffer, {
+              contentType,
+              upsert: true,
+            });
+            if (!upErr) {
+              const { data: pub } = supabase.storage.from(bucket).getPublicUrl(caminho);
+              if (pub?.publicUrl) {
+                return res.json({ imagemUrl: pub.publicUrl, hospedada: true });
+              }
+            }
+          } catch (stErr: any) {
+            console.warn('[Storage Produtos] Fallback para URL original:', stErr?.message || stErr);
+          }
+        }
+
+        // Fallback seguro se Storage não estiver disponível
+        if (typeof url === 'string' && /^https?:\/\//i.test(url.trim())) {
+          return res.json({ imagemUrl: url.trim(), hospedada: false });
+        }
+        if (typeof dataUrl === 'string' && buffer && buffer.length <= 450 * 1024) {
+          return res.json({ imagemUrl: dataUrl, hospedada: false });
+        }
+        return res.status(400).json({
+          error: 'Não foi possível hospedar esta imagem no momento. Tente outra imagem ou informe uma URL direta.',
+        });
+      } catch (err: any) {
+        res.status(500).json({ error: err?.message || 'Erro ao importar imagem do produto.' });
+      }
+    }
+  );
+
+  // --------------------------------------------------------------------------
+  // 9. CADASTRO, LOGIN E ÁREA DO CLIENTE NA LOJA PÚBLICA
+  // --------------------------------------------------------------------------
+  function sanitizarClienteLoja(c: Cliente) {
+    return {
+      id: c.id,
+      nome: c.nome,
+      telefone: c.telefone,
+      email: c.email || '',
+      cpfCnpj: c.cpfCnpj || '',
+      cep: c.cep || '',
+      endereco: c.endereco || '',
+      numero: c.numero || '',
+      complemento: c.complemento || '',
+      bairroId: c.bairroId || '',
+      bairroNome: c.bairroNome || '',
+      cidade: c.cidade || '',
+      estado: c.estado || '',
+      referencia: c.referencia || '',
+      saldoCashback: Number(c.saldoCashback || 0),
+      totalPedidos: Number(c.totalPedidos || 0),
+    };
+  }
+
+  async function resolverLojaPorSlug(slugRaw: string) {
+    await ctx.ensureInitialSync();
+    const empresas = await ctx.getFreshEmpresas();
+    const slug = normalizarSlug(slugRaw);
+    return empresas.find((e) => (e.slug && normalizarSlug(e.slug) === slug) || e.id === slugRaw);
+  }
+
+  function autenticarClienteLoja(req: any, empId: string, clientesLista: Cliente[]): Cliente | null {
+    const authHeader = req.headers?.authorization ? String(req.headers.authorization) : '';
+    const token = authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : '';
+    if (!token) return null;
+    const payload = ctx.verificarTokenJwt(token);
+    if (!payload || payload.scope !== 'CLIENTE_LOJA' || payload.empresaId !== empId || !payload.clienteId) {
+      return null;
+    }
+    return clientesLista.find((c) => c.id === payload.clienteId && ctx.belongsToTenant(c.empresaId, empId)) || null;
+  }
+
+  app.post('/api/public/loja/:slug/auth/cadastro', async (req, res) => {
+    try {
+      const emp = await resolverLojaPorSlug(req.params.slug);
+      if (!emp) return res.status(404).json({ error: 'Loja não encontrada.' });
+
+      const { nome, telefone, email, senha, cep, endereco, numero, complemento, bairroId, referencia } = req.body || {};
+      const telLimpo = limparDigitos(telefone);
+      if (!nome || String(nome).trim().length < 2) {
+        return res.status(400).json({ error: 'Informe seu nome completo.' });
+      }
+      if (telLimpo.length < 10) {
+        return res.status(400).json({ error: 'Informe um WhatsApp/telefone válido com DDD.' });
+      }
+      if (!senha || String(senha).length < 4) {
+        return res.status(400).json({ error: 'Crie uma senha com pelo menos 4 caracteres.' });
+      }
+
+      const state = ctx.getState();
+      const clientesAll = await ctx.getFreshClientes();
+      const bairrosEmp = state.bairros.filter((b) => ctx.belongsToTenant(b.empresaId, emp.id));
+      const bairroSel = bairrosEmp.find((b) => b.id === bairroId) || bairrosEmp[0];
+
+      let cliente = clientesAll.find(
+        (c) => ctx.belongsToTenant(c.empresaId, emp.id) && limparDigitos(c.telefone) === telLimpo
+      );
+
+      if (cliente && cliente.senhaHash) {
+        return res.status(409).json({
+          error: 'Já existe uma conta cadastrada com este telefone. Faça login com sua senha.',
+        });
+      }
+
+      const senhaHash = ctx.hashSenha(String(senha));
+      const supabase = ctx.getSupabase();
+
+      if (cliente) {
+        cliente.nome = String(nome).trim();
+        if (email !== undefined) cliente.email = String(email).trim();
+        cliente.senhaHash = senhaHash;
+        if (cep) cliente.cep = String(cep).trim();
+        if (endereco) cliente.endereco = String(endereco).trim();
+        if (numero) cliente.numero = String(numero).trim();
+        if (complemento !== undefined) cliente.complemento = String(complemento).trim();
+        if (referencia !== undefined) cliente.referencia = String(referencia).trim();
+        if (bairroSel && bairroId) {
+          cliente.bairroId = bairroSel.id;
+          cliente.bairroNome = bairroSel.nome;
+        }
+        if (supabase) {
+          await supabase
+            .from('clientes')
+            .update({
+              nome: cliente.nome,
+              email: cliente.email || null,
+              senha_hash: senhaHash,
+              cep: cliente.cep || null,
+              endereco: cliente.endereco,
+              numero: cliente.numero,
+              complemento: cliente.complemento || null,
+              bairro_id: cliente.bairroId,
+              bairro_nome: cliente.bairroNome,
+              referencia: cliente.referencia || null,
+            })
+            .eq('id', cliente.id);
+        }
+      } else {
+        cliente = {
+          id: `c_web_${Date.now()}_${crypto.randomBytes(2).toString('hex')}`,
+          empresaId: emp.id,
+          nome: String(nome).trim(),
+          telefone: String(telefone).trim(),
+          email: email ? String(email).trim() : '',
+          senhaHash,
+          cep: cep ? String(cep).trim() : '',
+          endereco: endereco ? String(endereco).trim() : '',
+          numero: numero ? String(numero).trim() : '',
+          complemento: complemento ? String(complemento).trim() : '',
+          bairroId: bairroSel?.id || 'b1',
+          bairroNome: bairroSel?.nome || 'Centro',
+          cidade: emp.cidade,
+          estado: emp.estado,
+          referencia: referencia ? String(referencia).trim() : '',
+          lat: -23.55052,
+          lng: -46.633308,
+          saldoDevedor: 0,
+          totalPedidos: 0,
+          saldoCashback: 0,
+          vasilhamesPendentes: { P13: 0, P20L: 0, P45: 0 },
+          vasilhamesComCliente: { P13: 0, P20L: 0, P45: 0 },
+        };
+        state.clientes.push(cliente);
+        if (supabase) {
+          await supabase.from('clientes').upsert([
+            {
+              id: cliente.id,
+              empresa_id: emp.id,
+              nome: cliente.nome,
+              telefone: cliente.telefone,
+              email: cliente.email || null,
+              senha_hash: senhaHash,
+              cep: cliente.cep || null,
+              endereco: cliente.endereco || 'A informar',
+              numero: cliente.numero || 'S/N',
+              complemento: cliente.complemento || null,
+              bairro_id: cliente.bairroId,
+              bairro_nome: cliente.bairroNome,
+              cidade: cliente.cidade,
+              estado: cliente.estado,
+              referencia: cliente.referencia || null,
+              lat: cliente.lat,
+              lng: cliente.lng,
+              status: 'ATIVO',
+            },
+          ]);
+        }
+      }
+
+      const token = ctx.gerarTokenJwt(
+        {
+          userId: cliente.id,
+          clienteId: cliente.id,
+          empresaId: emp.id,
+          perfil: 'CLIENTE_LOJA',
+          scope: 'CLIENTE_LOJA',
+          login: telLimpo,
+        },
+        30 * 24 * 3600
+      );
+
+      res.status(201).json({ token, cliente: sanitizarClienteLoja(cliente) });
+    } catch (err: any) {
+      res.status(500).json({ error: err?.message || 'Erro ao cadastrar conta.' });
+    }
+  });
+
+  app.post('/api/public/loja/:slug/auth/login', async (req, res) => {
+    try {
+      const emp = await resolverLojaPorSlug(req.params.slug);
+      if (!emp) return res.status(404).json({ error: 'Loja não encontrada.' });
+
+      const { telefone, senha } = req.body || {};
+      const telLimpo = limparDigitos(telefone);
+      if (telLimpo.length < 10 || !senha) {
+        return res.status(400).json({ error: 'Informe telefone e senha.' });
+      }
+
+      const clientesAll = await ctx.getFreshClientes();
+      const cliente = clientesAll.find(
+        (c) => ctx.belongsToTenant(c.empresaId, emp.id) && limparDigitos(c.telefone) === telLimpo
+      );
+      if (!cliente) {
+        return res.status(401).json({ error: 'Telefone não encontrado. Crie sua conta para continuar.' });
+      }
+      if (!cliente.senhaHash) {
+        return res.status(401).json({
+          error: 'Seu telefone já tem cadastro na loja, mas ainda sem senha. Use a aba "Criar Conta" para definir sua senha.',
+        });
+      }
+      if (!ctx.verificarSenha(String(senha), cliente.senhaHash)) {
+        return res.status(401).json({ error: 'Senha incorreta.' });
+      }
+
+      const token = ctx.gerarTokenJwt(
+        {
+          userId: cliente.id,
+          clienteId: cliente.id,
+          empresaId: emp.id,
+          perfil: 'CLIENTE_LOJA',
+          scope: 'CLIENTE_LOJA',
+          login: telLimpo,
+        },
+        30 * 24 * 3600
+      );
+
+      res.json({ token, cliente: sanitizarClienteLoja(cliente) });
+    } catch (err: any) {
+      res.status(500).json({ error: err?.message || 'Erro ao fazer login.' });
+    }
+  });
+
+  app.get('/api/public/loja/:slug/minha-conta', async (req, res) => {
+    try {
+      const emp = await resolverLojaPorSlug(req.params.slug);
+      if (!emp) return res.status(404).json({ error: 'Loja não encontrada.' });
+      const clientesAll = await ctx.getFreshClientes();
+      const cliente = autenticarClienteLoja(req, emp.id, clientesAll);
+      if (!cliente) return res.status(401).json({ error: 'Sessão expirada. Faça login novamente.' });
+
+      const pedidosAll = await ctx.getFreshPedidos();
+      const meusPedidos = pedidosAll
+        .filter((p) => ctx.belongsToTenant(p.empresaId, emp.id) && p.clienteId === cliente.id)
+        .sort((a, b) => Date.parse(b.criadoEm) - Date.parse(a.criadoEm))
+        .slice(0, 20)
+        .map((p) => ({
+          id: p.id,
+          codigo: p.codigo,
+          status: p.status,
+          tipoEntrega: p.tipoEntrega,
+          total: p.total,
+          criadoEm: p.criadoEm,
+          rastreioToken: p.rastreioToken,
+          formaPagamentoPrevista: p.formaPagamentoPrevista,
+          pixCopiaCola: p.pixCopiaCola,
+          pixStatus: p.pixStatus,
+          itens: (p.itens || []).map((it) => ({
+            produtoId: it.produtoId,
+            nomeProduto: it.nomeProduto,
+            quantidade: it.quantidade,
+            tipoVenda: it.tipoVenda,
+            precoUnitario: it.precoUnitario,
+          })),
+        }));
+
+      res.json({ cliente: sanitizarClienteLoja(cliente), pedidos: meusPedidos });
+    } catch (err: any) {
+      res.status(500).json({ error: err?.message || 'Erro ao carregar minha conta.' });
+    }
+  });
+
+  app.put('/api/public/loja/:slug/minha-conta', async (req, res) => {
+    try {
+      const emp = await resolverLojaPorSlug(req.params.slug);
+      if (!emp) return res.status(404).json({ error: 'Loja não encontrada.' });
+      const state = ctx.getState();
+      const clientesAll = await ctx.getFreshClientes();
+      const cliente = autenticarClienteLoja(req, emp.id, clientesAll);
+      if (!cliente) return res.status(401).json({ error: 'Sessão expirada. Faça login novamente.' });
+
+      const { nome, email, cep, endereco, numero, complemento, bairroId, referencia, novaSenha } = req.body || {};
+      if (nome && String(nome).trim().length >= 2) cliente.nome = String(nome).trim();
+      if (email !== undefined) cliente.email = String(email).trim();
+      if (cep !== undefined) cliente.cep = String(cep).trim();
+      if (endereco !== undefined) cliente.endereco = String(endereco).trim();
+      if (numero !== undefined) cliente.numero = String(numero).trim();
+      if (complemento !== undefined) cliente.complemento = String(complemento).trim();
+      if (referencia !== undefined) cliente.referencia = String(referencia).trim();
+      if (bairroId) {
+        const b = state.bairros.find((x) => x.id === bairroId && ctx.belongsToTenant(x.empresaId, emp.id));
+        if (b) {
+          cliente.bairroId = b.id;
+          cliente.bairroNome = b.nome;
+        }
+      }
+      if (novaSenha && String(novaSenha).length >= 4) {
+        cliente.senhaHash = ctx.hashSenha(String(novaSenha));
+      }
+
+      const supabase = ctx.getSupabase();
+      if (supabase) {
+        await supabase
+          .from('clientes')
+          .update({
+            nome: cliente.nome,
+            email: cliente.email || null,
+            cep: cliente.cep || null,
+            endereco: cliente.endereco,
+            numero: cliente.numero,
+            complemento: cliente.complemento || null,
+            bairro_id: cliente.bairroId,
+            bairro_nome: cliente.bairroNome,
+            referencia: cliente.referencia || null,
+            ...(novaSenha && String(novaSenha).length >= 4 ? { senha_hash: cliente.senhaHash } : {}),
+          })
+          .eq('id', cliente.id);
+      }
+
+      res.json({ cliente: sanitizarClienteLoja(cliente) });
+    } catch (err: any) {
+      res.status(500).json({ error: err?.message || 'Erro ao atualizar dados.' });
     }
   });
 }

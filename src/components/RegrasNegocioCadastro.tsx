@@ -1,4 +1,5 @@
 import React, { useEffect, useMemo, useState } from 'react';
+import { TABLE_TH_CLASS, TABLE_THEAD_CLASS, TABLE_TR_CLASS } from './DataTable';
 import {
   AlertTriangle,
   BadgePercent,
@@ -13,7 +14,8 @@ import {
   Trash2,
 } from 'lucide-react';
 import { useModules } from '../contexts/TenantContext';
-import { normalizarLimitesVenda, normalizarPromocoes } from '../lib/operacaoRegras';
+import { normalizarLimitesVenda, normalizarPromocoes, regrasOperacaoDaEmpresa, RegrasOperacaoSistema } from '../lib/operacaoRegras';
+import { rotuloProduto } from '../lib/produto';
 import { CupomDesconto, LimiteVendaProduto, PeriodoLimiteVenda, Produto, PromocaoComercial, TipoDescontoPromocao } from '../types';
 import { useFeedback } from './FeedbackSystem';
 import { SegmentedTabs } from './SegmentedTabs';
@@ -25,7 +27,7 @@ interface Props {
   busca?: string;
 }
 
-interface RegrasForm {
+interface RegrasForm extends RegrasOperacaoSistema {
   percentualCashback: number;
   diasBloqueioFiado: number;
   minutosAntecedenciaAgenda: number;
@@ -213,34 +215,34 @@ function PainelCupons({ busca }: { busca: string }) {
         ) : visiveis.length === 0 ? (
           <p className="py-6 text-center text-slate-500">Nenhum cupom cadastrado.</p>
         ) : (
-          <div className="overflow-x-auto">
-            <table className="w-full text-left">
-              <thead className="text-[10px] uppercase tracking-wide text-slate-500">
+          <div className="overflow-x-auto rounded-xl border border-slate-200 dark:border-slate-800">
+            <table className="w-full text-left text-xs border-collapse">
+              <thead className={TABLE_THEAD_CLASS}>
                 <tr>
-                  <th className="py-2 pr-2">Código</th>
-                  <th className="py-2 pr-2">Desconto</th>
-                  <th className="py-2 pr-2">Pedido mínimo</th>
-                  <th className="py-2 pr-2">Usos</th>
-                  <th className="py-2 pr-2">Validade</th>
-                  <th className="py-2 pr-2">Status</th>
-                  <th className="py-2 text-right">Ações</th>
+                  <th scope="col" className={TABLE_TH_CLASS}>Código</th>
+                  <th scope="col" className={TABLE_TH_CLASS}>Desconto</th>
+                  <th scope="col" className={TABLE_TH_CLASS}>Pedido mínimo</th>
+                  <th scope="col" className={TABLE_TH_CLASS}>Usos</th>
+                  <th scope="col" className={TABLE_TH_CLASS}>Validade</th>
+                  <th scope="col" className={TABLE_TH_CLASS}>Status</th>
+                  <th scope="col" className={`${TABLE_TH_CLASS} text-right`}>Ações</th>
                 </tr>
               </thead>
-              <tbody>
+              <tbody className="divide-y divide-slate-200 dark:divide-slate-800">
                 {visiveis.map((cupom) => (
-                  <tr key={cupom.id} className="border-t border-slate-200 dark:border-slate-800">
-                    <td className="py-2 pr-2 font-black text-slate-900 dark:text-white">{cupom.codigo}</td>
-                    <td className="py-2 pr-2">
+                  <tr key={cupom.id} className={TABLE_TR_CLASS}>
+                    <td className="py-2 px-3 font-black text-slate-900 dark:text-white">{cupom.codigo}</td>
+                    <td className="py-2 px-3 tabular-nums">
                       {cupom.tipo === 'PERCENTUAL' ? `${cupom.valor}%` : `R$ ${Number(cupom.valor).toFixed(2)}`}
                     </td>
-                    <td className="py-2 pr-2">R$ {Number(cupom.pedidoMinimo || 0).toFixed(2)}</td>
-                    <td className="py-2 pr-2">
+                    <td className="py-2 px-3 tabular-nums">R$ {Number(cupom.pedidoMinimo || 0).toFixed(2)}</td>
+                    <td className="py-2 px-3 tabular-nums">
                       {cupom.usosAtuais || 0}
                       {cupom.limiteUsos ? ` / ${cupom.limiteUsos}` : ''}
                     </td>
-                    <td className="py-2 pr-2">{cupom.validoAte ? String(cupom.validoAte).slice(0, 10) : 'Sem prazo'}</td>
-                    <td className="py-2 pr-2 font-bold">{cupom.ativo ? 'Ativo' : 'Inativo'}</td>
-                    <td className="py-2 text-right">
+                    <td className="py-2 px-3 tabular-nums">{cupom.validoAte ? String(cupom.validoAte).slice(0, 10) : 'Sem prazo'}</td>
+                    <td className="py-2 px-3 font-bold">{cupom.ativo ? 'Ativo' : 'Inativo'}</td>
+                    <td className="py-2 px-3 text-right">
                       <button type="button" onClick={() => setModal({ ...cupom })} className="px-2 py-1 rounded-lg text-blue-700 font-bold">
                         Editar
                       </button>
@@ -361,7 +363,9 @@ export const RegrasNegocioCadastro: React.FC<Props> = ({ produtos, podeEditar, b
 
   const montarEstadoInicial = (): RegrasForm => {
     const cfg = empresa?.configuracoes;
+    const op = regrasOperacaoDaEmpresa(empresa);
     return {
+      ...op,
       percentualCashback: cfg?.percentualCashback ?? 0,
       diasBloqueioFiado: cfg?.diasBloqueioFiado ?? 30,
       minutosAntecedenciaAgenda: cfg?.minutosAntecedenciaAgenda ?? 40,
@@ -418,7 +422,7 @@ export const RegrasNegocioCadastro: React.FC<Props> = ({ produtos, podeEditar, b
     return () => window.removeEventListener('beforeunload', onBeforeUnload);
   }, [alteracoesNaoSalvas]);
 
-  const nomeProduto = (id: string) => produtos.find((p) => p.id === id)?.nome || 'Produto removido';
+  const nomeProduto = (id: string) => rotuloProduto(produtos.find((p) => p.id === id), 'Produto removido');
   const termo = busca.trim().toLowerCase();
   const promocoesVisiveis = useMemo(
     () =>
@@ -480,6 +484,28 @@ export const RegrasNegocioCadastro: React.FC<Props> = ({ produtos, podeEditar, b
             cobrarTaxaEntregaPadrao: Math.max(0, Number(proximo.cobrarTaxaEntregaPadrao) || 0),
             bloquearDespachoAcimaCapacidade: Boolean(proximo.bloquearDespachoAcimaCapacidade),
             bloquearVendaSemEstoque: Boolean(proximo.bloquearVendaSemEstoque),
+            aberturaCaixaBalcaoNoPdv: proximo.aberturaCaixaBalcaoNoPdv,
+            turnoEntregadorNoPdvDelivery: proximo.turnoEntregadorNoPdvDelivery,
+            fechamentoTurnoComEmRota: proximo.fechamentoTurnoComEmRota,
+            alertarTurnosAbertosNoFechamentoBalcao: Boolean(proximo.alertarTurnosAbertosNoFechamentoBalcao),
+            conferenciaCegaNoFechamento: Boolean(proximo.conferenciaCegaNoFechamento),
+            exigirJustificativaDivergencia: Boolean(proximo.exigirJustificativaDivergencia),
+            permitirBaixaEntregaNoHub: Boolean(proximo.permitirBaixaEntregaNoHub),
+            permitirDespachoDiretoNoPdv: Boolean(proximo.permitirDespachoDiretoNoPdv),
+            exigirComprovanteEntrega: Boolean(proximo.exigirComprovanteEntrega),
+            exigirCascoOuValeNaRecarga: Boolean(proximo.exigirCascoOuValeNaRecarga),
+            modalidadePadraoPdv: proximo.modalidadePadraoPdv,
+            impressaoAutomaticaPdv: Boolean(proximo.impressaoAutomaticaPdv),
+            exigirTelefoneCliente: Boolean(proximo.exigirTelefoneCliente),
+            exigirEnderecoDelivery: Boolean(proximo.exigirEnderecoDelivery),
+            gerarCodigoProdutoAutomatico: Boolean(proximo.gerarCodigoProdutoAutomatico),
+            permitirIniciarOpSemInsumo: proximo.permitirIniciarOpSemInsumo,
+            baixarInsumosAoConcluirOp: Boolean(proximo.baixarInsumosAoConcluirOp),
+            gerarOpAutomaticaSemEstoque: Boolean(proximo.gerarOpAutomaticaSemEstoque),
+            modoQtdOpAutomatica: proximo.modoQtdOpAutomatica,
+            loteMinimoOpAutomatica: Math.max(1, Number(proximo.loteMinimoOpAutomatica) || 1),
+            diasHistoricoConsumoOp: Math.max(1, Math.round(Number(proximo.diasHistoricoConsumoOp) || 30)),
+            diasCoberturaConsumoOp: Math.max(1, Math.round(Number(proximo.diasCoberturaConsumoOp) || 3)),
             promocoes: normalizarPromocoes(proximo.promocoes),
             limitesVenda: normalizarLimitesVenda(proximo.limitesVenda),
           },
@@ -643,6 +669,346 @@ export const RegrasNegocioCadastro: React.FC<Props> = ({ produtos, podeEditar, b
         <p className="text-[11px] text-slate-500">
           Cashback zero não credita saldo. Taxa padrão é usada ao auto-cadastrar bairros ou quando o bairro não estiver listado.
         </p>
+
+        {/* Presets rápidos de operação */}
+        <div className="pt-2 border-t border-slate-300/70 dark:border-slate-700 space-y-2">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div>
+              <h4 className="font-black text-slate-900 dark:text-white">Perfis Rápidos de Operação (Jeito de Uso)</h4>
+              <p className="text-[11px] text-slate-500">
+                Aplique um modelo pronto e ajuste os detalhes abaixo antes de salvar.
+              </p>
+            </div>
+            <div className="flex flex-wrap gap-1.5">
+              <button
+                type="button"
+                disabled={!podeEditar}
+                onClick={() =>
+                  setForm((prev) => ({
+                    ...prev,
+                    modalidadePadraoPdv: 'ENTREGA',
+                    aberturaCaixaBalcaoNoPdv: 'OPCIONAL',
+                    turnoEntregadorNoPdvDelivery: 'AVISAR_CONFIRMAR',
+                    fechamentoTurnoComEmRota: 'BLOQUEAR',
+                    alertarTurnosAbertosNoFechamentoBalcao: true,
+                    conferenciaCegaNoFechamento: true,
+                    exigirJustificativaDivergencia: true,
+                    permitirBaixaEntregaNoHub: true,
+                    permitirDespachoDiretoNoPdv: true,
+                    exigirCascoOuValeNaRecarga: true,
+                    exigirComprovanteEntrega: false,
+                    exigirTelefoneCliente: true,
+                    exigirEnderecoDelivery: true,
+                    gerarCodigoProdutoAutomatico: true,
+                  }))
+                }
+                className="px-2.5 py-1.5 rounded-lg bg-blue-600 hover:bg-blue-700 text-white font-bold cursor-pointer disabled:opacity-50"
+              >
+                Distribuidora Gás / Água
+              </button>
+              <button
+                type="button"
+                disabled={!podeEditar}
+                onClick={() =>
+                  setForm((prev) => ({
+                    ...prev,
+                    modalidadePadraoPdv: 'ENTREGA',
+                    aberturaCaixaBalcaoNoPdv: 'AVISAR',
+                    turnoEntregadorNoPdvDelivery: 'AVISAR_CONFIRMAR',
+                    fechamentoTurnoComEmRota: 'BLOQUEAR',
+                    exigirCascoOuValeNaRecarga: false,
+                    permitirIniciarOpSemInsumo: 'PERMITIR_COM_AVISO',
+                    baixarInsumosAoConcluirOp: true,
+                    gerarOpAutomaticaSemEstoque: true,
+                    bloquearVendaSemEstoque: false,
+                    exigirTelefoneCliente: true,
+                    exigirEnderecoDelivery: true,
+                  }))
+                }
+                className="px-2.5 py-1.5 rounded-lg bg-amber-600 hover:bg-amber-700 text-white font-bold cursor-pointer disabled:opacity-50"
+              >
+                Produção / Encomenda
+              </button>
+              <button
+                type="button"
+                disabled={!podeEditar}
+                onClick={() =>
+                  setForm((prev) => ({
+                    ...prev,
+                    modalidadePadraoPdv: 'BALCAO',
+                    aberturaCaixaBalcaoNoPdv: 'AVISAR',
+                    turnoEntregadorNoPdvDelivery: 'LIVRE',
+                    fechamentoTurnoComEmRota: 'PERMITIR_COM_CONFIRMACAO',
+                    exigirCascoOuValeNaRecarga: false,
+                    exigirComprovanteEntrega: false,
+                    impressaoAutomaticaPdv: true,
+                    exigirTelefoneCliente: false,
+                    exigirEnderecoDelivery: false,
+                  }))
+                }
+                className="px-2.5 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white font-bold cursor-pointer disabled:opacity-50"
+              >
+                Balcão / Conveniência Rápida
+              </button>
+            </div>
+          </div>
+        </div>
+
+        {/* Caixa, Turnos & Fechamento */}
+        <div className="p-3 rounded-xl bg-white/80 dark:bg-slate-800/70 border border-slate-200 dark:border-slate-700 space-y-2.5">
+          <h4 className="font-black text-slate-900 dark:text-white">1. Caixa, Turnos e Fechamento do Dia</h4>
+          <div className="grid grid-cols-1 md:grid-cols-3 gap-2.5">
+            <label className="font-bold text-slate-600 dark:text-slate-300">
+              Caixa de Balcão ao vender no PDV
+              <select
+                disabled={!podeEditar}
+                value={form.aberturaCaixaBalcaoNoPdv}
+                onChange={(e) => setForm({ ...form, aberturaCaixaBalcaoNoPdv: e.target.value as any })}
+                className={`mt-1 ${campo}`}
+              >
+                <option value="OPCIONAL">Opcional (não exige abrir)</option>
+                <option value="AVISAR">Exibir aviso se fechado</option>
+                <option value="EXIGIR">Exigir Caixa de Balcão aberto</option>
+              </select>
+            </label>
+            <label className="font-bold text-slate-600 dark:text-slate-300">
+              Turno de entregador ao emitir Delivery
+              <select
+                disabled={!podeEditar}
+                value={form.turnoEntregadorNoPdvDelivery}
+                onChange={(e) => setForm({ ...form, turnoEntregadorNoPdvDelivery: e.target.value as any })}
+                className={`mt-1 ${campo}`}
+              >
+                <option value="LIVRE">Livre (não avisa)</option>
+                <option value="AVISAR_CONFIRMAR">Avisar e pedir confirmação</option>
+                <option value="BLOQUEAR">Bloquear emissão sem turno aberto</option>
+              </select>
+            </label>
+            <label className="font-bold text-slate-600 dark:text-slate-300">
+              Fechamento de turno com pedido EM ROTA
+              <select
+                disabled={!podeEditar}
+                value={form.fechamentoTurnoComEmRota}
+                onChange={(e) => setForm({ ...form, fechamentoTurnoComEmRota: e.target.value as any })}
+                className={`mt-1 ${campo}`}
+              >
+                <option value="BLOQUEAR">Bloquear até dar baixa ou devolver</option>
+                <option value="PERMITIR_COM_CONFIRMACAO">Permitir mediante confirmação</option>
+              </select>
+            </label>
+          </div>
+          <div className="flex flex-wrap gap-5 pt-1">
+            <label className="font-bold text-slate-700 dark:text-slate-300 flex items-center gap-2 cursor-pointer">
+              <input
+                type="checkbox"
+                disabled={!podeEditar}
+                checked={form.alertarTurnosAbertosNoFechamentoBalcao}
+                onChange={(e) => setForm({ ...form, alertarTurnosAbertosNoFechamentoBalcao: e.target.checked })}
+              />
+              Alertar ao fechar Caixa de Balcão se houver turnos abertos
+            </label>
+            <label className="font-bold text-slate-700 dark:text-slate-300 flex items-center gap-2 cursor-pointer">
+              <input
+                type="checkbox"
+                disabled={!podeEditar}
+                checked={form.conferenciaCegaNoFechamento}
+                onChange={(e) => setForm({ ...form, conferenciaCegaNoFechamento: e.target.checked })}
+              />
+              Conferência cega no fechamento de caixa
+            </label>
+            <label className="font-bold text-slate-700 dark:text-slate-300 flex items-center gap-2 cursor-pointer">
+              <input
+                type="checkbox"
+                disabled={!podeEditar}
+                checked={form.exigirJustificativaDivergencia}
+                onChange={(e) => setForm({ ...form, exigirJustificativaDivergencia: e.target.checked })}
+              />
+              Exigir justificativa em divergência de valores/cascos
+            </label>
+          </div>
+        </div>
+
+        {/* Entregas, Despacho & Vasilhames */}
+        <div className="p-3 rounded-xl bg-white/80 dark:bg-slate-800/70 border border-slate-200 dark:border-slate-700 space-y-2.5">
+          <h4 className="font-black text-slate-900 dark:text-white">2. Entregas, Despacho e Vasilhames</h4>
+          <div className="flex flex-wrap gap-5">
+            <label className="font-bold text-slate-700 dark:text-slate-300 flex items-center gap-2 cursor-pointer">
+              <input
+                type="checkbox"
+                disabled={!podeEditar}
+                checked={form.permitirBaixaEntregaNoHub}
+                onChange={(e) => setForm({ ...form, permitirBaixaEntregaNoHub: e.target.checked })}
+              />
+              Permitir baixar entregas pelo Hub/Kanban (desmarque para exigir somente App do Entregador)
+            </label>
+            <label className="font-bold text-slate-700 dark:text-slate-300 flex items-center gap-2 cursor-pointer">
+              <input
+                type="checkbox"
+                disabled={!podeEditar}
+                checked={form.permitirDespachoDiretoNoPdv}
+                onChange={(e) => setForm({ ...form, permitirDespachoDiretoNoPdv: e.target.checked })}
+              />
+              Permitir despacho direto para entregador ao gravar no PDV
+            </label>
+            <label className="font-bold text-slate-700 dark:text-slate-300 flex items-center gap-2 cursor-pointer">
+              <input
+                type="checkbox"
+                disabled={!podeEditar}
+                checked={form.exigirComprovanteEntrega}
+                onChange={(e) => setForm({ ...form, exigirComprovanteEntrega: e.target.checked })}
+              />
+              Exigir foto ou assinatura (POD) para concluir entrega no App
+            </label>
+            <label className="font-bold text-slate-700 dark:text-slate-300 flex items-center gap-2 cursor-pointer">
+              <input
+                type="checkbox"
+                disabled={!podeEditar}
+                checked={form.exigirCascoOuValeNaRecarga}
+                onChange={(e) => setForm({ ...form, exigirCascoOuValeNaRecarga: e.target.checked })}
+              />
+              Exigir devolução de casco vazio ou vale-casco na entrega de recarga
+            </label>
+          </div>
+        </div>
+
+        {/* PDV, Cadastros & Produção */}
+        <div className="p-3 rounded-xl bg-white/80 dark:bg-slate-800/70 border border-slate-200 dark:border-slate-700 space-y-2.5">
+          <h4 className="font-black text-slate-900 dark:text-white">3. PDV, Formato de Cadastros e Ordem de Produção</h4>
+          <div className="grid grid-cols-1 md:grid-cols-2 gap-2.5">
+            <label className="font-bold text-slate-600 dark:text-slate-300">
+              Modalidade padrão ao abrir o PDV
+              <select
+                disabled={!podeEditar}
+                value={form.modalidadePadraoPdv}
+                onChange={(e) => setForm({ ...form, modalidadePadraoPdv: e.target.value as any })}
+                className={`mt-1 ${campo}`}
+              >
+                <option value="ENTREGA">Delivery (Entrega Imediata)</option>
+                <option value="BALCAO">Balcão (Retirada Presencial)</option>
+              </select>
+            </label>
+            <label className="font-bold text-slate-600 dark:text-slate-300">
+              Início de Ordem de Produção sem insumo suficiente
+              <select
+                disabled={!podeEditar}
+                value={form.permitirIniciarOpSemInsumo}
+                onChange={(e) => setForm({ ...form, permitirIniciarOpSemInsumo: e.target.value as any })}
+                className={`mt-1 ${campo}`}
+              >
+                <option value="PERMITIR_COM_AVISO">Exibir aviso MRP e permitir iniciar</option>
+                <option value="BLOQUEAR">Bloquear início da OP se faltar insumo</option>
+              </select>
+            </label>
+          </div>
+          <div className="grid grid-cols-1 md:grid-cols-4 gap-2.5">
+            <label className="font-bold text-slate-600 dark:text-slate-300">
+              Cálculo da Qtd na OP Automática
+              <select
+                disabled={!podeEditar}
+                value={form.modoQtdOpAutomatica}
+                onChange={(e) => setForm({ ...form, modoQtdOpAutomatica: e.target.value as any })}
+                className={`mt-1 ${campo}`}
+              >
+                <option value="FALTANTE_PEDIDO">Diferença faltante do pedido</option>
+                <option value="TOTAL_PEDIDO">Total vendido no pedido</option>
+                <option value="LOTE_MINIMO">Lote mínimo informado</option>
+                <option value="CONSUMO_MEDIO">Reposição por consumo médio</option>
+              </select>
+            </label>
+            <label className="font-bold text-slate-600 dark:text-slate-300">
+              Lote mínimo OP automática
+              <input
+                type="number"
+                min={1}
+                step="1"
+                disabled={!podeEditar}
+                value={form.loteMinimoOpAutomatica}
+                onChange={(e) => setForm({ ...form, loteMinimoOpAutomatica: Math.max(1, Number(e.target.value) || 1) })}
+                className={`mt-1 ${campo}`}
+              />
+            </label>
+            <label className="font-bold text-slate-600 dark:text-slate-300">
+              Janela consumo médio (dias)
+              <input
+                type="number"
+                min={1}
+                step="1"
+                disabled={!podeEditar}
+                value={form.diasHistoricoConsumoOp}
+                onChange={(e) => setForm({ ...form, diasHistoricoConsumoOp: Math.max(1, Number(e.target.value) || 30) })}
+                className={`mt-1 ${campo}`}
+              />
+            </label>
+            <label className="font-bold text-slate-600 dark:text-slate-300">
+              Cobertura desejada (dias)
+              <input
+                type="number"
+                min={1}
+                step="1"
+                disabled={!podeEditar}
+                value={form.diasCoberturaConsumoOp}
+                onChange={(e) => setForm({ ...form, diasCoberturaConsumoOp: Math.max(1, Number(e.target.value) || 3) })}
+                className={`mt-1 ${campo}`}
+              />
+            </label>
+          </div>
+          <div className="flex flex-wrap gap-5 pt-1">
+            <label className="font-bold text-slate-700 dark:text-slate-300 flex items-center gap-2 cursor-pointer">
+              <input
+                type="checkbox"
+                disabled={!podeEditar}
+                checked={form.impressaoAutomaticaPdv}
+                onChange={(e) => setForm({ ...form, impressaoAutomaticaPdv: e.target.checked })}
+              />
+              Marcar impressão térmica automática ao gravar pedido no PDV
+            </label>
+            <label className="font-bold text-slate-700 dark:text-slate-300 flex items-center gap-2 cursor-pointer">
+              <input
+                type="checkbox"
+                disabled={!podeEditar}
+                checked={form.exigirTelefoneCliente}
+                onChange={(e) => setForm({ ...form, exigirTelefoneCliente: e.target.checked })}
+              />
+              Exigir telefone/WhatsApp no cadastro rápido de cliente
+            </label>
+            <label className="font-bold text-slate-700 dark:text-slate-300 flex items-center gap-2 cursor-pointer">
+              <input
+                type="checkbox"
+                disabled={!podeEditar}
+                checked={form.exigirEnderecoDelivery}
+                onChange={(e) => setForm({ ...form, exigirEnderecoDelivery: e.target.checked })}
+              />
+              Exigir endereço completo para pedidos Delivery
+            </label>
+            <label className="font-bold text-slate-700 dark:text-slate-300 flex items-center gap-2 cursor-pointer">
+              <input
+                type="checkbox"
+                disabled={!podeEditar}
+                checked={form.gerarCodigoProdutoAutomatico}
+                onChange={(e) => setForm({ ...form, gerarCodigoProdutoAutomatico: e.target.checked })}
+              />
+              Gerar código automático para produtos sem SKU informado
+            </label>
+            <label className="font-bold text-slate-700 dark:text-slate-300 flex items-center gap-2 cursor-pointer">
+              <input
+                type="checkbox"
+                disabled={!podeEditar}
+                checked={form.gerarOpAutomaticaSemEstoque}
+                onChange={(e) => setForm({ ...form, gerarOpAutomaticaSemEstoque: e.target.checked })}
+              />
+              Permitir geração automática de OP ao vender item sob encomenda
+            </label>
+            <label className="font-bold text-slate-700 dark:text-slate-300 flex items-center gap-2 cursor-pointer">
+              <input
+                type="checkbox"
+                disabled={!podeEditar}
+                checked={form.baixarInsumosAoConcluirOp}
+                onChange={(e) => setForm({ ...form, baixarInsumosAoConcluirOp: e.target.checked })}
+              />
+              Baixar insumos do estoque automaticamente ao concluir OP
+            </label>
+          </div>
+        </div>
       </section>
       )}
 
@@ -772,7 +1138,7 @@ export const RegrasNegocioCadastro: React.FC<Props> = ({ produtos, podeEditar, b
                 <option value="">Selecione</option>
                 {produtos.map((produto) => (
                   <option key={produto.id} value={produto.id}>
-                    {produto.nome}
+                    {rotuloProduto(produto)}
                   </option>
                 ))}
               </select>
@@ -877,7 +1243,7 @@ export const RegrasNegocioCadastro: React.FC<Props> = ({ produtos, podeEditar, b
                 <option value="">Selecione</option>
                 {produtos.map((produto) => (
                   <option key={produto.id} value={produto.id}>
-                    {produto.nome}
+                    {rotuloProduto(produto)}
                   </option>
                 ))}
               </select>

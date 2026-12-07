@@ -24,6 +24,7 @@ import {
   X,
   Zap,
 } from 'lucide-react';
+import { DataTable, DataTableColumn } from './DataTable';
 import {
   Empresa,
   FaturaSaas,
@@ -541,79 +542,98 @@ export const MeuPlanoModulo: React.FC<Props> = ({
 
           {carregandoFaturas && faturas.length === 0 ? (
             <div className="p-10 text-center text-xs text-slate-500">Carregando faturas...</div>
-          ) : faturas.length === 0 ? (
-            <div className="p-10 text-center border border-dashed border-slate-300 rounded-2xl text-xs text-slate-500 space-y-2">
-              <p className="font-bold text-slate-700">Nenhuma fatura gerada até o momento.</p>
-              <p>Clique em "Gerar Fatura do Mês" acima para emitir sua cobrança PIX.</p>
-            </div>
           ) : (
-            <div className="overflow-x-auto">
-              <table className="w-full text-left border-collapse text-xs">
-                <thead>
-                  <tr className="border-b border-slate-200 bg-slate-50 text-[11px] font-bold uppercase tracking-wider text-slate-500">
-                    <th className="py-2.5 px-3">Competência</th>
-                    <th className="py-2.5 px-3">Vencimento</th>
-                    <th className="py-2.5 px-3">Valor</th>
-                    <th className="py-2.5 px-3">Método</th>
-                    <th className="py-2.5 px-3">Status</th>
-                    <th className="py-2.5 px-3 text-right">Ação</th>
-                  </tr>
-                </thead>
-                <tbody className="divide-y divide-slate-100">
-                  {faturas.map((fat) => (
-                    <tr key={fat.id} className="hover:bg-slate-50">
-                      <td className="py-2.5 px-3 font-bold text-slate-900">{fat.competencia}</td>
-                      <td className="py-2.5 px-3 font-mono text-slate-700">
-                        {new Date(`${fat.vencimento.slice(0, 10)}T12:00:00`).toLocaleDateString('pt-BR')}
-                      </td>
-                      <td className="py-2.5 px-3 font-black text-slate-900">
-                        R$ {fat.valor.toFixed(2).replace('.', ',')}
-                      </td>
-                      <td className="py-2.5 px-3 text-slate-600 font-semibold">{fat.metodoPagamento}</td>
-                      <td className="py-2.5 px-3">
-                        <span
-                          className={`px-2 py-0.5 rounded-full text-[10px] font-black border ${
-                            fat.status === 'PAGA'
-                              ? 'bg-emerald-50 text-emerald-700 border-emerald-200'
-                              : fat.status === 'ATRASADA'
-                              ? 'bg-rose-50 text-rose-700 border-rose-200'
-                              : fat.status === 'CANCELADA'
-                              ? 'bg-slate-100 text-slate-500 border-slate-200'
-                              : 'bg-amber-50 text-amber-800 border-amber-300'
-                          }`}
-                        >
-                          {fat.status}
+            <DataTable
+              rows={faturas}
+              rowKey={(fat) => fat.id}
+              exportFilename="minhas-faturas"
+              emptyMessage="Nenhuma fatura gerada até o momento."
+              columns={[
+                {
+                  key: 'competencia',
+                  label: 'Competência',
+                  getter: (fat) => fat.competencia,
+                  tdClassName: 'font-bold text-slate-900 dark:text-slate-100',
+                  render: (fat) => fat.competencia,
+                },
+                {
+                  key: 'vencimento',
+                  label: 'Vencimento',
+                  type: 'date',
+                  getter: (fat) => fat.vencimento,
+                  tdClassName: 'font-mono text-slate-700 dark:text-slate-300 whitespace-nowrap',
+                  render: (fat) => new Date(`${fat.vencimento.slice(0, 10)}T12:00:00`).toLocaleDateString('pt-BR'),
+                },
+                {
+                  key: 'valor',
+                  label: 'Valor',
+                  type: 'currency',
+                  align: 'right',
+                  getter: (fat) => Number(fat.valor) || 0,
+                  tdClassName: 'font-black text-slate-900 dark:text-slate-100 whitespace-nowrap',
+                  render: (fat) => `R$ ${fat.valor.toFixed(2).replace('.', ',')}`,
+                },
+                {
+                  key: 'metodo',
+                  label: 'Método',
+                  getter: (fat) => fat.metodoPagamento,
+                  tdClassName: 'text-slate-600 dark:text-slate-300 font-semibold',
+                  render: (fat) => fat.metodoPagamento,
+                },
+                {
+                  key: 'status',
+                  label: 'Status',
+                  getter: (fat) => fat.status,
+                  render: (fat) => (
+                    <>
+                      <span
+                        className={`px-2 py-0.5 rounded-full text-[10px] font-black border ${
+                          fat.status === 'PAGA'
+                            ? 'bg-emerald-50 text-emerald-700 border-emerald-200 dark:bg-emerald-950/60 dark:text-emerald-300 dark:border-emerald-800'
+                            : fat.status === 'ATRASADA'
+                            ? 'bg-rose-50 text-rose-700 border-rose-200 dark:bg-rose-950/60 dark:text-rose-300 dark:border-rose-800'
+                            : fat.status === 'CANCELADA'
+                            ? 'bg-slate-100 text-slate-500 border-slate-200 dark:bg-slate-800 dark:text-slate-400 dark:border-slate-700'
+                            : 'bg-amber-50 text-amber-800 border-amber-300 dark:bg-amber-950/60 dark:text-amber-300 dark:border-amber-800'
+                        }`}
+                      >
+                        {fat.status}
+                      </span>
+                      {fat.pagoEm && (
+                        <span className="block text-[10px] text-slate-400 mt-0.5">
+                          Pago em {new Date(fat.pagoEm).toLocaleDateString('pt-BR')}
                         </span>
-                        {fat.pagoEm && (
-                          <span className="block text-[10px] text-slate-400 mt-0.5">
-                            Pago em {new Date(fat.pagoEm).toLocaleDateString('pt-BR')}
-                          </span>
-                        )}
-                      </td>
-                      <td className="py-2.5 px-3 text-right">
-                        {fat.status === 'PENDENTE' || fat.status === 'ATRASADA' ? (
-                          <button
-                            type="button"
-                            disabled={gerandoPixFaturaId === fat.id}
-                            onClick={() => handlePagarPixFatura(fat)}
-                            className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white font-black text-[11px] cursor-pointer disabled:opacity-50"
-                          >
-                            {gerandoPixFaturaId === fat.id ? (
-                              <Loader2 className="w-3.5 h-3.5 animate-spin" />
-                            ) : (
-                              <QrCode className="w-3.5 h-3.5" />
-                            )}
-                            <span>{fat.pixCopiaCola ? 'Ver PIX Copia e Cola' : 'Pagar com PIX'}</span>
-                          </button>
+                      )}
+                    </>
+                  ),
+                },
+                {
+                  key: 'acao',
+                  label: 'Ação',
+                  align: 'right',
+                  filterable: false,
+                  exportable: false,
+                  render: (fat) =>
+                    fat.status === 'PENDENTE' || fat.status === 'ATRASADA' ? (
+                      <button
+                        type="button"
+                        disabled={gerandoPixFaturaId === fat.id}
+                        onClick={() => handlePagarPixFatura(fat)}
+                        className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white font-black text-[11px] cursor-pointer disabled:opacity-50"
+                      >
+                        {gerandoPixFaturaId === fat.id ? (
+                          <Loader2 className="w-3.5 h-3.5 animate-spin" />
                         ) : (
-                          <span className="text-[11px] text-emerald-600 font-bold">Quitada</span>
+                          <QrCode className="w-3.5 h-3.5" />
                         )}
-                      </td>
-                    </tr>
-                  ))}
-                </tbody>
-              </table>
-            </div>
+                        <span>{fat.pixCopiaCola ? 'Ver PIX Copia e Cola' : 'Pagar com PIX'}</span>
+                      </button>
+                    ) : (
+                      <span className="text-[11px] text-emerald-600 dark:text-emerald-400 font-bold">Quitada</span>
+                    ),
+                },
+              ] as DataTableColumn<any>[]}
+            />
           )}
         </div>
       ) : resumo && (

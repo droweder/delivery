@@ -395,38 +395,69 @@ function calcularDreCompleto(
 }
 
 export function registerEstoqueFinProducaoRoutes(app: Express, ctx: ServerRouteContext) {
+  const requireAdminOrSuper = (req: any, res: Response, next: any) => {
+    if (req.isSuperAdmin || req.user?.perfil === 'ADMIN') return next();
+    return res.status(403).json({
+      error: 'Acesso restrito ao proprietário (ADMIN).',
+      codigoErro: 'PERMISSAO_NEGADA',
+    });
+  };
+
   // ============================================================================
   // 1. CAIXA CENTRAL DE BALCÃO (ABERTURA, SUPRIMENTO, SANGRIA, FECHAMENTO CEGO)
   // ============================================================================
-  app.get('/api/caixa-balcao/atual', ctx.requireModule('acerto_financeiro'), async (req: Request, res: Response) => {
-    await ctx.ensureInitialSync();
-    const empId = ctx.getTargetEmpresaId(req) || 'emp1';
-    const state = ctx.getState();
-    const aberto = state.caixasBalcao.find(
-      (c) => ctx.belongsToTenant(c.empresaId, empId) && c.status === 'ABERTO'
-    );
-    if (!aberto) {
-      return res.json({ caixa: null });
+  app.get(
+    '/api/caixa-balcao/atual',
+    ctx.requireModule('acerto_financeiro'),
+    ctx.requirePermission('realizarAcertoCaixa', 'emitirPedidos'),
+    async (req: any, res: Response) => {
+      await ctx.ensureInitialSync();
+      const empId = ctx.getTargetEmpresaId(req) || 'emp1';
+      const state = ctx.getState();
+      const aberto = state.caixasBalcao.find(
+        (c) => ctx.belongsToTenant(c.empresaId, empId) && c.status === 'ABERTO'
+      );
+      if (!aberto) {
+        return res.json({ caixa: null });
+      }
+      const podeVerTotais =
+        req.isSuperAdmin ||
+        req.user?.perfil === 'ADMIN' ||
+        Boolean(req.effectivePermissions?.realizarAcertoCaixa);
+      if (!podeVerTotais) {
+        return res.json({
+          caixa: {
+            id: aberto.id,
+            status: aberto.status,
+            abertoEm: aberto.abertoEm,
+          },
+        });
+      }
+      sincronizarResumoCaixaBalcao(aberto, ctx, empId);
+      return res.json({ caixa: aberto });
     }
-    sincronizarResumoCaixaBalcao(aberto, ctx, empId);
-    return res.json({ caixa: aberto });
-  });
+  );
 
-  app.get('/api/caixa-balcao/historico', ctx.requireModule('acerto_financeiro'), async (req: Request, res: Response) => {
-    await ctx.ensureInitialSync();
-    const empId = ctx.getTargetEmpresaId(req) || 'emp1';
-    const state = ctx.getState();
-    const lista = state.caixasBalcao
-      .filter((c) => ctx.belongsToTenant(c.empresaId, empId))
-      .map((c) => (c.status === 'ABERTO' ? sincronizarResumoCaixaBalcao(c, ctx, empId) : c))
-      .sort((a, b) => Date.parse(b.abertoEm) - Date.parse(a.abertoEm));
-    return res.json(lista);
-  });
+  app.get(
+    '/api/caixa-balcao/historico',
+    ctx.requireModule('acerto_financeiro'),
+    ctx.requirePermission('realizarAcertoCaixa', 'verDashboardGerencial'),
+    async (req: Request, res: Response) => {
+      await ctx.ensureInitialSync();
+      const empId = ctx.getTargetEmpresaId(req) || 'emp1';
+      const state = ctx.getState();
+      const lista = state.caixasBalcao
+        .filter((c) => ctx.belongsToTenant(c.empresaId, empId))
+        .map((c) => (c.status === 'ABERTO' ? sincronizarResumoCaixaBalcao(c, ctx, empId) : c))
+        .sort((a, b) => Date.parse(b.abertoEm) - Date.parse(a.abertoEm));
+      return res.json(lista);
+    }
+  );
 
   app.post(
     '/api/caixa-balcao/abrir',
     ctx.requireModule('acerto_financeiro'),
-    ctx.requirePermission('realizarAcertoCaixa', 'emitirPedidos'),
+    ctx.requirePermission('realizarAcertoCaixa'),
     async (req: any, res: Response) => {
       await ctx.ensureInitialSync();
       const empId = ctx.getTargetEmpresaId(req) || 'emp1';
@@ -620,7 +651,7 @@ export function registerEstoqueFinProducaoRoutes(app: Express, ctx: ServerRouteC
   // ============================================================================
   // 2. COMPRAS GERENCIAIS (ENTRADA DE CARGA) & CUSTO MÉDIO PONDERADO
   // ============================================================================
-  app.get('/api/compras-estoque', ctx.requireModule('estoque'), async (req: Request, res: Response) => {
+  app.get('/api/compras-estoque', ctx.requireModule('estoque'), requireAdminOrSuper, async (req: Request, res: Response) => {
     await ctx.ensureInitialSync();
     const empId = ctx.getTargetEmpresaId(req) || 'emp1';
     const lista = ctx
@@ -633,7 +664,7 @@ export function registerEstoqueFinProducaoRoutes(app: Express, ctx: ServerRouteC
   app.post(
     '/api/compras-estoque',
     ctx.requireModule('estoque'),
-    ctx.requirePermission('ajustarEstoque', 'acessarCadastros'),
+    requireAdminOrSuper,
     async (req: any, res: Response) => {
       await ctx.ensureInitialSync();
       const empId = ctx.getTargetEmpresaId(req) || 'emp1';
@@ -804,7 +835,7 @@ export function registerEstoqueFinProducaoRoutes(app: Express, ctx: ServerRouteC
   // ============================================================================
   // 3. CONTAS A PAGAR
   // ============================================================================
-  app.get('/api/financeiro/contas-pagar', ctx.requireModule('acerto_financeiro'), async (req: Request, res: Response) => {
+  app.get('/api/financeiro/contas-pagar', ctx.requireModule('acerto_financeiro'), requireAdminOrSuper, async (req: Request, res: Response) => {
     await ctx.ensureInitialSync();
     const empId = ctx.getTargetEmpresaId(req) || 'emp1';
     const hoje = hojeIsoDate();
@@ -834,7 +865,7 @@ export function registerEstoqueFinProducaoRoutes(app: Express, ctx: ServerRouteC
   app.post(
     '/api/financeiro/contas-pagar',
     ctx.requireModule('acerto_financeiro'),
-    ctx.requirePermission('realizarAcertoCaixa', 'verDashboardGerencial'),
+    requireAdminOrSuper,
     async (req: any, res: Response) => {
       await ctx.ensureInitialSync();
       const empId = ctx.getTargetEmpresaId(req) || 'emp1';
@@ -882,7 +913,7 @@ export function registerEstoqueFinProducaoRoutes(app: Express, ctx: ServerRouteC
   app.put(
     '/api/financeiro/contas-pagar/:id',
     ctx.requireModule('acerto_financeiro'),
-    ctx.requirePermission('realizarAcertoCaixa', 'verDashboardGerencial'),
+    requireAdminOrSuper,
     async (req: any, res: Response) => {
       await ctx.ensureInitialSync();
       const empId = ctx.getTargetEmpresaId(req) || 'emp1';
@@ -909,7 +940,7 @@ export function registerEstoqueFinProducaoRoutes(app: Express, ctx: ServerRouteC
   app.delete(
     '/api/financeiro/contas-pagar/:id',
     ctx.requireModule('acerto_financeiro'),
-    ctx.requirePermission('realizarAcertoCaixa', 'verDashboardGerencial'),
+    requireAdminOrSuper,
     async (req: any, res: Response) => {
       await ctx.ensureInitialSync();
       const empId = ctx.getTargetEmpresaId(req) || 'emp1';
@@ -1243,7 +1274,7 @@ export function registerEstoqueFinProducaoRoutes(app: Express, ctx: ServerRouteC
   app.get(
     '/api/gerencia/dre-completo',
     ctx.requireModule('acerto_financeiro'),
-    ctx.requirePermission('verDashboardGerencial', 'realizarAcertoCaixa'),
+    requireAdminOrSuper,
     async (req: Request, res: Response) => {
       await ctx.ensureInitialSync();
       const empId = ctx.getTargetEmpresaId(req) || 'emp1';

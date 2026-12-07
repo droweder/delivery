@@ -1,6 +1,9 @@
 import React, { useState } from 'react';
 import { Entregador, Pedido, TurnoEntregador, Usuario } from '../types';
 import { formatarMoeda, formatarDataHora } from '../lib/thermalPrinter';
+import { TABLE_TH_CLASS, TABLE_THEAD_CLASS, TABLE_TR_CLASS } from './DataTable';
+import { nomeItemComCodigo } from '../lib/produto';
+import { regrasOperacaoDaEmpresa } from '../lib/operacaoRegras';
 import { abrirWhatsApp, gerarMensagemWhatsApp } from '../utils/whatsapp';
 import {
   Truck,
@@ -78,6 +81,7 @@ export const DespachoKanban: React.FC<Props> = ({
 }) => {
   const { toast, confirmDialog, promptDialog, priorityAlert } = useFeedback();
   const { empresa } = useModules();
+  const regrasOp = React.useMemo(() => regrasOperacaoDaEmpresa(empresa), [empresa]);
   const [selecionados, setSelecionados] = useState<string[]>([]);
 
   // Regra: O atendente de caixa só pode escolher entregador que estiver com turno aberto!
@@ -817,7 +821,7 @@ export const DespachoKanban: React.FC<Props> = ({
                       {pedido.itens.map((it, idx) => (
                         <div key={idx} className="flex justify-between text-[11px]">
                           <span className="text-slate-700 truncate pr-2">
-                            <strong>{it.quantidade}x</strong> {it.nomeProduto}{' '}
+                            <strong>{it.quantidade}x</strong> {nomeItemComCodigo(it)}{' '}
                             <span className="text-[10px] text-slate-500">
                               ({it.tipoVenda === 'RECARGA' ? 'Troca' : 'Completo'})
                             </span>
@@ -961,14 +965,23 @@ export const DespachoKanban: React.FC<Props> = ({
                         >
                           <Printer className="w-3 h-3" /> Comanda
                         </button>
-                        <button
-                          onClick={() => setPedidoParaBaixaHub(pedido)}
-                          className="flex items-center gap-1 px-2 py-1 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white font-black text-[11px] shadow-xs transition-all active:scale-95 cursor-pointer"
-                          title="Dar baixa no pedido e registrar recolhimento de cascos"
-                        >
-                          <CheckCircle2 className="w-3.5 h-3.5" />
-                          <span>Dar Baixa</span>
-                        </button>
+                        {regrasOp.permitirBaixaEntregaNoHub ? (
+                          <button
+                            onClick={() => setPedidoParaBaixaHub(pedido)}
+                            className="flex items-center gap-1 px-2 py-1 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white font-black text-[11px] shadow-xs transition-all active:scale-95 cursor-pointer"
+                            title="Dar baixa no pedido e registrar recolhimento de cascos"
+                          >
+                            <CheckCircle2 className="w-3.5 h-3.5" />
+                            <span>Dar Baixa</span>
+                          </button>
+                        ) : (
+                          <span
+                            className="px-2 py-0.5 rounded bg-slate-100 text-slate-500 font-bold text-[10px]"
+                            title="Baixa configurada para ser feita exclusivamente pelo App do Entregador"
+                          >
+                            Baixa via App
+                          </span>
+                        )}
                       </div>
                     </div>
 
@@ -1232,15 +1245,15 @@ export const DespachoKanban: React.FC<Props> = ({
                     <h4 className="font-black text-slate-900 dark:text-white mb-2">
                       Saída de Carga Consolidada por Produto
                     </h4>
-                    <div className="border border-slate-200 dark:border-slate-700 rounded-xl overflow-hidden">
-                      <table className="w-full text-left border-collapse">
-                        <thead>
-                          <tr className="bg-slate-100 dark:bg-slate-800 text-[10px] font-bold uppercase text-slate-600 dark:text-slate-300">
-                            <th className="py-2 px-3">Produto</th>
-                            <th className="py-2 px-3">Vasilhame</th>
-                            <th className="py-2 px-3 text-right">Saída Total</th>
-                            <th className="py-2 px-3 text-right">Em Rota</th>
-                            <th className="py-2 px-3 text-right">Entregues</th>
+                    <div className="border border-slate-200 dark:border-slate-700 rounded-xl overflow-x-auto">
+                      <table className="w-full text-left border-collapse text-xs">
+                        <thead className={TABLE_THEAD_CLASS}>
+                          <tr>
+                            <th scope="col" className={TABLE_TH_CLASS}>Produto</th>
+                            <th scope="col" className={TABLE_TH_CLASS}>Vasilhame</th>
+                            <th scope="col" className={`${TABLE_TH_CLASS} text-right`}>Saída Total</th>
+                            <th scope="col" className={`${TABLE_TH_CLASS} text-right`}>Em Rota</th>
+                            <th scope="col" className={`${TABLE_TH_CLASS} text-right`}>Entregues</th>
                           </tr>
                         </thead>
                         <tbody className="divide-y divide-slate-200 dark:divide-slate-700">
@@ -1252,18 +1265,18 @@ export const DespachoKanban: React.FC<Props> = ({
                             </tr>
                           ) : (
                             (romaneioDados.saidaPorProduto || []).map((item: any) => (
-                              <tr key={item.produtoId}>
-                                <td className="py-1.5 px-3 font-bold text-slate-900 dark:text-white">
+                              <tr key={item.produtoId} className={TABLE_TR_CLASS}>
+                                <td className="py-2 px-3 font-bold text-slate-900 dark:text-white">
                                   {item.nomeProduto}
                                 </td>
-                                <td className="py-1.5 px-3 text-slate-500">{item.tipoVasilhame}</td>
-                                <td className="py-1.5 px-3 text-right font-black font-mono">
+                                <td className="py-2 px-3 text-slate-500 dark:text-slate-400">{item.tipoVasilhame}</td>
+                                <td className="py-2 px-3 text-right font-black font-mono tabular-nums">
                                   {item.quantidadeSaidaTotal}
                                 </td>
-                                <td className="py-1.5 px-3 text-right font-mono text-blue-600">
+                                <td className="py-2 px-3 text-right font-mono tabular-nums text-blue-600 dark:text-blue-400">
                                   {item.quantidadeEmRota}
                                 </td>
-                                <td className="py-1.5 px-3 text-right font-mono text-emerald-600">
+                                <td className="py-2 px-3 text-right font-mono tabular-nums text-emerald-600 dark:text-emerald-400">
                                   {item.quantidadeEntregue}
                                 </td>
                               </tr>

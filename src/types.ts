@@ -27,6 +27,9 @@ export interface ItemEstruturaProduto {
   insumoId: string;
   insumoNome?: string;
   quantidadeNecessaria: number;
+  quantidadeBrutaLote?: number;
+  rendimentoLote?: number;
+  perdaPercentual?: number;
   unidadeMedida: string; // KG, G, UN, L, ML
   custoEstimado?: number;
   criadoEm?: string;
@@ -98,20 +101,22 @@ export type MainTab =
   | 'producao'
   | 'despacho'
   | 'acerto'
+  | 'contas_pagar'
+  | 'contas_receber'
+  | 'ger_dre'
   | 'estoque'
   | 'vasilhames'
   | 'gerencia'
   | 'ger_produtividade'
-  | 'ger_dre'
   | 'cad_produtos'
   | 'cad_tabelas'
   | 'cad_clientes'
-  | 'cad_regras'
   | 'cad_colaboradores'
   | 'cad_usuarios'
   | 'cad_cargos'
   | 'cad_veiculos'
   | 'cad_bairros'
+  | 'config_regras'
   | 'plano'
   | 'entregador';
 
@@ -213,6 +218,13 @@ export interface LimiteVendaProduto {
   periodo: PeriodoLimiteVenda;
 }
 
+export interface TabelaPrecoConfig {
+  id: string;
+  nome: string;
+  descricao?: string;
+  fixa?: boolean;
+}
+
 export interface Empresa {
   id: string;
   razaoSocial: string;
@@ -251,6 +263,32 @@ export interface Empresa {
     bloquearVendaSemEstoque?: boolean;
     promocoes?: PromocaoComercial[];
     limitesVenda?: LimiteVendaProduto[];
+    tabelasPreco?: TabelaPrecoConfig[];
+    // Regras de Operação, Caixa e Turnos
+    aberturaCaixaBalcaoNoPdv?: 'OPCIONAL' | 'AVISAR' | 'EXIGIR';
+    turnoEntregadorNoPdvDelivery?: 'LIVRE' | 'AVISAR_CONFIRMAR' | 'BLOQUEAR';
+    fechamentoTurnoComEmRota?: 'BLOQUEAR' | 'PERMITIR_COM_CONFIRMACAO';
+    alertarTurnosAbertosNoFechamentoBalcao?: boolean;
+    conferenciaCegaNoFechamento?: boolean;
+    exigirJustificativaDivergencia?: boolean;
+    // Regras de Entregas e Vasilhames
+    permitirBaixaEntregaNoHub?: boolean;
+    permitirDespachoDiretoNoPdv?: boolean;
+    exigirComprovanteEntrega?: boolean;
+    exigirCascoOuValeNaRecarga?: boolean;
+    // Regras de PDV, Cadastros e Produção
+    modalidadePadraoPdv?: 'ENTREGA' | 'BALCAO';
+    impressaoAutomaticaPdv?: boolean;
+    exigirTelefoneCliente?: boolean;
+    exigirEnderecoDelivery?: boolean;
+    gerarCodigoProdutoAutomatico?: boolean;
+    permitirIniciarOpSemInsumo?: 'PERMITIR_COM_AVISO' | 'BLOQUEAR';
+    baixarInsumosAoConcluirOp?: boolean;
+    gerarOpAutomaticaSemEstoque?: boolean;
+    modoQtdOpAutomatica?: 'FALTANTE_PEDIDO' | 'TOTAL_PEDIDO' | 'LOTE_MINIMO' | 'CONSUMO_MEDIO';
+    loteMinimoOpAutomatica?: number;
+    diasHistoricoConsumoOp?: number;
+    diasCoberturaConsumoOp?: number;
   };
   slug?: string;
   chavePix?: string;
@@ -271,11 +309,17 @@ export interface PermissoesUsuario {
   cancelarPedidos: boolean;
   editarPedidos: boolean;
   devolverPedidos: boolean;
+  operarCaixaBalcao: boolean;
   realizarAcertoCaixa: boolean;
+  gerenciarJornadas: boolean;
+  gerenciarContasPagar: boolean;
+  gerenciarContasReceber: boolean;
+  verDreFinanceiro: boolean;
   ajustarEstoque: boolean;
   verDashboardGerencial: boolean;
   acessarCadastros: boolean;
   gerenciarUsuarios: boolean;
+  configurarRegrasNegocio: boolean;
   importarErp: boolean;
 }
 
@@ -381,6 +425,7 @@ export interface Cliente {
   telefone: string;
   cpfCnpj?: string;
   email?: string;
+  senhaHash?: string;
   cep?: string;
   endereco: string;
   numero: string;
@@ -428,6 +473,8 @@ export interface Produto {
   estoqueVazio: number;
   estoqueMinimo: number;
   imagemUrl?: string;
+  descricao?: string;
+  exibirNoCatalogo?: boolean;
   permiteVendaCasco: boolean;
   maisUtilizado?: boolean;
   vendasCount?: number;
@@ -437,15 +484,21 @@ export interface Produto {
   precoBalcao?: number;
   precoAtacado?: number;
   qtdMinimaAtacado?: number;
+  precosTabelas?: Record<string, number>;
   ehCombo?: boolean;
   itensCombo?: Array<{ produtoId: string; produtoNome?: string; quantidade: number }>;
   geraOpAutomatica?: boolean;
+  rendimentoReceita?: number;
+  loteMinimoProducao?: number;
+  roleIdProducaoPadrao?: string;
+  instrucoesProducao?: string;
 }
 
 export interface ItemPedido {
   id: string;
   empresaId?: string;
   produtoId: string;
+  codigoProduto?: string;
   nomeProduto: string;
   categoria: CategoriaProduto;
   tipoVasilhame: TipoVasilhame;

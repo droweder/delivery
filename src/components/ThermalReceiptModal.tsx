@@ -13,6 +13,7 @@ import {
 } from '../lib/thermalPrinter';
 import { useModules } from '../contexts/TenantContext';
 import { useFeedback } from './FeedbackSystem';
+import { nomeItemComCodigo } from '../lib/produto';
 import { Printer, X, AlertTriangle, ChefHat, Usb } from 'lucide-react';
 
 interface Props {
@@ -166,7 +167,7 @@ export const ThermalReceiptModal: React.FC<Props> = ({ pedido, empresa: empresaP
                 <div key={idx} className="space-y-0.5">
                   <div className="flex justify-between">
                     <span>
-                      {it.quantidade}x {it.nomeProduto}{' '}
+                      {it.quantidade}x {nomeItemComCodigo(it)}{' '}
                       {it.tipoVasilhame && it.tipoVasilhame !== 'NENHUM' && (
                         <span className="text-[9px] text-slate-500">
                           ({it.tipoVenda === 'RECARGA' ? 'RECARGA' : 'COMPLETO'})

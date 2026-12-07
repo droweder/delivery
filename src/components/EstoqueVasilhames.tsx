@@ -9,6 +9,8 @@ import {
   Usuario,
 } from '../types';
 import { formatarMoeda, formatarDataHora, imprimirReciboDevolucaoCasco } from '../lib/thermalPrinter';
+import { nomeItemComCodigo, rotuloProduto } from '../lib/produto';
+import { DataTable, DataTableColumn, RowActionMenu } from './DataTable';
 import {
   Layers,
   Flame,
@@ -740,106 +742,126 @@ export const EstoqueVasilhames: React.FC<Props> = ({
             />
           </div>
 
-          {comodatosFiltrados.length === 0 ? (
-            <div className="p-8 text-center bg-slate-50 rounded-xl border border-slate-200/60 space-y-2">
-              <Ticket className="w-8 h-8 text-indigo-400 mx-auto" />
-              <div className="font-bold text-slate-800 text-sm">Nenhum contrato de comodato ou vale pré-pago</div>
-              <p className="text-xs text-slate-500">
-                Cadastre comodatos de P13/P45/20L para comércios e residências ou pacotes pré-pagos para retirada programada.
-              </p>
-            </div>
-          ) : (
-            <div className="overflow-x-auto border border-slate-200 rounded-xl">
-              <table className="w-full text-left text-xs border-collapse">
-                <thead>
-                  <tr className="border-b border-slate-200 bg-slate-50 text-slate-600 font-bold text-[11px]">
-                    <th className="py-2 px-3">Cliente</th>
-                    <th className="py-2 px-3">Modalidade</th>
-                    <th className="py-2 px-3">Casco</th>
-                    <th className="py-2 px-3 text-center">Saldo / Contratado</th>
-                    <th className="py-2 px-3 text-right">Caução / Valor</th>
-                    <th className="py-2 px-3 text-center">Status</th>
-                    <th className="py-2 px-3 text-right">Ações</th>
-                  </tr>
-                </thead>
-                <tbody className="divide-y divide-slate-100 bg-white">
-                  {comodatosFiltrados.map((reg) => {
-                    const cliObj = clientesLista.find((c) => c.id === reg.clienteId);
-                    return (
-                      <tr key={reg.id} className="hover:bg-slate-50/70">
-                        <td className="py-2 px-3">
-                          <div className="font-bold text-slate-900">{reg.clienteNome}</div>
-                          <div className="text-[10px] text-slate-400">{formatarDataHora(reg.criadoEm)}</div>
-                        </td>
-                        <td className="py-2 px-3">
-                          <span
-                            className={`px-2 py-0.5 rounded-full text-[10px] font-bold border ${
-                              reg.tipoRegistro === 'COMODATO'
-                                ? 'bg-indigo-50 text-indigo-800 border-indigo-200'
-                                : 'bg-emerald-50 text-emerald-800 border-emerald-200'
-                            }`}
-                          >
-                            {reg.tipoRegistro === 'COMODATO' ? 'Comodato' : 'Vale Pré-Pago'}
-                          </span>
-                        </td>
-                        <td className="py-2 px-3 font-mono font-bold text-slate-800">{reg.tipoVasilhame}</td>
-                        <td className="py-2 px-3 text-center font-mono">
-                          <strong className="text-indigo-700">{reg.quantidadeSaldo}</strong> / {reg.quantidadeContratada} un
-                        </td>
-                        <td className="py-2 px-3 text-right font-mono font-bold text-slate-800">
-                          {formatarMoeda(reg.valorCaucaoOuPago || 0)}
-                        </td>
-                        <td className="py-2 px-3 text-center">
-                          <span
-                            className={`px-2 py-0.5 rounded-full text-[10px] font-bold ${
-                              reg.status === 'ATIVO'
-                                ? 'bg-emerald-100 text-emerald-800'
-                                : 'bg-slate-200 text-slate-600'
-                            }`}
-                          >
-                            {reg.status}
-                          </span>
-                        </td>
-                        <td className="py-2 px-3 text-right">
-                          <div className="inline-flex items-center gap-1.5">
-                            {reg.status === 'ATIVO' && reg.quantidadeSaldo > 0 && (
-                              <button
-                                onClick={() => handleBaixarSaldoComodato(reg, 1)}
-                                className="px-2 py-1 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white font-bold text-[10px]"
-                                title={
-                                  reg.tipoRegistro === 'VALE_GAS_PRE_PAGO'
-                                    ? 'Consumir 1 unidade do vale pré-pago'
-                                    : 'Registrar devolução de 1 casco comodatado'
-                                }
-                              >
-                                {reg.tipoRegistro === 'VALE_GAS_PRE_PAGO' ? '-1 Consumir' : '-1 Devolver'}
-                              </button>
-                            )}
-                            <button
-                              onClick={() =>
-                                imprimirTermoComodatoTermico(
-                                  reg,
-                                  cliObj,
-                                  empresa?.nomeFantasia,
-                                  empresa?.telefone,
-                                  () => toast.aviso('Pop-up bloqueado pelo navegador. Libere pop-ups para imprimir.')
-                                )
-                              }
-                              className="px-2 py-1 rounded-lg bg-slate-100 hover:bg-slate-200 text-slate-800 font-bold text-[10px] flex items-center gap-1 border border-slate-300"
-                              title="Imprimir Termo Térmico 80mm"
-                            >
-                              <Printer className="w-3 h-3" />
-                              <span>Termo</span>
-                            </button>
-                          </div>
-                        </td>
-                      </tr>
-                    );
-                  })}
-                </tbody>
-              </table>
-            </div>
-          )}
+          <DataTable
+            rows={comodatosFiltrados}
+            rowKey={(reg) => reg.id}
+            exportFilename="comodatos-e-vales"
+            emptyMessage="Nenhum contrato de comodato ou vale pré-pago encontrado."
+            columns={[
+              {
+                key: 'cliente',
+                label: 'Cliente',
+                getter: (reg) => reg.clienteNome,
+                tdClassName: 'font-bold text-slate-900 dark:text-slate-100 max-w-[180px] truncate',
+                render: (reg) => (
+                  <span title={`${reg.clienteNome} • ${formatarDataHora(reg.criadoEm)}`}>
+                    {reg.clienteNome}
+                  </span>
+                ),
+              },
+              {
+                key: 'modalidade',
+                label: 'Modalidade',
+                getter: (reg) => (reg.tipoRegistro === 'COMODATO' ? 'Comodato' : 'Vale Pré-Pago'),
+                render: (reg) => (
+                  <span
+                    className={`px-2 py-0.5 rounded-full text-[10px] font-bold border ${
+                      reg.tipoRegistro === 'COMODATO'
+                        ? 'bg-indigo-50 dark:bg-indigo-950/60 text-indigo-800 dark:text-indigo-300 border-indigo-200 dark:border-indigo-800'
+                        : 'bg-emerald-50 dark:bg-emerald-950/60 text-emerald-800 dark:text-emerald-300 border-emerald-200 dark:border-emerald-800'
+                    }`}
+                  >
+                    {reg.tipoRegistro === 'COMODATO' ? 'Comodato' : 'Vale Pré-Pago'}
+                  </span>
+                ),
+              },
+              {
+                key: 'casco',
+                label: 'Casco',
+                getter: (reg) => reg.tipoVasilhame,
+                tdClassName: 'font-mono font-bold text-slate-800 dark:text-slate-200',
+                render: (reg) => reg.tipoVasilhame,
+              },
+              {
+                key: 'saldo',
+                label: 'Saldo / Contratado',
+                type: 'number',
+                align: 'center',
+                getter: (reg) => reg.quantidadeSaldo,
+                tdClassName: 'font-mono',
+                render: (reg) => (
+                  <>
+                    <strong className="text-indigo-700 dark:text-indigo-400">{reg.quantidadeSaldo}</strong> / {reg.quantidadeContratada} un
+                  </>
+                ),
+              },
+              {
+                key: 'valor',
+                label: 'Caução / Valor',
+                type: 'currency',
+                align: 'right',
+                getter: (reg) => Number(reg.valorCaucaoOuPago || 0),
+                tdClassName: 'font-mono font-bold text-slate-800 dark:text-slate-200 whitespace-nowrap',
+                render: (reg) => formatarMoeda(reg.valorCaucaoOuPago || 0),
+              },
+              {
+                key: 'status',
+                label: 'Status',
+                align: 'center',
+                getter: (reg) => reg.status,
+                render: (reg) => (
+                  <span
+                    className={`px-2 py-0.5 rounded-full text-[10px] font-bold ${
+                      reg.status === 'ATIVO'
+                        ? 'bg-emerald-100 text-emerald-800 dark:bg-emerald-950/60 dark:text-emerald-300'
+                        : 'bg-slate-200 text-slate-600 dark:bg-slate-800 dark:text-slate-400'
+                    }`}
+                  >
+                    {reg.status}
+                  </span>
+                ),
+              },
+              {
+                key: 'acoes',
+                label: 'Ações',
+                align: 'right',
+                filterable: false,
+                exportable: false,
+                render: (reg) => {
+                  const cliObj = clientesLista.find((c) => c.id === reg.clienteId);
+                  const podeBaixar = reg.status === 'ATIVO' && reg.quantidadeSaldo > 0;
+                  return (
+                    <RowActionMenu
+                      primary={
+                        podeBaixar
+                          ? {
+                              label: reg.tipoRegistro === 'VALE_GAS_PRE_PAGO' ? '-1 Consumir' : '-1 Devolver',
+                              onClick: () => handleBaixarSaldoComodato(reg, 1),
+                              className:
+                                'px-2 py-0.5 rounded-md bg-emerald-600 hover:bg-emerald-700 text-white font-bold text-[10px] cursor-pointer',
+                            }
+                          : undefined
+                      }
+                      items={[
+                        {
+                          label: 'Imprimir Termo 80mm',
+                          icon: <Printer className="w-3.5 h-3.5" />,
+                          onClick: () =>
+                            imprimirTermoComodatoTermico(
+                              reg,
+                              cliObj,
+                              empresa?.nomeFantasia,
+                              empresa?.telefone,
+                              () => toast.aviso('Pop-up bloqueado pelo navegador. Libere pop-ups para imprimir.')
+                            ),
+                        },
+                      ]}
+                    />
+                  );
+                },
+              },
+            ] as DataTableColumn<ComodatoVasilhame>[]}
+          />
         </div>
       )}
 
@@ -871,93 +893,123 @@ export const EstoqueVasilhames: React.FC<Props> = ({
             </div>
           </div>
 
-          <div className="overflow-x-auto border border-slate-200 rounded-xl">
-            <table className="w-full text-left text-xs border-collapse">
-              <thead>
-                <tr className="border-b border-slate-200 bg-slate-50 text-slate-600 font-bold text-[11px]">
-                  <th className="py-2 px-3">Data / Hora</th>
-                  <th className="py-2 px-3">Tipo Movimentação</th>
-                  <th className="py-2 px-3">Produto</th>
-                  <th className="py-2 px-3 text-center">Cheios (Delta / Saldo)</th>
-                  <th className="py-2 px-3 text-center">Vazios (Delta / Saldo)</th>
-                  <th className="py-2 px-3">Responsável / Motivo</th>
-                </tr>
-              </thead>
-              <tbody className="divide-y divide-slate-100 bg-[#eaecf0]">
-                {movimentacoes
-                  .filter((m) => filtroTipoMov === 'TODOS' || m.tipoMovimentacao === filtroTipoMov)
-                  .map((mov) => {
-                    const deltaCheio =
-                      typeof mov.estoqueCheioAtual === 'number' && typeof mov.estoqueCheioAnterior === 'number'
-                        ? mov.estoqueCheioAtual - mov.estoqueCheioAnterior
-                        : mov.tipoMovimentacao === 'ENTRADA' || mov.tipoMovimentacao === 'CANCELAMENTO_ESTORNO'
-                        ? mov.quantidadeCheio
-                        : -mov.quantidadeCheio;
-                    const deltaVazio =
-                      typeof mov.estoqueVazioAtual === 'number' && typeof mov.estoqueVazioAnterior === 'number'
-                        ? mov.estoqueVazioAtual - mov.estoqueVazioAnterior
-                        : mov.quantidadeVazio;
-
-                    return (
-                      <tr key={mov.id} className="hover:bg-slate-50/60 transition-colors">
-                        <td className="py-1.5 px-3 font-mono text-[11px] text-slate-600">
-                          {formatarDataHora(mov.timestamp)}
-                        </td>
-                        <td className="py-1.5 px-3">
-                          <span
-                            className={`px-2 py-0.5 rounded-full font-bold text-[10px] ${
-                              mov.tipoMovimentacao === 'ENTRADA'
-                                ? 'bg-emerald-100 text-emerald-800'
-                                : mov.tipoMovimentacao === 'SAIDA_VENDA'
-                                ? 'bg-blue-100 text-blue-800'
-                                : mov.tipoMovimentacao === 'DEVOLUCAO_AVARIA'
-                                ? 'bg-rose-100 text-rose-800'
-                                : 'bg-amber-100 text-amber-800'
-                            }`}
-                          >
-                            {mov.tipoMovimentacao.replace('_', ' ')}
-                          </span>
-                        </td>
-                        <td className="py-1.5 px-3">
-                          <div className="font-bold text-slate-900">{mov.produtoNome}</div>
-                          {mov.tipoVasilhame && (
-                            <span className="text-[10px] text-slate-400 font-mono">Casco: {mov.tipoVasilhame}</span>
-                          )}
-                        </td>
-                        <td className="py-1.5 px-3 text-center font-mono">
-                          <span
-                            className={`font-black ${
-                              deltaCheio > 0 ? 'text-emerald-700' : deltaCheio < 0 ? 'text-rose-700' : 'text-slate-500'
-                            }`}
-                          >
-                            {deltaCheio > 0 ? `+${deltaCheio}` : deltaCheio}
-                          </span>
-                          <span className="text-[10px] text-slate-400 block">(Saldo: {mov.estoqueCheioAtual})</span>
-                        </td>
-                        <td className="py-1.5 px-3 text-center font-mono">
-                          <span
-                            className={`font-black ${
-                              deltaVazio > 0 ? 'text-amber-700' : deltaVazio < 0 ? 'text-rose-700' : 'text-slate-500'
-                            }`}
-                          >
-                            {deltaVazio > 0 ? `+${deltaVazio}` : deltaVazio}
-                          </span>
-                          <span className="text-[10px] text-slate-400 block">(Saldo: {mov.estoqueVazioAtual})</span>
-                        </td>
-                        <td className="py-1.5 px-3">
-                          <div className="font-semibold text-slate-800 text-xs">
-                            {mov.usuarioResponsavel || mov.entregadorNome || 'Sistema'}
-                          </div>
-                          <div className="text-[10px] text-slate-500 italic">
-                            {mov.motivo || (mov.pedidoCodigo ? `Ref. Pedido #${mov.pedidoCodigo}` : '-')}
-                          </div>
-                        </td>
-                      </tr>
-                    );
-                  })}
-              </tbody>
-            </table>
-          </div>
+          <DataTable
+            rows={movimentacoes.filter((m) => filtroTipoMov === 'TODOS' || m.tipoMovimentacao === filtroTipoMov)}
+            rowKey={(mov) => mov.id}
+            exportFilename="livro-razao-vasilhames"
+            emptyMessage="Nenhuma movimentação registrada."
+            columns={[
+              {
+                key: 'data',
+                label: 'Data / Hora',
+                type: 'date',
+                getter: (mov) => mov.timestamp,
+                tdClassName: 'font-mono text-[11px] text-slate-600 dark:text-slate-300 whitespace-nowrap',
+                render: (mov) => formatarDataHora(mov.timestamp),
+              },
+              {
+                key: 'tipo',
+                label: 'Tipo Movimentação',
+                getter: (mov) => mov.tipoMovimentacao.replace('_', ' '),
+                render: (mov) => (
+                  <span
+                    className={`px-2 py-0.5 rounded-full font-bold text-[10px] ${
+                      mov.tipoMovimentacao === 'ENTRADA'
+                        ? 'bg-emerald-100 text-emerald-800 dark:bg-emerald-950/60 dark:text-emerald-300'
+                        : mov.tipoMovimentacao === 'SAIDA_VENDA'
+                        ? 'bg-blue-100 text-blue-800 dark:bg-blue-950/60 dark:text-blue-300'
+                        : mov.tipoMovimentacao === 'DEVOLUCAO_AVARIA'
+                        ? 'bg-rose-100 text-rose-800 dark:bg-rose-950/60 dark:text-rose-300'
+                        : 'bg-amber-100 text-amber-800 dark:bg-amber-950/60 dark:text-amber-300'
+                    }`}
+                  >
+                    {mov.tipoMovimentacao.replace('_', ' ')}
+                  </span>
+                ),
+              },
+              {
+                key: 'produto',
+                label: 'Produto',
+                getter: (mov) => nomeItemComCodigo(mov, produtos),
+                tdClassName: 'font-bold text-slate-900 dark:text-slate-100 max-w-[180px] truncate',
+                render: (mov) => (
+                  <span title={mov.tipoVasilhame ? `Casco: ${mov.tipoVasilhame}` : undefined}>
+                    {nomeItemComCodigo(mov, produtos)}
+                  </span>
+                ),
+              },
+              {
+                key: 'cheios',
+                label: 'Cheios (Delta / Saldo)',
+                type: 'number',
+                align: 'center',
+                getter: (mov) =>
+                  typeof mov.estoqueCheioAtual === 'number' && typeof mov.estoqueCheioAnterior === 'number'
+                    ? mov.estoqueCheioAtual - mov.estoqueCheioAnterior
+                    : mov.tipoMovimentacao === 'ENTRADA' || mov.tipoMovimentacao === 'CANCELAMENTO_ESTORNO'
+                    ? mov.quantidadeCheio
+                    : -mov.quantidadeCheio,
+                tdClassName: 'font-mono',
+                render: (mov) => {
+                  const deltaCheio =
+                    typeof mov.estoqueCheioAtual === 'number' && typeof mov.estoqueCheioAnterior === 'number'
+                      ? mov.estoqueCheioAtual - mov.estoqueCheioAnterior
+                      : mov.tipoMovimentacao === 'ENTRADA' || mov.tipoMovimentacao === 'CANCELAMENTO_ESTORNO'
+                      ? mov.quantidadeCheio
+                      : -mov.quantidadeCheio;
+                  return (
+                    <span className="inline-flex items-center gap-1">
+                      <span className={`font-black ${deltaCheio > 0 ? 'text-emerald-700 dark:text-emerald-400' : deltaCheio < 0 ? 'text-rose-700 dark:text-rose-400' : 'text-slate-500'}`}>
+                        {deltaCheio > 0 ? `+${deltaCheio}` : deltaCheio}
+                      </span>
+                      <span className="text-[10px] text-slate-400">({mov.estoqueCheioAtual})</span>
+                    </span>
+                  );
+                },
+              },
+              {
+                key: 'vazios',
+                label: 'Vazios (Delta / Saldo)',
+                type: 'number',
+                align: 'center',
+                getter: (mov) =>
+                  typeof mov.estoqueVazioAtual === 'number' && typeof mov.estoqueVazioAnterior === 'number'
+                    ? mov.estoqueVazioAtual - mov.estoqueVazioAnterior
+                    : mov.quantidadeVazio,
+                tdClassName: 'font-mono',
+                render: (mov) => {
+                  const deltaVazio =
+                    typeof mov.estoqueVazioAtual === 'number' && typeof mov.estoqueVazioAnterior === 'number'
+                      ? mov.estoqueVazioAtual - mov.estoqueVazioAnterior
+                      : mov.quantidadeVazio;
+                  return (
+                    <span className="inline-flex items-center gap-1">
+                      <span className={`font-black ${deltaVazio > 0 ? 'text-amber-700 dark:text-amber-400' : deltaVazio < 0 ? 'text-rose-700 dark:text-rose-400' : 'text-slate-500'}`}>
+                        {deltaVazio > 0 ? `+${deltaVazio}` : deltaVazio}
+                      </span>
+                      <span className="text-[10px] text-slate-400">({mov.estoqueVazioAtual})</span>
+                    </span>
+                  );
+                },
+              },
+              {
+                key: 'responsavel',
+                label: 'Responsável / Motivo',
+                getter: (mov) => mov.usuarioResponsavel || mov.entregadorNome || 'Sistema',
+                tdClassName: 'max-w-[200px] truncate',
+                render: (mov) => {
+                  const resp = mov.usuarioResponsavel || mov.entregadorNome || 'Sistema';
+                  const mot = mov.motivo || (mov.pedidoCodigo ? `Ref. #${mov.pedidoCodigo}` : '');
+                  return (
+                    <span title={mot ? `${resp} — ${mot}` : resp} className="text-xs">
+                      <strong className="text-slate-800 dark:text-slate-200">{resp}</strong>
+                      {mot && <span className="text-slate-500 dark:text-slate-400 italic"> • {mot}</span>}
+                    </span>
+                  );
+                },
+              },
+            ] as DataTableColumn<MovimentacaoEstoque>[]}
+          />
         </div>
       )}
 
@@ -1023,87 +1075,102 @@ export const EstoqueVasilhames: React.FC<Props> = ({
             />
           </div>
 
-          {pendenciasClientes.length === 0 ? (
-            <div className="p-8 text-center bg-slate-50 rounded-xl border border-slate-200/60 space-y-2">
-              <ShieldCheck className="w-8 h-8 text-emerald-500 mx-auto" />
-              <div className="font-bold text-slate-800 text-sm">Nenhum vale-casco pendente com clientes</div>
-            </div>
-          ) : (
-            <div className="overflow-x-auto border border-slate-200 rounded-xl">
-              <table className="w-full text-left text-xs border-collapse">
-                <thead>
-                  <tr className="border-b border-slate-200 bg-slate-50 text-slate-600 font-bold text-[11px]">
-                    <th className="py-2 px-3">Cliente</th>
-                    <th className="py-2 px-3">Tipo de Casco</th>
-                    <th className="py-2 px-3 text-center">Qtd. Pendente</th>
-                    <th className="py-2 px-3">Pedidos / Origem</th>
-                    <th className="py-2 px-3">Última Ocorrência</th>
-                    <th className="py-2 px-3 text-right">Ação</th>
-                  </tr>
-                </thead>
-                <tbody className="divide-y divide-slate-100 bg-[#eaecf0]">
-                  {pendenciasClientes
-                    .filter((p) => {
-                      if (!buscaPendencia.trim()) return true;
-                      const q = buscaPendencia.toLowerCase().trim();
-                      return (
-                        p.clienteNome.toLowerCase().includes(q) ||
-                        (p.telefone || '').includes(q) ||
-                        p.tipoVasilhame.toLowerCase().includes(q)
-                      );
-                    })
-                    .map((pend, idx) => (
-                      <tr key={`${pend.clienteId}-${pend.tipoVasilhame}-${idx}`} className="hover:bg-slate-50/70 transition-colors">
-                        <td className="py-1.5 px-3">
-                          <div className="font-bold text-slate-900 text-xs">{pend.clienteNome}</div>
-                          {pend.telefone && <div className="text-[10px] text-slate-500 font-mono">{pend.telefone}</div>}
-                        </td>
-                        <td className="py-1.5 px-3">
-                          <span className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full font-black text-[11px] bg-amber-100 text-amber-900 border border-amber-300">
-                            {pend.tipoVasilhame}
-                          </span>
-                        </td>
-                        <td className="py-1.5 px-3 text-center">
-                          <span className="inline-flex items-center justify-center min-w-7 px-2 py-0.5 rounded-md font-mono font-black text-xs bg-rose-100 text-rose-800 border border-rose-300">
-                            {pend.quantidadePendente} un
-                          </span>
-                        </td>
-                        <td className="py-1.5 px-3">
-                          <div className="flex flex-wrap gap-1 max-w-xs">
-                            {pend.pedidosAfetados?.length > 0 ? (
-                              pend.pedidosAfetados.map((num: string, pIdx: number) => (
-                                <span key={pIdx} className="px-1.5 py-0.5 rounded bg-slate-100 text-slate-700 font-mono text-[10px] font-semibold">
-                                  #{num}
-                                </span>
-                              ))
-                            ) : (
-                              <span className="text-slate-400 text-[10px]">Histórico PDV</span>
-                            )}
-                          </div>
-                        </td>
-                        <td className="py-1.5 px-3 text-slate-500 font-mono text-[10px]">
-                          {pend.dataUltimaOcorrencia ? formatarDataHora(pend.dataUltimaOcorrencia) : '-'}
-                        </td>
-                        <td className="py-1.5 px-3 text-right">
-                          <button
-                            onClick={() => {
-                              setPendenciaSelecionada(pend);
-                              setQtdLiquidar(pend.quantidadePendente || 1);
-                              setMotivoLiquidar(`Devolução de vale-casco na base - Cliente: ${pend.clienteNome}`);
-                              setModalLiquidarAberto(true);
-                            }}
-                            className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white font-bold text-[11px] shadow-xs transition-colors"
-                          >
-                            <CheckCircle2 className="w-3 h-3" />
-                            <span>Receber na Base</span>
-                          </button>
-                        </td>
-                      </tr>
-                    ))}
-                </tbody>
-              </table>
-            </div>
-          )}
+          <DataTable
+            rows={pendenciasClientes.filter((p) => {
+              if (!buscaPendencia.trim()) return true;
+              const q = buscaPendencia.toLowerCase().trim();
+              return (
+                p.clienteNome.toLowerCase().includes(q) ||
+                (p.telefone || '').includes(q) ||
+                p.tipoVasilhame.toLowerCase().includes(q)
+              );
+            })}
+            rowKey={(pend, idx) => `${pend.clienteId}-${pend.tipoVasilhame}-${idx}`}
+            exportFilename="vales-casco-pendentes"
+            emptyMessage="Nenhum vale-casco pendente com clientes."
+            columns={[
+              {
+                key: 'cliente',
+                label: 'Cliente',
+                getter: (pend) => pend.clienteNome,
+                tdClassName: 'font-bold text-slate-900 dark:text-slate-100 text-xs max-w-[180px] truncate',
+                render: (pend) => (
+                  <span title={pend.telefone ? `${pend.clienteNome} • ${pend.telefone}` : pend.clienteNome}>
+                    {pend.clienteNome}
+                  </span>
+                ),
+              },
+              {
+                key: 'casco',
+                label: 'Tipo de Casco',
+                getter: (pend) => pend.tipoVasilhame,
+                render: (pend) => (
+                  <span className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full font-black text-[11px] bg-amber-100 text-amber-900 border border-amber-300">
+                    {pend.tipoVasilhame}
+                  </span>
+                ),
+              },
+              {
+                key: 'quantidade',
+                label: 'Qtd. Pendente',
+                type: 'number',
+                align: 'center',
+                getter: (pend) => Number(pend.quantidadePendente) || 0,
+                render: (pend) => (
+                  <span className="inline-flex items-center justify-center min-w-7 px-2 py-0.5 rounded-md font-mono font-black text-xs bg-rose-100 text-rose-800 border border-rose-300">
+                    {pend.quantidadePendente} un
+                  </span>
+                ),
+              },
+              {
+                key: 'pedidos',
+                label: 'Pedidos / Origem',
+                getter: (pend) => (pend.pedidosAfetados?.length > 0 ? pend.pedidosAfetados.join(', ') : 'Histórico PDV'),
+                render: (pend) => (
+                  <div className="flex flex-wrap gap-1 max-w-xs">
+                    {pend.pedidosAfetados?.length > 0 ? (
+                      pend.pedidosAfetados.map((num: string, pIdx: number) => (
+                        <span key={pIdx} className="px-1.5 py-0.5 rounded bg-slate-100 dark:bg-slate-800 text-slate-700 dark:text-slate-300 font-mono text-[10px] font-semibold">
+                          #{num}
+                        </span>
+                      ))
+                    ) : (
+                      <span className="text-slate-400 text-[10px]">Histórico PDV</span>
+                    )}
+                  </div>
+                ),
+              },
+              {
+                key: 'ocorrencia',
+                label: 'Última Ocorrência',
+                type: 'date',
+                getter: (pend) => pend.dataUltimaOcorrencia || '',
+                tdClassName: 'text-slate-500 dark:text-slate-400 font-mono text-[10px] whitespace-nowrap',
+                render: (pend) => (pend.dataUltimaOcorrencia ? formatarDataHora(pend.dataUltimaOcorrencia) : '-'),
+              },
+              {
+                key: 'acao',
+                label: 'Ação',
+                align: 'right',
+                filterable: false,
+                exportable: false,
+                render: (pend) => (
+                  <button
+                    onClick={() => {
+                      setPendenciaSelecionada(pend);
+                      setQtdLiquidar(pend.quantidadePendente || 1);
+                      setMotivoLiquidar(`Devolução de vale-casco na base - Cliente: ${pend.clienteNome}`);
+                      setModalLiquidarAberto(true);
+                    }}
+                    className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white font-bold text-[11px] shadow-xs transition-colors cursor-pointer"
+                  >
+                    <CheckCircle2 className="w-3 h-3" />
+                    <span>Receber na Base</span>
+                  </button>
+                ),
+              },
+            ] as DataTableColumn<any>[]}
+          />
         </div>
       )}
 
@@ -1367,7 +1434,7 @@ export const EstoqueVasilhames: React.FC<Props> = ({
                 >
                   {produtos.map((p) => (
                     <option key={p.id} value={p.id}>
-                      {p.nome} (Cheios: {p.estoqueCheio} | Vazios: {p.estoqueVazio})
+                      {rotuloProduto(p)} (Cheios: {p.estoqueCheio} | Vazios: {p.estoqueVazio})
                     </option>
                   ))}
                 </select>

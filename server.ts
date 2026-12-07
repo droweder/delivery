@@ -20,6 +20,9 @@ import {
   INITIAL_VEICULOS,
 } from './src/data/initialData.js';
 import { SQL_SCHEMA_POSTGRESQL, SQL_TRIGGER_ESTOQUE } from './src/data/schemaSql.js';
+import { normalizarCodigoProduto } from './src/lib/produto.js';
+import { TRANSICOES_OP, quantidadeNaUnidadeEstoque, calcularConsumoMedioDiarioProduto, calcularQtdOpAutomatica } from './src/lib/producao.js';
+import { regrasOperacaoDaEmpresa } from './src/lib/operacaoRegras.js';
 import { encontrarColaboradorDoEntregador } from './src/lib/vinculoRh.js';
 import {
   AuditLogRegistro,
@@ -440,11 +443,17 @@ const defaultPermissoes = {
     cancelarPedidos: true,
     editarPedidos: true,
     devolverPedidos: true,
+    operarCaixaBalcao: true,
     realizarAcertoCaixa: true,
+    gerenciarJornadas: true,
+    gerenciarContasPagar: true,
+    gerenciarContasReceber: true,
+    verDreFinanceiro: true,
     ajustarEstoque: true,
     verDashboardGerencial: true,
     acessarCadastros: true,
     gerenciarUsuarios: true,
+    configurarRegrasNegocio: true,
     importarErp: true,
   },
   GERENTE: {
@@ -453,11 +462,17 @@ const defaultPermissoes = {
     cancelarPedidos: true,
     editarPedidos: true,
     devolverPedidos: true,
+    operarCaixaBalcao: true,
     realizarAcertoCaixa: true,
+    gerenciarJornadas: true,
+    gerenciarContasPagar: false,
+    gerenciarContasReceber: true,
+    verDreFinanceiro: false,
     ajustarEstoque: true,
     verDashboardGerencial: true,
     acessarCadastros: true,
     gerenciarUsuarios: false,
+    configurarRegrasNegocio: false,
     importarErp: true,
   },
   ATENDENTE_PDV: {
@@ -466,11 +481,17 @@ const defaultPermissoes = {
     cancelarPedidos: false,
     editarPedidos: true,
     devolverPedidos: false,
+    operarCaixaBalcao: false,
     realizarAcertoCaixa: false,
+    gerenciarJornadas: false,
+    gerenciarContasPagar: false,
+    gerenciarContasReceber: false,
+    verDreFinanceiro: false,
     ajustarEstoque: false,
     verDashboardGerencial: false,
-    acessarCadastros: true,
+    acessarCadastros: false,
     gerenciarUsuarios: false,
+    configurarRegrasNegocio: false,
     importarErp: false,
   },
   ENTREGADOR: {
@@ -479,11 +500,17 @@ const defaultPermissoes = {
     cancelarPedidos: false,
     editarPedidos: false,
     devolverPedidos: true,
+    operarCaixaBalcao: false,
     realizarAcertoCaixa: false,
+    gerenciarJornadas: false,
+    gerenciarContasPagar: false,
+    gerenciarContasReceber: false,
+    verDreFinanceiro: false,
     ajustarEstoque: false,
     verDashboardGerencial: false,
     acessarCadastros: false,
     gerenciarUsuarios: false,
+    configurarRegrasNegocio: false,
     importarErp: false,
   },
   SUPER_ADMIN: {
@@ -492,11 +519,17 @@ const defaultPermissoes = {
     cancelarPedidos: true,
     editarPedidos: true,
     devolverPedidos: true,
+    operarCaixaBalcao: true,
     realizarAcertoCaixa: true,
+    gerenciarJornadas: true,
+    gerenciarContasPagar: true,
+    gerenciarContasReceber: true,
+    verDreFinanceiro: true,
     ajustarEstoque: true,
     verDashboardGerencial: true,
     acessarCadastros: true,
     gerenciarUsuarios: true,
+    configurarRegrasNegocio: true,
     importarErp: true,
   },
 };
@@ -1042,10 +1075,11 @@ const JWT_SECRET = (() => {
   if (secret) return secret;
   if (process.env.NODE_ENV === 'production' || process.env.VERCEL) {
     console.warn('[Security] JWT_SECRET não configurado em produção! Gerando segredo efêmero para este processo.');
-  } else {
-    console.warn('[Security] JWT_SECRET não configurado. Gerando segredo efêmero de desenvolvimento.');
+    return crypto.randomBytes(48).toString('hex');
   }
-  return crypto.randomBytes(48).toString('hex');
+  const devSeed = (process.env.SUPABASE_SERVICE_ROLE_KEY || process.env.VITE_SUPABASE_ANON_KEY || 'movedelivery-dev-secret').trim();
+  console.warn('[Security] JWT_SECRET não configurado. Usando segredo determinístico de desenvolvimento.');
+  return crypto.createHash('sha256').update(devSeed).digest('hex');
 })();
 
 export interface JwtTokenPayload {
@@ -1305,7 +1339,7 @@ async function authMiddleware(req: any, res: express.Response, next: express.Nex
     }
 
     const payload = verificarTokenJwt(token);
-    if (!payload) {
+    if (!payload || (payload as any).scope === 'CLIENTE_LOJA') {
       return res.status(401).json({ error: 'Token de autenticação inválido ou expirado.' });
     }
 
@@ -1701,17 +1735,29 @@ function mapProdutoFromDb(r: any): Produto {
     precoBalcao: r.preco_balcao != null ? Number(r.preco_balcao) : r.precoBalcao != null ? Number(r.precoBalcao) : undefined,
     precoAtacado: r.preco_atacado != null ? Number(r.preco_atacado) : r.precoAtacado != null ? Number(r.precoAtacado) : undefined,
     qtdMinimaAtacado: r.qtd_minima_atacado != null ? Number(r.qtd_minima_atacado) : r.qtdMinimaAtacado != null ? Number(r.qtdMinimaAtacado) : undefined,
+    precosTabelas:
+      r.precos_tabelas && typeof r.precos_tabelas === 'object'
+        ? r.precos_tabelas
+        : r.precosTabelas && typeof r.precosTabelas === 'object'
+          ? r.precosTabelas
+          : undefined,
     precoCusto: Number(r.preco_custo ?? r.precoCusto ?? 0),
     estoqueAtual: estoqueCheio,
     estoqueCheio,
     estoqueVazio: Number(r.estoque_vazio ?? r.estoqueVazio ?? 0),
     estoqueMinimo: Number(r.estoque_minimo ?? r.estoqueMinimo ?? 5),
     imagemUrl: r.imagem_url || r.imagemUrl,
+    descricao: r.descricao || undefined,
+    exibirNoCatalogo: r.exibir_no_catalogo ?? r.exibirNoCatalogo ?? (r.tipo_item !== 'INSUMO_MATERIA_PRIMA'),
     permiteVendaCasco: r.permite_venda_casco ?? r.permiteVendaCasco ?? (r.tipo_vasilhame && r.tipo_vasilhame !== 'NENHUM'),
     maisUtilizado: Boolean(r.mais_utilizado ?? r.maisUtilizado ?? false),
     ehCombo: Boolean(r.eh_combo ?? r.ehCombo ?? false),
     itensCombo: Array.isArray(r.itens_combo) ? r.itens_combo : Array.isArray(r.itensCombo) ? r.itensCombo : undefined,
     geraOpAutomatica: Boolean(r.gera_op_automatica ?? r.geraOpAutomatica ?? false),
+    rendimentoReceita: r.rendimento_receita != null ? Number(r.rendimento_receita) : r.rendimentoReceita != null ? Number(r.rendimentoReceita) : 1,
+    loteMinimoProducao: r.lote_minimo_producao != null ? Number(r.lote_minimo_producao) : r.loteMinimoProducao != null ? Number(r.loteMinimoProducao) : undefined,
+    roleIdProducaoPadrao: r.role_id_producao_padrao || r.roleIdProducaoPadrao || undefined,
+    instrucoesProducao: r.instrucoes_producao || r.instrucoesProducao || undefined,
     vendasCount: Number(r.vendas_count ?? r.vendasCount ?? 0),
     atualizadoEm: r.atualizado_em || r.atualizadoEm || undefined,
   };
@@ -1724,6 +1770,9 @@ function mapProdutoEstruturaFromDb(r: any): ItemEstruturaProduto {
     produtoPaiId: r.produto_pai_id || r.produtoPaiId,
     insumoId: r.insumo_id || r.insumoId,
     quantidadeNecessaria: Number(r.quantidade_necessaria ?? r.quantidadeNecessaria ?? 1),
+    quantidadeBrutaLote: r.quantidade_bruta_lote != null ? Number(r.quantidade_bruta_lote) : r.quantidadeBrutaLote != null ? Number(r.quantidadeBrutaLote) : undefined,
+    rendimentoLote: r.rendimento_lote != null ? Number(r.rendimento_lote) : r.rendimentoLote != null ? Number(r.rendimentoLote) : 1,
+    perdaPercentual: r.perda_percentual != null ? Number(r.perda_percentual) : r.perdaPercentual != null ? Number(r.perdaPercentual) : 0,
     unidadeMedida: r.unidade_medida || r.unidadeMedida || 'UN',
     custoEstimado: Number(r.custo_estimado ?? r.custoEstimado ?? 0),
     criadoEm: r.criado_em || r.criadoEm || new Date().toISOString(),
@@ -1781,6 +1830,7 @@ function mapClienteFromDb(r: any): Cliente {
     telefone: r.telefone || '',
     cpfCnpj: r.cpf_cnpj || r.cpfCnpj || '',
     email: r.email || '',
+    senhaHash: r.senha_hash || r.senhaHash || undefined,
     cep: r.cep || '',
     endereco: r.endereco || '',
     numero: r.numero || '',
@@ -1955,6 +2005,43 @@ function mapEntregadorToDb(e: Partial<Entregador>) {
   return obj;
 }
 
+function codigoProdutoDuplicado(codigo: string, empId: string, ignorarId?: string): boolean {
+  const alvo = normalizarCodigoProduto(codigo);
+  if (!alvo) return false;
+  return produtos.some(
+    (p) =>
+      p.id !== ignorarId &&
+      (p.empresaId || 'emp1') === (empId || 'emp1') &&
+      normalizarCodigoProduto(p.codigo) === alvo
+  );
+}
+
+function codigoProdutoPorId(produtoId?: string): string | undefined {
+  if (!produtoId) return undefined;
+  const codigo = normalizarCodigoProduto(produtos.find((p) => p.id === produtoId)?.codigo);
+  return codigo || undefined;
+}
+
+function mapItemPedidoFromDb(it: any, pedidoId: string) {
+  const produtoId = it.produtoId || it.produto_id;
+  return {
+    id: it.id,
+    empresaId: it.empresaId || it.empresa_id,
+    produtoId,
+    codigoProduto: it.codigoProduto || it.codigo_produto || codigoProdutoPorId(produtoId),
+    nomeProduto: it.nomeProduto || it.nome_produto || it.produto_nome || 'Produto',
+    categoria: it.categoria || 'OUTROS',
+    tipoVasilhame: it.tipoVasilhame || it.tipo_vasilhame || 'NENHUM',
+    quantidade: Number(it.quantidade || 1),
+    tipoVenda: it.tipoVenda || it.tipo_venda || 'RECARGA',
+    precoUnitario: Number(it.precoUnitario ?? it.preco_unitario ?? 0),
+    subtotal: Number(it.subtotal || 0),
+    vasilhamesRecolhidosEsperados: Number(it.vasilhamesRecolhidosEsperados ?? it.vasilhames_recolhidos_esperados ?? 0),
+    vasilhamesRecolhidosReais: Number(it.vasilhamesRecolhidosReais ?? it.vasilhames_recolhidos_reais ?? 0),
+    vasilhamesPendentes: Number(it.vasilhamesPendentes ?? it.vasilhames_pendentes ?? 0),
+  };
+}
+
 function mapPedidoFromDb(r: any): Pedido {
   let clienteObj: Cliente = r.cliente;
   if (!clienteObj || !clienteObj.nome) {
@@ -1985,25 +2072,12 @@ function mapPedidoFromDb(r: any): Pedido {
     entregadorId: r.entregador_id || r.entregadorId,
     entregadorNome: r.entregador_nome || r.entregadorNome,
     status: r.status || 'PENDENTE',
-    itens: Array.isArray(r.itens) && r.itens.length > 0
+    itens: (Array.isArray(r.itens) && r.itens.length > 0
       ? r.itens
       : Array.isArray(r.itens_pedido)
-      ? r.itens_pedido.map((it: any) => ({
-          id: it.id,
-          pedidoId: it.pedido_id || r.id,
-          produtoId: it.produto_id,
-          nomeProduto: it.nome_produto || it.produto_nome || 'Produto',
-          categoria: it.categoria || 'OUTROS',
-          tipoVasilhame: it.tipo_vasilhame || 'NENHUM',
-          quantidade: Number(it.quantidade || 1),
-          tipoVenda: it.tipo_venda || 'RECARGA',
-          precoUnitario: Number(it.preco_unitario || 0),
-          subtotal: Number(it.subtotal || 0),
-          vasilhamesRecolhidosEsperados: Number(it.vasilhames_recolhidos_esperados || 0),
-          vasilhamesRecolhidosReais: Number(it.vasilhames_recolhidos_reais || 0),
-          vasilhamesPendentes: Number(it.vasilhames_pendentes || 0),
-        }))
-      : [],
+      ? r.itens_pedido
+      : []
+    ).map((it: any) => mapItemPedidoFromDb(it, r.id)),
     subtotal: Number(r.subtotal || 0),
     taxaEntrega: Number(r.taxa_entrega ?? r.taxaEntrega ?? 0),
     desconto: Number(r.desconto || 0),
@@ -2085,11 +2159,17 @@ function mapUsuarioFromDb(r: any): Usuario {
       cancelarPedidos: false,
       editarPedidos: true,
       devolverPedidos: false,
+      operarCaixaBalcao: false,
       realizarAcertoCaixa: false,
+      gerenciarJornadas: false,
+      gerenciarContasPagar: false,
+      gerenciarContasReceber: false,
+      verDreFinanceiro: false,
       ajustarEstoque: false,
       verDashboardGerencial: false,
       acessarCadastros: false,
       gerenciarUsuarios: false,
+      configurarRegrasNegocio: false,
       importarErp: false,
     },
     criadoEm: r.criado_em || r.criadoEm || new Date().toISOString(),
@@ -2754,6 +2834,19 @@ async function syncFromSupabase() {
           details[t.name] = { status: 'ok', count: data.length };
           let mapped = t.mapper ? data.map(t.mapper) : data;
           if (t.reverseAfter) mapped = mapped.reverse();
+          if (t.name === 'usuarios') {
+            const superAdminsPreservados = usuarios.filter((u) => u.perfil === 'SUPER_ADMIN');
+            const mappedIds = new Set(mapped.map((m: any) => m.id));
+            const mappedEmails = new Set(
+              mapped.map((m: any) => String(m.email || '').toLowerCase()).filter(Boolean)
+            );
+            for (const sa of superAdminsPreservados) {
+              const saEmail = String(sa.email || '').toLowerCase();
+              if (!mappedIds.has(sa.id) && (!saEmail || !mappedEmails.has(saEmail))) {
+                mapped.push(sa);
+              }
+            }
+          }
           t.ref.splice(0, t.ref.length, ...mapped);
           if (data.length > 0) {
             summary.push(`${data.length} ${t.name}`);
@@ -2911,6 +3004,17 @@ async function getFreshUsuarios(): Promise<Usuario[]> {
       const { data, error } = await sb.from('usuarios').select('*');
       if (!error && Array.isArray(data)) {
         const mapped = data.map(mapUsuarioFromDb);
+        const superAdminsPreservados = usuarios.filter((u) => u.perfil === 'SUPER_ADMIN');
+        const mappedIds = new Set(mapped.map((m) => m.id));
+        const mappedEmails = new Set(
+          mapped.map((m) => String(m.email || '').toLowerCase()).filter(Boolean)
+        );
+        for (const sa of superAdminsPreservados) {
+          const saEmail = String(sa.email || '').toLowerCase();
+          if (!mappedIds.has(sa.id) && (!saEmail || !mappedEmails.has(saEmail))) {
+            mapped.push(sa);
+          }
+        }
         usuarios.splice(0, usuarios.length, ...mapped);
       }
     } catch (e) {}
@@ -3063,11 +3167,17 @@ function resolveEffectivePermissions(user?: Usuario | null): PermissoesUsuario {
     cancelarPedidos: false,
     editarPedidos: false,
     devolverPedidos: false,
+    operarCaixaBalcao: false,
     realizarAcertoCaixa: false,
+    gerenciarJornadas: false,
+    gerenciarContasPagar: false,
+    gerenciarContasReceber: false,
+    verDreFinanceiro: false,
     ajustarEstoque: false,
     verDashboardGerencial: false,
     acessarCadastros: false,
     gerenciarUsuarios: false,
+    configurarRegrasNegocio: false,
     importarErp: false,
     ...(user?.permissoes || {}),
     ...customPerfil,
@@ -3472,6 +3582,159 @@ async function gerarProximoNumeroOp(empresaId?: string): Promise<string> {
   return `#OP-${proximoNumero}`;
 }
 
+async function gerarOpsAutomaticasParaPedido(params: {
+  pedido: Pedido;
+  empId: string;
+  origemLabel?: string;
+  estoqueAntesPorProduto?: Map<string, number>;
+  persistirSupabase?: boolean;
+}): Promise<OrdemProducao[]> {
+  const { pedido, empId, origemLabel = 'PDV', estoqueAntesPorProduto, persistirSupabase = true } = params;
+  const emp = empresas.find((e) => e.id === empId);
+  const regras = regrasOperacaoDaEmpresa(emp);
+  if (!regras.gerarOpAutomaticaSemEstoque) return [];
+
+  const opsCriadas: OrdemProducao[] = [];
+  const agoraIso = new Date().toISOString();
+  const pedidosTenant =
+    regras.modoQtdOpAutomatica === 'CONSUMO_MEDIO'
+      ? pedidos.filter((p) => belongsToTenant(p.empresaId, empId))
+      : [];
+
+  for (const it of pedido.itens || []) {
+    const prodOp = produtos.find((p) => p.id === it.produtoId && belongsToTenant(p.empresaId, empId));
+    if (!prodOp || !prodOp.geraOpAutomatica) continue;
+    const receitas = produtosEstruturas.filter(
+      (e) => e.produtoPaiId === prodOp.id && belongsToTenant(e.empresaId, empId)
+    );
+    if (receitas.length === 0) continue;
+
+    const estoqueAntes =
+      estoqueAntesPorProduto?.get(prodOp.id) ?? Number(prodOp.estoqueCheio ?? prodOp.estoqueAtual ?? 0);
+    const consumoMedio =
+      regras.modoQtdOpAutomatica === 'CONSUMO_MEDIO'
+        ? calcularConsumoMedioDiarioProduto(pedidosTenant, prodOp.id, regras.diasHistoricoConsumoOp)
+        : 0;
+
+    const loteMinimoEfetivo =
+      prodOp.loteMinimoProducao && prodOp.loteMinimoProducao > 0
+        ? prodOp.loteMinimoProducao
+        : regras.loteMinimoOpAutomatica;
+
+    const qtdPlan = calcularQtdOpAutomatica({
+      modo: regras.modoQtdOpAutomatica,
+      quantidadeVendida: Number(it.quantidade) || 1,
+      estoqueAntesVenda: estoqueAntes,
+      loteMinimo: loteMinimoEfetivo,
+      consumoMedioDiario: consumoMedio,
+      diasCobertura: regras.diasCoberturaConsumoOp,
+    });
+    if (qtdPlan <= 0) continue;
+
+    const opId = `op_${Date.now()}_${Math.random().toString(36).substring(2, 6)}`;
+    const numeroOp = await gerarProximoNumeroOp(empId);
+    const rolePadrao = prodOp.roleIdProducaoPadrao
+      ? roles.find((r) => r.id === prodOp.roleIdProducaoPadrao && r.empresaId === empId)
+      : undefined;
+    const holderPadrao = rolePadrao ? getRoleHolderAtDate(rolePadrao.id, new Date(), empId) : null;
+    const obsAuto = [
+      `Gerada automaticamente pelo pedido ${pedido.codigo} (${regras.modoQtdOpAutomatica})`,
+      prodOp.instrucoesProducao ? `Preparo: ${prodOp.instrucoesProducao}` : '',
+    ]
+      .filter(Boolean)
+      .join(' | ');
+    const novaOp: OrdemProducao = {
+      id: opId,
+      empresaId: empId,
+      numeroOp,
+      pedidoId: pedido.id,
+      clienteId: pedido.clienteId,
+      clienteNome: pedido.cliente?.nome,
+      produtoId: prodOp.id,
+      produtoNome: prodOp.nome,
+      quantidadePlanejada: qtdPlan,
+      quantidadeProduzida: 0,
+      unidadeMedida: prodOp.unidadeMedida || 'UN',
+      dataPrevisaoEntrega: pedido.dataHoraEntregaAgendada || undefined,
+      status: 'PLANEJADA',
+      tipoOrigem: 'SOB_ENCOMENDA',
+      roleId: rolePadrao?.id,
+      roleName: rolePadrao?.name,
+      responsibleUserId: holderPadrao?.userId,
+      responsibleUserName: holderPadrao?.userName || (rolePadrao ? 'Cargo vago' : `Produção Automática (${origemLabel})`),
+      responsibleAssignmentType: holderPadrao?.assignmentType,
+      responsavelId: holderPadrao?.userId,
+      responsavelNome: rolePadrao
+        ? `${rolePadrao.name}${holderPadrao ? ` (${holderPadrao.userName})` : ''}`
+        : `Produção Automática (${origemLabel})`,
+      createdByUserId: pedido.emitidoPorId,
+      observacoes: obsAuto,
+      criadoEm: agoraIso,
+    };
+    const insumosOp: InsumoOrdemProducao[] = receitas.map((r, rIdx) => {
+      const insProd = produtos.find((p) => p.id === r.insumoId && belongsToTenant(p.empresaId, empId));
+      return {
+        id: `op_ins_${opId}_${rIdx}`,
+        empresaId: empId,
+        ordemProducaoId: opId,
+        insumoId: r.insumoId,
+        insumoNome: insProd ? insProd.nome : 'Ingrediente',
+        quantidadeNecessaria: Number((r.quantidadeNecessaria * qtdPlan).toFixed(4)),
+        quantidadeUtilizada: 0,
+        unidadeMedida: r.unidadeMedida,
+        baixado: false,
+      };
+    });
+    ordensProducao.unshift(novaOp);
+    ordensProducaoInsumos.push(...insumosOp);
+    opsCriadas.push(novaOp);
+
+    if (persistirSupabase) {
+      try {
+        const supabase = getSupabase();
+        if (supabase) {
+          await supabase.from('ordens_producao').insert([{
+            id: novaOp.id,
+            empresa_id: novaOp.empresaId,
+            numero_op: novaOp.numeroOp,
+            pedido_id: novaOp.pedidoId || null,
+            cliente_id: novaOp.clienteId || null,
+            cliente_nome: novaOp.clienteNome || null,
+            produto_id: novaOp.produtoId,
+            produto_nome: novaOp.produtoNome,
+            quantidade_planejada: novaOp.quantidadePlanejada,
+            quantidade_produzida: 0,
+            unidade_medida: novaOp.unidadeMedida,
+            data_previsao_entrega: novaOp.dataPrevisaoEntrega || null,
+            status: novaOp.status,
+            tipo_origem: novaOp.tipoOrigem,
+            responsavel_nome: novaOp.responsavelNome || null,
+            created_by_user_id: novaOp.createdByUserId || null,
+            observacoes: novaOp.observacoes || '',
+            criado_em: novaOp.criadoEm,
+          }]);
+          if (insumosOp.length > 0) {
+            await supabase.from('ordens_producao_insumos').insert(insumosOp.map((ins) => ({
+              id: ins.id,
+              empresa_id: novaOp.empresaId,
+              ordem_producao_id: ins.ordemProducaoId,
+              insumo_id: ins.insumoId,
+              insumo_nome: ins.insumoNome,
+              quantidade_necessaria: ins.quantidadeNecessaria,
+              quantidade_utilizada: 0,
+              unidade_medida: ins.unidadeMedida,
+              baixado: false,
+            })));
+          }
+        }
+      } catch (e: any) {
+        console.warn('[Supabase OP Auto Insert] Erro:', e?.message || e);
+      }
+    }
+  }
+  return opsCriadas;
+}
+
 const app = express();
 const PORT = Number(process.env.PORT) || 3000;
 
@@ -3524,7 +3787,11 @@ const apiLimiter = rateLimit({
 app.use('/api', apiLimiter);
 
 // Hidratação serverless / cold-start do Supabase antes de qualquer rota /api
-app.use('/api', async (_req, _res, next) => {
+app.use('/api', async (req, _res, next) => {
+  const pathNorm = (req.path || '').replace(/\/+$/, '') || '/';
+  if (pathNorm === '/health' || pathNorm === '/modulos/catalogo') {
+    return next();
+  }
   try {
     await ensureInitialSync();
   } catch (err) {
@@ -4268,6 +4535,17 @@ Se algum campo não for identificado no documento, retorne null para ele.`;
     });
   });
 
+  const sanitizarEmpresaParaNaoAdmin = (emp: any) => {
+    if (!emp) return emp;
+    const {
+      webhookWhatsappToken,
+      gatewayCustomerId,
+      permissoesCustomPerfil,
+      ...rest
+    } = emp;
+    return rest;
+  };
+
   // 1.1 Multi-Tenant Empresas (Super Admin)
   app.get('/api/empresas', async (req: any, res) => {
     const emps = await getFreshEmpresas();
@@ -4275,7 +4553,9 @@ Se algum campo não for identificado no documento, retorne null para ele.`;
       return res.json(emps);
     }
     const ownEmpId = req.empresaId;
-    res.json(ownEmpId ? emps.filter((e) => e.id === ownEmpId) : []);
+    const filtered = ownEmpId ? emps.filter((e) => e.id === ownEmpId) : [];
+    const isAdmin = req.user?.perfil === 'ADMIN';
+    res.json(isAdmin ? filtered : filtered.map(sanitizarEmpresaParaNaoAdmin));
   });
 
   app.get('/api/empresas/:id', async (req: any, res) => {
@@ -4286,7 +4566,8 @@ Se algum campo não for identificado no documento, retorne null para ele.`;
     const emps = await getFreshEmpresas();
     const emp = emps.find((e) => e.id === id);
     if (!emp) return res.status(404).json({ error: 'Empresa não encontrada' });
-    res.json(emp);
+    const isAdmin = req.isSuperAdmin || req.user?.perfil === 'ADMIN';
+    res.json(isAdmin ? emp : sanitizarEmpresaParaNaoAdmin(emp));
   });
 
   app.post('/api/empresas', async (req: any, res) => {
@@ -4352,6 +4633,14 @@ Se algum campo não for identificado no documento, retorne null para ele.`;
       ultimoAcesso: new Date().toISOString(),
       modulosAtivos: modulosResolvidos,
       configuracoes: dados.configuracoes || {},
+      slug: dados.slug ? String(dados.slug).trim().toLowerCase().replace(/[^a-z0-9-]/g, '-') : undefined,
+      chavePix: dados.chavePix ? String(dados.chavePix).trim() : undefined,
+      nomeRecebedorPix: dados.nomeRecebedorPix ? String(dados.nomeRecebedorPix).trim() : undefined,
+      cidadePix: dados.cidadePix ? String(dados.cidadePix).trim() : undefined,
+      webhookWhatsappUrl: dados.webhookWhatsappUrl ? String(dados.webhookWhatsappUrl).trim() : undefined,
+      webhookWhatsappToken: dados.webhookWhatsappToken ? String(dados.webhookWhatsappToken).trim() : undefined,
+      assinaturaStatus: dados.assinaturaStatus || (dados.status === 'TRIAL' ? 'TRIAL' : 'ATIVA'),
+      proximoVencimento: dados.proximoVencimento || undefined,
     };
 
     empresas.push(novaEmpresa);
@@ -4484,6 +4773,14 @@ Se algum campo não for identificado no documento, retorne null para ele.`;
           observacoes: novaEmpresa.observacoes,
           modulos_ativos: novaEmpresa.modulosAtivos,
           configuracoes: novaEmpresa.configuracoes,
+          slug: novaEmpresa.slug || null,
+          chave_pix: novaEmpresa.chavePix || null,
+          nome_recebedor_pix: novaEmpresa.nomeRecebedorPix || null,
+          cidade_pix: novaEmpresa.cidadePix || null,
+          webhook_whatsapp_url: novaEmpresa.webhookWhatsappUrl || null,
+          webhook_whatsapp_token: novaEmpresa.webhookWhatsappToken || null,
+          assinatura_status: novaEmpresa.assinaturaStatus || null,
+          proximo_vencimento: novaEmpresa.proximoVencimento || null,
         };
         const { error: errInsertEmp } = await supabase.from('empresas').insert([empInsertPayload]);
         if (errInsertEmp) {
@@ -4611,6 +4908,8 @@ Se algum campo não for identificado no documento, retorne null para ele.`;
       if (dados.limitePedidosMes !== undefined) emp.limitePedidosMes = Number(dados.limitePedidosMes);
       if (dados.valorMensalidade !== undefined) emp.valorMensalidade = Number(dados.valorMensalidade);
       if (dados.observacoes !== undefined) emp.observacoes = dados.observacoes;
+      if (dados.assinaturaStatus !== undefined) emp.assinaturaStatus = dados.assinaturaStatus;
+      if (dados.proximoVencimento !== undefined) emp.proximoVencimento = dados.proximoVencimento || undefined;
       if (Array.isArray(dados.modulosAtivos)) {
         emp.modulosAtivos = normalizarModulosComDependencias(dados.modulosAtivos);
       }
@@ -4642,10 +4941,15 @@ Se algum campo não for identificado no documento, retorne null para ele.`;
               : {}),
             ...(cfg.promocoes !== undefined ? { promocoes: normalizarPromocoes(cfg.promocoes) } : {}),
             ...(cfg.limitesVenda !== undefined ? { limitesVenda: normalizarLimitesVenda(cfg.limitesVenda) } : {}),
+            ...(Array.isArray(cfg.tabelasPreco) ? { tabelasPreco: cfg.tabelasPreco } : {}),
           };
       if (cfgSegura.promocoes !== undefined) cfgSegura.promocoes = normalizarPromocoes(cfgSegura.promocoes);
       if (cfgSegura.limitesVenda !== undefined) cfgSegura.limitesVenda = normalizarLimitesVenda(cfgSegura.limitesVenda);
-      emp.configuracoes = { ...emp.configuracoes, ...cfgSegura };
+      const nextConfiguracoes = { ...emp.configuracoes, ...cfgSegura };
+      if (cfg.logoUrl === '' || cfg.logoUrl === null) {
+        delete nextConfiguracoes.logoUrl;
+      }
+      emp.configuracoes = nextConfiguracoes;
     }
     emp.ultimoAcesso = new Date().toISOString();
 
@@ -4810,6 +5114,8 @@ Se algum campo não for identificado no documento, retorne null para ele.`;
           cidade_pix: emp.cidadePix || null,
           webhook_whatsapp_url: emp.webhookWhatsappUrl || null,
           webhook_whatsapp_token: emp.webhookWhatsappToken || null,
+          assinatura_status: emp.assinaturaStatus || null,
+          proximo_vencimento: emp.proximoVencimento || null,
           ultimo_acesso: emp.ultimoAcesso,
         };
 
@@ -4859,6 +5165,88 @@ Se algum campo não for identificado no documento, retorne null para ele.`;
   });
 
   // 1.2.3 Obter Administrador Master de uma Empresa Específica (Protegido para Admin / Super Admin)
+  app.post('/api/superadmin/empresas/logo', requireSuperAdmin, async (req: any, res) => {
+    try {
+      const { dataUrl, url, empresaId } = req.body || {};
+      let buffer: Buffer | null = null;
+      let contentType = 'image/png';
+
+      if (typeof dataUrl === 'string' && dataUrl.startsWith('data:image/')) {
+        const match = dataUrl.match(/^data:(image\/(?:png|jpeg|jpg|webp|svg\+xml));base64,(.+)$/i);
+        if (!match) {
+          return res.status(400).json({ error: 'Formato de imagem inválido. Use PNG, JPG, WebP ou SVG.' });
+        }
+        contentType = match[1].toLowerCase() === 'image/jpg' ? 'image/jpeg' : match[1].toLowerCase();
+        buffer = Buffer.from(match[2], 'base64');
+      } else if (typeof url === 'string' && /^https?:\/\//i.test(url.trim())) {
+        const controller = new AbortController();
+        const timer = setTimeout(() => controller.abort(), 8000);
+        try {
+          const imgRes = await fetch(url.trim(), { signal: controller.signal });
+          if (imgRes.ok) {
+            const ct = (imgRes.headers.get('content-type') || '').toLowerCase();
+            if (ct.startsWith('image/')) {
+              contentType = ct.split(';')[0].trim();
+              const arrBuf = await imgRes.arrayBuffer();
+              buffer = Buffer.from(arrBuf);
+            }
+          }
+        } catch {
+          buffer = null;
+        } finally {
+          clearTimeout(timer);
+        }
+      } else {
+        return res.status(400).json({ error: 'Informe um arquivo de imagem ou URL válida.' });
+      }
+
+      if (buffer && buffer.length > 5 * 1024 * 1024) {
+        return res.status(400).json({ error: 'O logotipo excede o limite máximo de 5 MB.' });
+      }
+
+      const supabase = getSupabase();
+      if (supabase && buffer) {
+        try {
+          const bucket = 'logos_empresas';
+          const { data: buckets } = await supabase.storage.listBuckets();
+          if (!buckets?.some((b: any) => b.name === bucket)) {
+            await supabase.storage.createBucket(bucket, { public: true });
+          }
+          const rawExt = contentType.split('/')[1] || 'png';
+          const ext = rawExt === 'svg+xml' ? 'svg' : rawExt === 'jpeg' ? 'jpg' : rawExt;
+          const safeEmpId = String(empresaId || 'nova').replace(/[^a-zA-Z0-9_-]/g, '');
+          const caminho = `${safeEmpId}/logo_${Date.now()}_${crypto.randomBytes(2).toString('hex')}.${ext}`;
+          const { error: upErr } = await supabase.storage.from(bucket).upload(caminho, buffer, {
+            contentType,
+            upsert: true,
+          });
+          if (!upErr) {
+            const { data: pub } = supabase.storage.from(bucket).getPublicUrl(caminho);
+            if (pub?.publicUrl) {
+              return res.json({ logoUrl: pub.publicUrl, hospedada: true });
+            }
+          } else {
+            console.warn('[Storage Logos] Erro no upload:', upErr.message);
+          }
+        } catch (stErr: any) {
+          console.warn('[Storage Logos] Fallback para URL original:', stErr?.message || stErr);
+        }
+      }
+
+      if (typeof url === 'string' && /^https?:\/\//i.test(url.trim())) {
+        return res.json({ logoUrl: url.trim(), hospedada: false });
+      }
+      if (typeof dataUrl === 'string' && buffer && buffer.length <= 450 * 1024) {
+        return res.json({ logoUrl: dataUrl, hospedada: false });
+      }
+      return res.status(400).json({
+        error: 'Não foi possível salvar o logotipo no Supabase Storage. Tente uma imagem menor (até 450 KB) ou informe uma URL direta.',
+      });
+    } catch (err: any) {
+      res.status(500).json({ error: err?.message || 'Erro ao processar logotipo da empresa.' });
+    }
+  });
+
   app.get('/api/empresas/:id/admin', (req: any, res) => {
     const { id } = req.params;
     const isSuperAdmin = Boolean(req.isSuperAdmin);
@@ -5753,6 +6141,23 @@ Se algum campo não for identificado no documento, retorne null para ele.`;
               criadoEm: new Date().toISOString(),
             };
             usuarios.push(usuarioEncontrado);
+            try {
+              await supabase.from('usuarios').upsert([
+                {
+                  id: usuarioEncontrado.id,
+                  empresa_id: usuarioEncontrado.empresaId || null,
+                  nome: usuarioEncontrado.nome,
+                  login: usuarioEncontrado.login,
+                  email: usuarioEncontrado.email || null,
+                  senha: '',
+                  perfil: usuarioEncontrado.perfil,
+                  cargo: usuarioEncontrado.cargo,
+                  ativo: usuarioEncontrado.ativo,
+                  permissoes: usuarioEncontrado.permissoes,
+                  criado_em: usuarioEncontrado.criadoEm,
+                },
+              ]);
+            } catch (_e) {}
           }
 
           const bloqueioMsg = validarStatusUsuarioEEmpresa(usuarioEncontrado);
@@ -5931,11 +6336,17 @@ Se algum campo não for identificado no documento, retorne null para ele.`;
   });
 
   // 3. Produtos e Estoque de Vasilhames
-  app.get('/api/produtos', async (req, res) => {
+  app.get('/api/produtos', async (req: any, res) => {
     const pList = await getFreshProdutos();
     const empId = getTargetEmpresaId(req);
     const resultado = empId ? pList.filter((p) => (p.empresaId || 'emp1') === empId) : pList;
-    res.json(resultado);
+    const podeVerCusto = req.isSuperAdmin || req.user?.perfil === 'ADMIN';
+    if (podeVerCusto) {
+      return res.json(resultado);
+    }
+    res.json(
+      resultado.map(({ precoCusto, custoMedio, ...rest }: any) => rest)
+    );
   });
 
   app.post('/api/produtos', requirePermission('acessarCadastros', 'ajustarEstoque'), async (req, res) => {
@@ -5953,10 +6364,25 @@ Se algum campo não for identificado no documento, retorne null para ele.`;
         ? dados.precoRecarga
         : Number(dados.preco) || 0;
 
+    const empProd = empresas.find((e) => e.id === empId);
+    const codigoInformado = normalizarCodigoProduto(dados.codigo);
+    if (!codigoInformado && empProd?.configuracoes?.gerarCodigoProdutoAutomatico === false) {
+      return res.status(400).json({ error: 'Código/SKU do produto é obrigatório conforme regra da empresa.' });
+    }
+    if (codigoInformado && codigoProdutoDuplicado(codigoInformado, empId)) {
+      return res.status(409).json({ error: 'Já existe um produto com este código.' });
+    }
+    let codigoGerado = codigoInformado;
+    if (!codigoGerado) {
+      do {
+        codigoGerado = `PROD-${Math.floor(1000 + Math.random() * 9000)}`;
+      } while (codigoProdutoDuplicado(codigoGerado, empId));
+    }
+
     const novoProduto: Produto = {
       id: dados.id || `p_${Date.now()}_${Math.random().toString(36).substring(2, 6)}`,
       empresaId: empId,
-      codigo: dados.codigo || `PROD-${Math.floor(1000 + Math.random() * 9000)}`,
+      codigo: codigoGerado,
       codigoBarras: dados.codigoBarras ? String(dados.codigoBarras).trim() : undefined,
       nome: dados.nome,
       marca: dados.marca || 'Genérica',
@@ -5970,15 +6396,23 @@ Se algum campo não for identificado no documento, retorne null para ele.`;
       precoBalcao: dados.precoBalcao != null && dados.precoBalcao !== '' ? Number(dados.precoBalcao) : undefined,
       precoAtacado: dados.precoAtacado != null && dados.precoAtacado !== '' ? Number(dados.precoAtacado) : undefined,
       qtdMinimaAtacado: dados.qtdMinimaAtacado != null && dados.qtdMinimaAtacado !== '' ? Number(dados.qtdMinimaAtacado) : undefined,
+      precosTabelas: dados.precosTabelas && typeof dados.precosTabelas === 'object' ? dados.precosTabelas : undefined,
       estoqueAtual: estoqueInicial,
       estoqueCheio: estoqueInicial,
       estoqueVazio: Number(dados.estoqueVazio) || 0,
       estoqueMinimo: Number(dados.estoqueMinimo) || 5,
+      imagemUrl: dados.imagemUrl ? String(dados.imagemUrl).trim() : undefined,
+      descricao: dados.descricao ? String(dados.descricao).trim() : undefined,
+      exibirNoCatalogo: dados.exibirNoCatalogo !== undefined ? Boolean(dados.exibirNoCatalogo) : (dados.tipoItem !== 'INSUMO_MATERIA_PRIMA'),
       permiteVendaCasco: dados.permiteVendaCasco ?? (dados.tipoVasilhame && dados.tipoVasilhame !== 'NENHUM'),
       maisUtilizado: Boolean(dados.maisUtilizado),
       ehCombo: Boolean(dados.ehCombo),
       itensCombo: Array.isArray(dados.itensCombo) ? dados.itensCombo : undefined,
       geraOpAutomatica: Boolean(dados.geraOpAutomatica),
+      rendimentoReceita: dados.rendimentoReceita != null && Number(dados.rendimentoReceita) > 0 ? Number(dados.rendimentoReceita) : 1,
+      loteMinimoProducao: dados.loteMinimoProducao != null && dados.loteMinimoProducao !== '' && Number(dados.loteMinimoProducao) > 0 ? Number(dados.loteMinimoProducao) : undefined,
+      roleIdProducaoPadrao: dados.roleIdProducaoPadrao ? String(dados.roleIdProducaoPadrao) : undefined,
+      instrucoesProducao: dados.instrucoesProducao ? String(dados.instrucoesProducao).trim() : undefined,
       vendasCount: Number(dados.vendasCount) || 0,
       atualizadoEm: new Date().toISOString(),
     };
@@ -6005,15 +6439,23 @@ Se algum campo não for identificado no documento, retorne null para ele.`;
           preco_balcao: novoProduto.precoBalcao ?? null,
           preco_atacado: novoProduto.precoAtacado ?? null,
           qtd_minima_atacado: novoProduto.qtdMinimaAtacado ?? null,
+          precos_tabelas: novoProduto.precosTabelas ?? {},
           estoque_cheio: novoProduto.estoqueCheio,
           estoque_atual: novoProduto.estoqueCheio,
           estoque_vazio: novoProduto.estoqueVazio,
           estoque_minimo: novoProduto.estoqueMinimo,
+          imagem_url: novoProduto.imagemUrl || null,
+          descricao: novoProduto.descricao || null,
+          exibir_no_catalogo: novoProduto.exibirNoCatalogo ?? true,
           permite_venda_casco: novoProduto.permiteVendaCasco ?? false,
           mais_utilizado: novoProduto.maisUtilizado ?? false,
           eh_combo: novoProduto.ehCombo ?? false,
           itens_combo: novoProduto.itensCombo ?? null,
           gera_op_automatica: novoProduto.geraOpAutomatica ?? false,
+          rendimento_receita: novoProduto.rendimentoReceita ?? 1,
+          lote_minimo_producao: novoProduto.loteMinimoProducao ?? null,
+          role_id_producao_padrao: novoProduto.roleIdProducaoPadrao || null,
+          instrucoes_producao: novoProduto.instrucoesProducao || null,
           ativo: true,
         };
         const { error: prodErr } = await supabase.from('produtos').upsert([rowProduto]);
@@ -6037,7 +6479,15 @@ Se algum campo não for identificado no documento, retorne null para ele.`;
     }
 
     if (dados.nome !== undefined) prod.nome = dados.nome;
-    if (dados.codigo !== undefined) prod.codigo = dados.codigo;
+    if (dados.codigo !== undefined) {
+      const codigoInformado = normalizarCodigoProduto(dados.codigo);
+      if (codigoInformado) {
+        if (codigoProdutoDuplicado(codigoInformado, prod.empresaId || empId || 'emp1', prod.id)) {
+          return res.status(409).json({ error: 'Já existe um produto com este código.' });
+        }
+        prod.codigo = codigoInformado;
+      }
+    }
     if (dados.codigoBarras !== undefined) prod.codigoBarras = dados.codigoBarras ? String(dados.codigoBarras).trim() : undefined;
     if (dados.marca !== undefined) prod.marca = dados.marca;
     if (dados.unidadeMedida !== undefined) prod.unidadeMedida = dados.unidadeMedida;
@@ -6056,6 +6506,12 @@ Se algum campo não for identificado no documento, retorne null para ele.`;
     if (dados.qtdMinimaAtacado !== undefined) {
       prod.qtdMinimaAtacado = dados.qtdMinimaAtacado === null || dados.qtdMinimaAtacado === '' ? undefined : Number(dados.qtdMinimaAtacado);
     }
+    if (dados.precosTabelas !== undefined) {
+      prod.precosTabelas =
+        dados.precosTabelas && typeof dados.precosTabelas === 'object'
+          ? { ...(prod.precosTabelas || {}), ...dados.precosTabelas }
+          : undefined;
+    }
     if (dados.estoqueCheio !== undefined) {
       prod.estoqueCheio = Math.max(0, Number(dados.estoqueCheio));
       prod.estoqueAtual = prod.estoqueCheio;
@@ -6065,11 +6521,26 @@ Se algum campo não for identificado no documento, retorne null para ele.`;
     }
     if (dados.estoqueVazio !== undefined) prod.estoqueVazio = Math.max(0, Number(dados.estoqueVazio));
     if (dados.estoqueMinimo !== undefined) prod.estoqueMinimo = Math.max(0, Number(dados.estoqueMinimo));
+    if (dados.imagemUrl !== undefined) prod.imagemUrl = dados.imagemUrl ? String(dados.imagemUrl).trim() : undefined;
+    if (dados.descricao !== undefined) prod.descricao = dados.descricao ? String(dados.descricao).trim() : undefined;
+    if (dados.exibirNoCatalogo !== undefined) prod.exibirNoCatalogo = Boolean(dados.exibirNoCatalogo);
     if (dados.permiteVendaCasco !== undefined) prod.permiteVendaCasco = Boolean(dados.permiteVendaCasco);
     if (dados.maisUtilizado !== undefined) prod.maisUtilizado = Boolean(dados.maisUtilizado);
     if (dados.ehCombo !== undefined) prod.ehCombo = Boolean(dados.ehCombo);
     if (dados.itensCombo !== undefined) prod.itensCombo = Array.isArray(dados.itensCombo) ? dados.itensCombo : undefined;
     if (dados.geraOpAutomatica !== undefined) prod.geraOpAutomatica = Boolean(dados.geraOpAutomatica);
+    if (dados.rendimentoReceita !== undefined) {
+      prod.rendimentoReceita = dados.rendimentoReceita != null && Number(dados.rendimentoReceita) > 0 ? Number(dados.rendimentoReceita) : 1;
+    }
+    if (dados.loteMinimoProducao !== undefined) {
+      prod.loteMinimoProducao = dados.loteMinimoProducao != null && dados.loteMinimoProducao !== '' && Number(dados.loteMinimoProducao) > 0 ? Number(dados.loteMinimoProducao) : undefined;
+    }
+    if (dados.roleIdProducaoPadrao !== undefined) {
+      prod.roleIdProducaoPadrao = dados.roleIdProducaoPadrao ? String(dados.roleIdProducaoPadrao) : undefined;
+    }
+    if (dados.instrucoesProducao !== undefined) {
+      prod.instrucoesProducao = dados.instrucoesProducao ? String(dados.instrucoesProducao).trim() : undefined;
+    }
     prod.atualizadoEm = new Date().toISOString();
 
     try {
@@ -6090,15 +6561,23 @@ Se algum campo não for identificado no documento, retorne null para ele.`;
           preco_balcao: prod.precoBalcao ?? null,
           preco_atacado: prod.precoAtacado ?? null,
           qtd_minima_atacado: prod.qtdMinimaAtacado ?? null,
+          precos_tabelas: prod.precosTabelas ?? {},
           estoque_cheio: prod.estoqueCheio,
           estoque_atual: prod.estoqueCheio,
           estoque_vazio: prod.estoqueVazio,
           estoque_minimo: prod.estoqueMinimo,
+          imagem_url: prod.imagemUrl || null,
+          descricao: prod.descricao || null,
+          exibir_no_catalogo: prod.exibirNoCatalogo ?? true,
           permite_venda_casco: prod.permiteVendaCasco ?? false,
           mais_utilizado: prod.maisUtilizado ?? false,
           eh_combo: prod.ehCombo ?? false,
           itens_combo: prod.itensCombo ?? null,
           gera_op_automatica: prod.geraOpAutomatica ?? false,
+          rendimento_receita: prod.rendimentoReceita ?? 1,
+          lote_minimo_producao: prod.loteMinimoProducao ?? null,
+          role_id_producao_padrao: prod.roleIdProducaoPadrao || null,
+          instrucoes_producao: prod.instrucoesProducao || null,
           atualizado_em: prod.atualizadoEm,
         }).eq('id', id);
         if (prodErr) console.warn('[Supabase Sync] Erro update produto:', prodErr.message);
@@ -6348,7 +6827,7 @@ Se algum campo não for identificado no documento, retorne null para ele.`;
   });
 
   // 3.1 Histórico & Ledger de Movimentações de Estoque e Vasilhames
-  app.get('/api/estoque/movimentacoes', requireModule('estoque'), (req, res) => {
+  app.get('/api/estoque/movimentacoes', requireModule('estoque'), requirePermission('ajustarEstoque', 'verDashboardGerencial'), (req, res) => {
     const empId = getTargetEmpresaId(req);
     const { produtoId, tipoVasilhame, tipoMovimentacao } = req.query as {
       produtoId?: string;
@@ -6457,16 +6936,27 @@ Se algum campo não for identificado no documento, retorne null para ele.`;
       (e) => e.produtoPaiId !== id || !belongsToTenant(e.empresaId, empId)
     );
 
-    const novosItens: ItemEstruturaProduto[] = itens.map((it: any, idx: number) => ({
-      id: it.id || `est_${id}_${Date.now()}_${idx}`,
-      empresaId: empId,
-      produtoPaiId: id,
-      insumoId: it.insumoId,
-      quantidadeNecessaria: Number(it.quantidadeNecessaria) || 1,
-      unidadeMedida: it.unidadeMedida || 'UN',
-      custoEstimado: Number(it.custoEstimado) || 0,
-      criadoEm: new Date().toISOString()
-    }));
+    const novosItens: ItemEstruturaProduto[] = itens.map((it: any, idx: number) => {
+      const rendLote = Math.max(0.0001, Number(it.rendimentoLote ?? prodPai.rendimentoReceita ?? 1) || 1);
+      const perdaPct = Math.max(0, Number(it.perdaPercentual ?? 0) || 0);
+      const bruta = it.quantidadeBrutaLote != null ? Number(it.quantidadeBrutaLote) : Number(it.quantidadeNecessaria) * rendLote;
+      const qtdUnit = it.quantidadeNecessaria != null && Number(it.quantidadeNecessaria) > 0
+        ? Number(it.quantidadeNecessaria)
+        : Number(((bruta / rendLote) * (1 + perdaPct / 100)).toFixed(4));
+      return {
+        id: it.id || `est_${id}_${Date.now()}_${idx}`,
+        empresaId: empId,
+        produtoPaiId: id,
+        insumoId: it.insumoId,
+        quantidadeNecessaria: qtdUnit || 1,
+        quantidadeBrutaLote: bruta,
+        rendimentoLote: rendLote,
+        perdaPercentual: perdaPct,
+        unidadeMedida: it.unidadeMedida || 'UN',
+        custoEstimado: Number(it.custoEstimado) || 0,
+        criadoEm: new Date().toISOString()
+      };
+    });
 
     produtosEstruturas.push(...novosItens);
 
@@ -6485,6 +6975,9 @@ Se algum campo não for identificado no documento, retorne null para ele.`;
             produto_pai_id: ni.produtoPaiId,
             insumo_id: ni.insumoId,
             quantidade_necessaria: ni.quantidadeNecessaria,
+            quantidade_bruta_lote: ni.quantidadeBrutaLote ?? null,
+            rendimento_lote: ni.rendimentoLote ?? 1,
+            perda_percentual: ni.perdaPercentual ?? 0,
             unidade_medida: ni.unidadeMedida,
             custo_estimado: ni.custoEstimado
           })));
@@ -6564,8 +7057,10 @@ Se algum campo não for identificado no documento, retorne null para ele.`;
         return res.status(400).json({ error: 'Só é possível gerar ordem de produção para produtos que possuem composição.' });
       }
 
-      const selectedRole = roleId ? roles.find((r) => r.id === roleId && r.empresaId === empId) : undefined;
+      const roleIdEfetivo = roleId || prod.roleIdProducaoPadrao || undefined;
+      const selectedRole = roleIdEfetivo ? roles.find((r) => r.id === roleIdEfetivo && r.empresaId === empId) : undefined;
       const holder = selectedRole ? getRoleHolderAtDate(selectedRole.id, new Date(), empId) : null;
+      const obsEfetiva = (observacoes && String(observacoes).trim()) || prod.instrucoesProducao || '';
 
       const numeroOp = await gerarProximoNumeroOp(empId);
       const opId = `op_${Date.now()}_${Math.random().toString(36).substring(2, 6)}`;
@@ -6584,7 +7079,7 @@ Se algum campo não for identificado no documento, retorne null para ele.`;
         produtoNome: prod.nome,
         quantidadePlanejada: qtdPlan,
         quantidadeProduzida: 0,
-        unidadeMedida: unidadeMedida || prod.unidadeMedida || 'UN',
+        unidadeMedida: prod.unidadeMedida || unidadeMedida || 'UN',
         dataPrevisaoEntrega: dataPrevisaoEntrega || undefined,
         status: 'PLANEJADA',
         tipoOrigem,
@@ -6596,7 +7091,7 @@ Se algum campo não for identificado no documento, retorne null para ele.`;
         responsavelId: holder?.userId || req.user?.id,
         responsavelNome: selectedRole ? `${selectedRole.name}${holder ? ` (${holder.userName})` : ''}` : responsavelNome,
         createdByUserId: req.user?.id,
-        observacoes: observacoes || '',
+        observacoes: obsEfetiva,
         criadoEm: new Date().toISOString()
       };
 
@@ -6677,11 +7172,16 @@ Se algum campo não for identificado no documento, retorne null para ele.`;
 
     if (!op) return res.status(404).json({ error: 'Ordem de Produção não encontrada' });
 
-    if (op.status === 'CONCLUIDA' && status === 'CONCLUIDA') {
-      return res.status(409).json({ error: 'Esta Ordem de Produção já foi concluída e não pode ser concluída novamente.' });
-    }
-    if (op.status === 'CANCELADA') {
-      return res.status(400).json({ error: 'Ordem de Produção cancelada não pode ter o status alterado.' });
+    const proximos = TRANSICOES_OP[op.status] || [];
+    if (!proximos.includes(status)) {
+      return res.status(400).json({
+        error:
+          op.status === 'CONCLUIDA'
+            ? 'Esta Ordem de Produção já foi concluída e não pode ser alterada.'
+            : op.status === 'CANCELADA'
+            ? 'Ordem de Produção cancelada não pode ter o status alterado.'
+            : `Não é possível passar de ${op.status} para ${status}.`,
+      });
     }
 
     op.status = status;
@@ -6696,27 +7196,37 @@ Se algum campo não for identificado no documento, retorne null para ele.`;
       const qtdFinal = Number(quantidadeProduzida) > 0 ? Number(quantidadeProduzida) : op.quantidadePlanejada;
       op.quantidadeProduzida = qtdFinal;
 
-      // 1. Dá baixa automática nos insumos apenas via registrarMovimentacaoEstoque (sem dupla subtração)
-      for (const ins of insumos) {
+      // 1. Dá baixa automática nos insumos apenas via registrarMovimentacaoEstoque (se habilitado na empresa)
+      const empOp = empresas.find((e) => e.id === op.empresaId);
+      if (empOp?.configuracoes?.baixarInsumosAoConcluirOp !== false) {
+        for (const ins of insumos) {
         if (!ins.baixado) {
           ins.baixado = true;
           ins.empresaId = ins.empresaId || op.empresaId;
           ins.quantidadeUtilizada = ins.quantidadeNecessaria;
           const insProd = produtos.find((p) => p.id === ins.insumoId && belongsToTenant(p.empresaId, op.empresaId));
           if (insProd) {
-            await registrarMovimentacaoEstoque({
-              produtoId: insProd.id,
-              empresaId: op.empresaId,
-              tipoMovimentacao: 'CONSUMO_PRODUCAO',
-              deltaCheio: -ins.quantidadeNecessaria,
-              deltaVazio: 0,
-              ordemProducaoId: op.id,
-              executedByUserId: op.executedByUserId,
-              motivo: `Consumo na OP ${op.numeroOp} (${op.produtoNome})`,
-              usuarioResponsavel: (req as any).user?.nome || 'Produção'
-            });
+            const qtdEstoque = quantidadeNaUnidadeEstoque(
+              ins.quantidadeNecessaria,
+              ins.unidadeMedida,
+              insProd.unidadeMedida
+            );
+            if (qtdEstoque > 0) {
+              await registrarMovimentacaoEstoque({
+                produtoId: insProd.id,
+                empresaId: op.empresaId,
+                tipoMovimentacao: 'CONSUMO_PRODUCAO',
+                deltaCheio: -qtdEstoque,
+                deltaVazio: 0,
+                ordemProducaoId: op.id,
+                executedByUserId: op.executedByUserId,
+                motivo: `Consumo na OP ${op.numeroOp} (${op.produtoNome}): ${ins.quantidadeNecessaria} ${ins.unidadeMedida}`,
+                usuarioResponsavel: (req as any).user?.nome || 'Produção'
+              });
+            }
           }
         }
+      }
       }
 
       // 2. Incrementa estoque do produto final acabado apenas via registrarMovimentacaoEstoque (sem dupla soma)
@@ -6773,21 +7283,31 @@ Se algum campo não for identificado no documento, retorne null para ele.`;
   app.delete('/api/producao/ordens/:id', requireModule('producao'), requirePermission('emitirPedidos', 'ajustarEstoque'), async (req, res) => {
     const { id } = req.params;
     const empId = getTargetEmpresaId(req);
-    const index = ordensProducao.findIndex((o) => o.id === id && (!empId || belongsToTenant(o.empresaId, empId)));
-    if (index === -1) return res.status(404).json({ error: 'Ordem de Produção não encontrada' });
+    const op = ordensProducao.find((o) => o.id === id && (!empId || belongsToTenant(o.empresaId, empId)));
+    if (!op) return res.status(404).json({ error: 'Ordem de Produção não encontrada' });
+    if (op.status === 'CONCLUIDA') {
+      return res.status(400).json({ error: 'Ordem concluída não pode ser cancelada: o estoque já foi movimentado.' });
+    }
+    if (op.status === 'CANCELADA') {
+      return res.status(400).json({ error: 'Esta ordem já está cancelada.' });
+    }
 
-    ordensProducao.splice(index, 1);
-    ordensProducaoInsumos = ordensProducaoInsumos.filter((ins) => ins.ordemProducaoId !== id);
+    op.status = 'CANCELADA';
+    op.observacoes = `${op.observacoes ? `${op.observacoes} | ` : ''}Cancelada manualmente.`.trim();
 
     try {
       const supabase = getSupabase();
       if (supabase) {
-        await supabase.from('ordens_producao_insumos').delete().eq('ordem_producao_id', id);
-        await supabase.from('ordens_producao').delete().eq('id', id);
+        await supabase.from('ordens_producao').update({
+          status: 'CANCELADA',
+          observacoes: op.observacoes,
+        }).eq('id', op.id);
       }
-    } catch (e: any) {}
+    } catch (e: any) {
+      console.warn('[Supabase OP Cancel] Erro:', e?.message || e);
+    }
 
-    res.json({ sucesso: true });
+    res.json({ sucesso: true, ordem: op });
   });
 
   // 3.5 Movimentação de Estoque Geral (Entrada/Saída/Perda/Ajuste)
@@ -6994,7 +7514,7 @@ Se algum campo não for identificado no documento, retorne null para ele.`;
     res.json(cliente);
   });
 
-  app.post('/api/clientes/:id/liquidar-fiado', requirePermission('realizarAcertoCaixa', 'emitirPedidos', 'acessarCadastros'), async (req, res) => {
+  app.post('/api/clientes/:id/liquidar-fiado', requirePermission('gerenciarContasReceber', 'realizarAcertoCaixa', 'emitirPedidos'), async (req, res) => {
     const { id } = req.params;
     const empId = getTargetEmpresaId(req);
     const cliente = clientes.find((c) => c.id === id);
@@ -7084,7 +7604,7 @@ Se algum campo não for identificado no documento, retorne null para ele.`;
     });
   });
 
-  app.get('/api/financeiro/recebimentos-fiado', requirePermission('verDashboardGerencial', 'realizarAcertoCaixa', 'emitirPedidos'), (req, res) => {
+  app.get('/api/financeiro/recebimentos-fiado', requirePermission('gerenciarContasReceber', 'verDashboardGerencial', 'realizarAcertoCaixa', 'emitirPedidos'), (req, res) => {
     const empId = getTargetEmpresaId(req);
     const lista = empId
       ? recebimentosFiado.filter((r) => (r.empresaId || 'emp1') === empId)
@@ -7649,169 +8169,7 @@ Se algum campo não for identificado no documento, retorne null para ele.`;
     res.json({ sucesso: true, veiculo: removido });
   });
 
-  app.get('/api/frota/abastecimentos', requireModule('frota_jornadas'), (req, res) => {
-    const empId = getTargetEmpresaId(req);
-    const lista = empId ? frotaAbastecimentos.filter((a) => (a.empresaId || 'emp1') === empId) : frotaAbastecimentos;
-    res.json(lista);
-  });
-
-  app.post('/api/frota/abastecimentos', requireModule('frota_jornadas'), requirePermission('acessarCadastros'), async (req, res) => {
-    const empId = getTargetEmpresaId(req) || 'emp1';
-    const { veiculoId, litros, valorTotal, kmOdometro, posto, entregadorNome, entregadorId } = req.body || {};
-    const veiculo = veiculos.find((v) => v.id === veiculoId);
-    if (!veiculo) return res.status(400).json({ error: 'Selecione um veículo válido.' });
-    if (!(Number(litros) > 0) || !(Number(kmOdometro) > 0)) {
-      return res.status(400).json({ error: 'Informe litros e odômetro válidos.' });
-    }
-
-    const anteriores = frotaAbastecimentos
-      .filter((a) => a.veiculoId === veiculo.id && a.kmOdometro < Number(kmOdometro))
-      .sort((a, b) => b.kmOdometro - a.kmOdometro);
-    const anterior = anteriores[0];
-    const kmRodados = anterior ? Number(kmOdometro) - anterior.kmOdometro : 0;
-    const consumoKml = anterior && Number(litros) > 0 && kmRodados > 0
-      ? Math.round((kmRodados / Number(litros)) * 100) / 100
-      : undefined;
-
-    const novo: FrotaAbastecimento = {
-      id: `ab_${Date.now()}`,
-      empresaId: empId,
-      veiculoId: veiculo.id,
-      veiculoPlaca: veiculo.placa,
-      entregadorId: entregadorId || undefined,
-      entregadorNome: entregadorNome || undefined,
-      litros: Number(litros),
-      valorTotal: Number(valorTotal) || 0,
-      kmOdometro: Number(kmOdometro),
-      consumoKml,
-      posto: posto || undefined,
-      dataAbastecimento: new Date().toISOString(),
-      criadoEm: new Date().toISOString(),
-    };
-    frotaAbastecimentos.unshift(novo);
-    if (Number(kmOdometro) > Number(veiculo.kmAtual || 0)) veiculo.kmAtual = Number(kmOdometro);
-
-    try {
-      const supabase = getSupabase();
-      if (supabase) {
-        await supabase.from('frota_abastecimentos').insert([{
-          id: novo.id,
-          empresa_id: novo.empresaId,
-          veiculo_id: novo.veiculoId,
-          veiculo_placa: novo.veiculoPlaca,
-          entregador_id: novo.entregadorId || null,
-          entregador_nome: novo.entregadorNome || null,
-          litros: novo.litros,
-          valor_total: novo.valorTotal,
-          km_odometro: novo.kmOdometro,
-          consumo_kml: novo.consumoKml ?? null,
-          posto: novo.posto || null,
-          data_abastecimento: novo.dataAbastecimento,
-          criado_em: novo.criadoEm,
-        }]);
-        await supabase.from('veiculos').update({ km_atual: veiculo.kmAtual }).eq('id', veiculo.id);
-      }
-    } catch (err: any) {
-      console.warn('[Supabase] Erro ao salvar abastecimento:', err?.message || err);
-    }
-
-    res.status(201).json(novo);
-  });
-
-  app.get('/api/frota/manutencoes', requireModule('frota_jornadas'), (req, res) => {
-    const empId = getTargetEmpresaId(req);
-    const lista = empId ? frotaManutencoes.filter((m) => (m.empresaId || 'emp1') === empId) : frotaManutencoes;
-    res.json(lista);
-  });
-
-  app.post('/api/frota/manutencoes', requireModule('frota_jornadas'), requirePermission('acessarCadastros'), async (req, res) => {
-    const empId = getTargetEmpresaId(req) || 'emp1';
-    const { veiculoId, tipo, descricao, oficina, valorTotal, kmOdometro, proximoKmRevisao, status } = req.body || {};
-    const veiculo = veiculos.find((v) => v.id === veiculoId);
-    if (!veiculo) return res.status(400).json({ error: 'Selecione um veículo válido.' });
-    if (!String(descricao || '').trim()) return res.status(400).json({ error: 'Informe a descrição da manutenção.' });
-
-    const novo: FrotaManutencao = {
-      id: `mt_${Date.now()}`,
-      empresaId: empId,
-      veiculoId: veiculo.id,
-      veiculoPlaca: veiculo.placa,
-      tipo: tipo === 'CORRETIVA' ? 'CORRETIVA' : 'PREVENTIVA',
-      descricao: String(descricao).trim(),
-      oficina: oficina || undefined,
-      valorTotal: Number(valorTotal) || 0,
-      kmOdometro: Number(kmOdometro) || 0,
-      proximoKmRevisao: proximoKmRevisao != null && proximoKmRevisao !== '' ? Number(proximoKmRevisao) : undefined,
-      status: status || 'CONCLUIDA',
-      dataManutencao: new Date().toISOString(),
-      criadoEm: new Date().toISOString(),
-    };
-    frotaManutencoes.unshift(novo);
-    if (novo.status === 'EM_ANDAMENTO') veiculo.status = 'MANUTENCAO';
-    if (novo.status === 'CONCLUIDA') {
-      veiculo.kmUltimaRevisao = novo.kmOdometro || veiculo.kmAtual;
-      if (veiculo.status === 'MANUTENCAO') veiculo.status = 'DISPONIVEL';
-    }
-    if (novo.kmOdometro > Number(veiculo.kmAtual || 0)) veiculo.kmAtual = novo.kmOdometro;
-
-    try {
-      const supabase = getSupabase();
-      if (supabase) {
-        await supabase.from('frota_manutencoes').insert([{
-          id: novo.id,
-          empresa_id: novo.empresaId,
-          veiculo_id: novo.veiculoId,
-          veiculo_placa: novo.veiculoPlaca,
-          tipo: novo.tipo,
-          descricao: novo.descricao,
-          oficina: novo.oficina || null,
-          valor_total: novo.valorTotal,
-          km_odometro: novo.kmOdometro,
-          proximo_km_revisao: novo.proximoKmRevisao ?? null,
-          status: novo.status,
-          data_manutencao: novo.dataManutencao,
-          criado_em: novo.criadoEm,
-        }]);
-        await supabase.from('veiculos').update(mapVeiculoToDb(veiculo)).eq('id', veiculo.id);
-      }
-    } catch (err: any) {
-      console.warn('[Supabase] Erro ao salvar manutenção:', err?.message || err);
-    }
-
-    res.status(201).json(novo);
-  });
-
-  app.put('/api/frota/manutencoes/:id', requireModule('frota_jornadas'), requirePermission('acessarCadastros'), async (req, res) => {
-    const { id } = req.params;
-    const empId = getTargetEmpresaId(req);
-    const manut = frotaManutencoes.find((m) => m.id === id);
-    if (!manut) return res.status(404).json({ error: 'Manutenção não encontrada.' });
-    if (empId && manut.empresaId && manut.empresaId !== empId) {
-      return res.status(403).json({ error: 'Acesso negado: manutenção de outra empresa.' });
-    }
-
-    const { status } = req.body || {};
-    if (status) manut.status = status;
-    const veiculo = veiculos.find((v) => v.id === manut.veiculoId);
-    if (veiculo && manut.status === 'EM_ANDAMENTO') veiculo.status = 'MANUTENCAO';
-    if (veiculo && manut.status === 'CONCLUIDA') {
-      veiculo.kmUltimaRevisao = manut.kmOdometro || veiculo.kmAtual;
-      if (veiculo.status === 'MANUTENCAO') veiculo.status = 'DISPONIVEL';
-    }
-
-    try {
-      const supabase = getSupabase();
-      if (supabase) {
-        await supabase.from('frota_manutencoes').update({ status: manut.status }).eq('id', id);
-        if (veiculo) await supabase.from('veiculos').update(mapVeiculoToDb(veiculo)).eq('id', veiculo.id);
-      }
-    } catch (err: any) {
-      console.warn('[Supabase] Erro ao atualizar manutenção:', err?.message || err);
-    }
-
-    res.json(manut);
-  });
-
+  // (Rotas de abastecimentos e manutenções registradas em logisticaFrotaRoutes.ts)
   // ==========================================
   // 5.2 CADASTRO DE COLABORADORES
   // ==========================================
@@ -7993,12 +8351,22 @@ Se algum campo não for identificado no documento, retorne null para ele.`;
     }
   }
 
-  app.get('/api/colaboradores', requireModule('frota_jornadas'), async (req, res) => {
+  app.get('/api/colaboradores', requireModule('frota_jornadas'), requirePermission('acessarCadastros', 'gerenciarUsuarios', 'despacharPedidos'), async (req: any, res) => {
     await getFreshColaboradores();
     const empId = getTargetEmpresaId(req);
     await sincronizarUsuariosParaColaboradores(empId);
     const lista = empId ? colaboradores.filter((c) => (c.empresaId || 'emp1') === empId) : colaboradores;
-    res.json(lista);
+    const podeVerPii =
+      req.isSuperAdmin ||
+      req.user?.perfil === 'ADMIN' ||
+      Boolean(req.effectivePermissions?.acessarCadastros) ||
+      Boolean(req.effectivePermissions?.gerenciarUsuarios);
+    if (podeVerPii) {
+      return res.json(lista);
+    }
+    res.json(
+      lista.map(({ cpf, rg, cnh, categoriaCnh, validadeCnh, endereco, bairro, ...rest }: any) => rest)
+    );
   });
 
   app.post('/api/colaboradores', requireModule('frota_jornadas'), requirePermission('acessarCadastros'), async (req, res) => {
@@ -8408,7 +8776,7 @@ Se algum campo não for identificado no documento, retorne null para ele.`;
     res.json(turnoAtivo || null);
   });
 
-  app.post('/api/turnos/abrir', requireModule('frota_jornadas'), requirePermission('realizarAcertoCaixa', 'despacharPedidos', 'acessarCadastros'), async (req, res) => {
+  app.post('/api/turnos/abrir', requireModule('frota_jornadas'), requirePermission('gerenciarJornadas', 'realizarAcertoCaixa', 'despacharPedidos', 'acessarCadastros'), async (req, res) => {
     const { entregadorId, veiculoId, trocoInicial, kmInicial, observacoes } = req.body;
     const empId = getTargetEmpresaId(req) || 'emp1';
 
@@ -8515,7 +8883,7 @@ Se algum campo não for identificado no documento, retorne null para ele.`;
     });
   });
 
-  app.post('/api/turnos/fechar', requireModule('frota_jornadas'), requirePermission('realizarAcertoCaixa', 'despacharPedidos', 'acessarCadastros'), async (req, res) => {
+  app.post('/api/turnos/fechar', requireModule('frota_jornadas'), requirePermission('gerenciarJornadas', 'realizarAcertoCaixa', 'despacharPedidos', 'acessarCadastros'), async (req, res) => {
     const { turnoId, entregadorId, kmFinal, totalDinheiroInformado, cascosP13Recolhidos, cascosP20LRecolhidos, observacoes } = req.body;
     const empId = getTargetEmpresaId(req) || 'emp1';
 
@@ -8531,6 +8899,24 @@ Se algum campo não for identificado no documento, retorne null para ele.`;
     }
     if (!belongsToTenant(turno.empresaId, empId)) {
       return res.status(403).json({ error: 'Acesso negado: este turno pertence a outra empresa.' });
+    }
+
+    const empTurno = empresas.find((e) => e.id === (turno!.empresaId || empId));
+    const permiteForcarEmRota =
+      empTurno?.configuracoes?.fechamentoTurnoComEmRota === 'PERMITIR_COM_CONFIRMACAO' &&
+      Boolean(req.body?.forcarFechamentoComEmRota);
+
+    const pedidosEmRotaTurno = pedidos.filter(
+      (p) =>
+        belongsToTenant(p.empresaId, turno!.empresaId || empId) &&
+        p.entregadorId === turno!.entregadorId &&
+        p.status === 'EM_ROTA'
+    );
+    if (pedidosEmRotaTurno.length > 0 && !permiteForcarEmRota) {
+      const codigos = pedidosEmRotaTurno.slice(0, 3).map((p) => p.codigo).join(', ');
+      return res.status(400).json({
+        error: `Não é possível encerrar o turno: o entregador ainda possui ${pedidosEmRotaTurno.length} pedido(s) EM ROTA (${codigos}). Dê baixa ou devolva ao Kanban antes de fechar.`,
+      });
     }
 
     const ent = entregadores.find((e) => e.id === turno.entregadorId);
@@ -8645,7 +9031,7 @@ Se algum campo não for identificado no documento, retorne null para ele.`;
   });
 
   // 5.3.1 Transferência e Assunção de Turno / Caixa / Rota Sem Conferência Prévia
-  app.post(['/api/turnos/transferir', '/api/turnos/assumir'], requireModule('frota_jornadas'), requirePermission('realizarAcertoCaixa', 'despacharPedidos', 'acessarCadastros'), async (req, res) => {
+  app.post(['/api/turnos/transferir', '/api/turnos/assumir'], requireModule('frota_jornadas'), requirePermission('gerenciarJornadas', 'realizarAcertoCaixa', 'despacharPedidos', 'acessarCadastros'), async (req, res) => {
     let { entregadorOrigemId, entregadorDestinoId, turnoId, motivo, observacoes } = req.body;
     const empId = getTargetEmpresaId(req);
 
@@ -9428,7 +9814,7 @@ Se algum campo não for identificado no documento, retorne null para ele.`;
     return role;
   }
 
-  app.get('/api/roles', async (req: any, res) => {
+  app.get('/api/roles', requirePermission('gerenciarUsuarios'), async (req: any, res) => {
     try {
     const empId = getTargetEmpresaId(req);
     await Promise.all([
@@ -9768,7 +10154,7 @@ Se algum campo não for identificado no documento, retorne null para ele.`;
     res.json({ sucesso: true, role });
   });
 
-  app.get('/api/roles/:id/assignments', async (req: any, res) => {
+  app.get('/api/roles/:id/assignments', requirePermission('gerenciarUsuarios'), async (req: any, res) => {
     const { id } = req.params;
     const empId = getTargetEmpresaId(req);
     await Promise.all([getFreshRoles(), getFreshUserRoleAssignments(), getFreshUsuarios()]);
@@ -9795,7 +10181,7 @@ Se algum campo não for identificado no documento, retorne null para ele.`;
     res.json({ role, timeline });
   });
 
-  app.get('/api/roles/:id/holder', async (req: any, res) => {
+  app.get('/api/roles/:id/holder', requirePermission('gerenciarUsuarios'), async (req: any, res) => {
     const { id } = req.params;
     const empId = getTargetEmpresaId(req);
     const targetDate = req.query.date ? String(req.query.date) : new Date().toISOString();
@@ -10141,13 +10527,27 @@ Se algum campo não for identificado no documento, retorne null para ele.`;
   });
 
   // 6. Pedidos
-  app.get('/api/pedidos', async (req, res) => {
+  app.get('/api/pedidos', async (req: any, res) => {
     const pList = await getFreshPedidos();
     const empId = getTargetEmpresaId(req);
     const status = req.query.status as string;
     const entregadorId = req.query.entregadorId as string;
 
     let resultado = empId ? pList.filter((p) => (p.empresaId || 'emp1') === empId) : [...pList];
+
+    const perms = req.effectivePermissions || {};
+    const isEntregadorPuro =
+      !req.isSuperAdmin &&
+      req.user?.perfil === 'ENTREGADOR' &&
+      !perms.emitirPedidos &&
+      !perms.editarPedidos &&
+      !perms.despacharPedidos &&
+      !perms.verDashboardGerencial;
+    if (isEntregadorPuro) {
+      const driverRef = req.user?.entregadorIdVinculado || req.user?.id;
+      resultado = resultado.filter((p) => p.entregadorId === driverRef);
+    }
+
     if (status) {
       resultado = resultado.filter((p) => p.status === status);
     }
@@ -10159,7 +10559,7 @@ Se algum campo não for identificado no documento, retorne null para ele.`;
   });
 
   // 6.1 Obter Detalhes de um Pedido Específico
-  app.get('/api/pedidos/:id', async (req, res) => {
+  app.get('/api/pedidos/:id', async (req: any, res) => {
     const { id } = req.params;
     const pList = await getFreshPedidos();
     const empId = getTargetEmpresaId(req);
@@ -10167,6 +10567,20 @@ Se algum campo não for identificado no documento, retorne null para ele.`;
     if (!pedido) return res.status(404).json({ error: 'Pedido não encontrado' });
     if (empId && pedido.empresaId && pedido.empresaId !== empId) {
       return res.status(403).json({ error: 'Acesso negado: este pedido pertence a outra empresa.' });
+    }
+    const perms = req.effectivePermissions || {};
+    const isEntregadorPuro =
+      !req.isSuperAdmin &&
+      req.user?.perfil === 'ENTREGADOR' &&
+      !perms.emitirPedidos &&
+      !perms.editarPedidos &&
+      !perms.despacharPedidos &&
+      !perms.verDashboardGerencial;
+    if (isEntregadorPuro) {
+      const driverRef = req.user?.entregadorIdVinculado || req.user?.id;
+      if (pedido.entregadorId !== driverRef) {
+        return res.status(403).json({ error: 'Acesso negado: este pedido não pertence à sua rota.' });
+      }
     }
     res.json(pedido);
   });
@@ -10263,6 +10677,7 @@ Se algum campo não for identificado no documento, retorne null para ele.`;
         return {
           id: item.id || `it_${Date.now()}_${idx}`,
           produtoId: item.produtoId,
+          codigoProduto: prod?.codigo || item.codigoProduto,
           nomeProduto: item.nomeProduto || prod?.nome || 'Item',
           categoria: item.categoria || prod?.categoria || 'OUTROS',
           tipoVasilhame: item.tipoVasilhame || prod?.tipoVasilhame || 'NENHUM',
@@ -10810,6 +11225,7 @@ Se algum campo não for identificado no documento, retorne null para ele.`;
         return {
           id: `it_${Date.now()}_${idx}`,
           produtoId: item.produtoId,
+          codigoProduto: prod?.codigo,
           nomeProduto: prod?.nome || 'Item',
           categoria: prod?.categoria || 'OUTROS',
           tipoVasilhame: prod?.tipoVasilhame || 'NENHUM',
@@ -10993,6 +11409,15 @@ Se algum campo não for identificado no documento, retorne null para ele.`;
         versao: 1,
       };
 
+      // Captura estoque antes da baixa do balcão para cálculo correto da OP automática
+      const estoqueAntesPorProduto = new Map<string, number>();
+      for (const it of itensProcessados) {
+        if (!estoqueAntesPorProduto.has(it.produtoId)) {
+          const pRef = produtos.find((p) => p.id === it.produtoId && belongsToTenant(p.empresaId, empId));
+          if (pRef) estoqueAntesPorProduto.set(it.produtoId, Number(pRef.estoqueCheio ?? pRef.estoqueAtual ?? 0));
+        }
+      }
+
       if (isRetiradaBalcao) {
         // Baixa estoque imediatamente no balcão (cheio sai, vazio entra quando for recarga de casco)
         for (const it of itensProcessados) {
@@ -11032,57 +11457,14 @@ Se algum campo não for identificado no documento, retorne null para ele.`;
       // Persiste total_pedidos, saldoDevedor, saldoCashback e vasilhames do cliente no Supabase
       await persistirFinanceiroCliente(cliente);
 
-      // Gera OP automática vinculada ao pedido quando produto.geraOpAutomatica === true
-      const opsCriadas: OrdemProducao[] = [];
-      for (const it of itensProcessados) {
-        const prodOp = produtos.find((p) => p.id === it.produtoId && belongsToTenant(p.empresaId, empId));
-        if (prodOp && prodOp.geraOpAutomatica) {
-          const receitas = produtosEstruturas.filter(
-            (e) => e.produtoPaiId === prodOp.id && belongsToTenant(e.empresaId, empId)
-          );
-          if (receitas.length === 0) continue;
-          const opId = `op_${Date.now()}_${Math.random().toString(36).substring(2, 6)}`;
-          const numeroOp = await gerarProximoNumeroOp(empId);
-          const qtdPlan = Number(it.quantidade) || 1;
-          const novaOp: OrdemProducao = {
-            id: opId,
-            empresaId: empId,
-            numeroOp,
-            pedidoId: novoPedido.id,
-            clienteId: cliente.id,
-            clienteNome: cliente.nome,
-            produtoId: prodOp.id,
-            produtoNome: prodOp.nome,
-            quantidadePlanejada: qtdPlan,
-            quantidadeProduzida: 0,
-            unidadeMedida: prodOp.unidadeMedida || 'UN',
-            dataPrevisaoEntrega: novoPedido.dataHoraEntregaAgendada || undefined,
-            status: 'PLANEJADA',
-            tipoOrigem: 'SOB_ENCOMENDA',
-            responsavelNome: 'Produção Automática (PDV)',
-            createdByUserId: novoPedido.emitidoPorId,
-            observacoes: `Gerada automaticamente pelo pedido ${novoPedido.codigo}`,
-            criadoEm: agoraIso,
-          };
-          const insumosOp: InsumoOrdemProducao[] = receitas.map((r, rIdx) => {
-            const insProd = produtos.find((p) => p.id === r.insumoId && belongsToTenant(p.empresaId, empId));
-            return {
-              id: `op_ins_${opId}_${rIdx}`,
-              empresaId: empId,
-              ordemProducaoId: opId,
-              insumoId: r.insumoId,
-              insumoNome: insProd ? insProd.nome : 'Ingrediente',
-              quantidadeNecessaria: Number((r.quantidadeNecessaria * qtdPlan).toFixed(4)),
-              quantidadeUtilizada: 0,
-              unidadeMedida: r.unidadeMedida,
-              baixado: false,
-            };
-          });
-          ordensProducao.unshift(novaOp);
-          ordensProducaoInsumos.push(...insumosOp);
-          opsCriadas.push(novaOp);
-        }
-      }
+      // Gera OP automática vinculada ao pedido conforme regras configuradas na empresa
+      const opsCriadas = await gerarOpsAutomaticasParaPedido({
+        pedido: novoPedido,
+        empId,
+        origemLabel: 'PDV',
+        estoqueAntesPorProduto,
+        persistirSupabase: false,
+      });
 
       pedidos.unshift(novoPedido);
       await registrarEventoPedido({
@@ -11396,6 +11778,7 @@ Se algum campo não for identificado no documento, retorne null para ele.`;
         return {
           id: item.id || `it_${Date.now()}_${idx}`,
           produtoId: item.produtoId,
+          codigoProduto: prod?.codigo || item.codigoProduto,
           nomeProduto: item.nomeProduto || prod?.nome || 'Item',
           categoria: item.categoria || prod?.categoria || 'OUTROS',
           tipoVasilhame: item.tipoVasilhame || prod?.tipoVasilhame || 'NENHUM',
@@ -12914,285 +13297,7 @@ Se algum campo não for identificado no documento, retorne null para ele.`;
     res.json(lista);
   });
 
-  async function persistirComodatoVasilhame(reg: ComodatoVasilhame) {
-    try {
-      const supabase = getSupabase();
-      if (!supabase) return;
-      await supabase.from('comodatos_vasilhames').upsert([
-        {
-          id: reg.id,
-          empresa_id: reg.empresaId,
-          cliente_id: reg.clienteId,
-          cliente_nome: reg.clienteNome,
-          tipo_registro: reg.tipoRegistro,
-          tipo_vasilhame: reg.tipoVasilhame,
-          produto_id: reg.produtoId || null,
-          quantidade_contratada: reg.quantidadeContratada,
-          quantidade_saldo: reg.quantidadeSaldo,
-          valor_caucao_ou_pago: reg.valorCaucaoOuPago,
-          status: reg.status,
-          observacoes: reg.observacoes || null,
-          criado_em: reg.criadoEm,
-          atualizado_em: reg.atualizadoEm,
-        },
-      ]);
-    } catch (e: any) {
-      console.warn('[comodatos] persistência ignorada:', e?.message || e);
-    }
-  }
-
-  app.get('/api/vasilhames/comodatos', requireModule('vasilhames'), (req, res) => {
-    const empId = getTargetEmpresaId(req);
-    const { clienteId, tipoRegistro, status } = req.query as {
-      clienteId?: string;
-      tipoRegistro?: string;
-      status?: string;
-    };
-    let lista = empId
-      ? comodatosVasilhames.filter((c) => belongsToTenant(c.empresaId, empId))
-      : [...comodatosVasilhames];
-    if (clienteId) lista = lista.filter((c) => c.clienteId === clienteId);
-    if (tipoRegistro) lista = lista.filter((c) => c.tipoRegistro === tipoRegistro);
-    if (status) lista = lista.filter((c) => c.status === status);
-    lista.sort((a, b) => Date.parse(b.atualizadoEm) - Date.parse(a.atualizadoEm));
-    res.json(lista);
-  });
-
-  app.post('/api/vasilhames/comodatos', requireModule('vasilhames'), async (req: any, res) => {
-    const empId = getTargetEmpresaId(req) || 'emp1';
-    const cliente = clientes.find((c) => c.id === req.body?.clienteId && belongsToTenant(c.empresaId, empId));
-    if (!cliente) return res.status(404).json({ error: 'Cliente não encontrado.' });
-
-    const tipoRegistro: ComodatoVasilhame['tipoRegistro'] =
-      req.body?.tipoRegistro === 'VALE_GAS_PRE_PAGO' ? 'VALE_GAS_PRE_PAGO' : 'COMODATO';
-    const tipoVasilhame = (req.body?.tipoVasilhame || 'P13') as ComodatoVasilhame['tipoVasilhame'];
-    const quantidadeContratada = Math.floor(Number(req.body?.quantidadeContratada ?? 0));
-    if (!Number.isFinite(quantidadeContratada) || quantidadeContratada <= 0) {
-      return res.status(400).json({ error: 'Quantidade contratada deve ser maior que zero.' });
-    }
-
-    const agora = new Date().toISOString();
-    const novo: ComodatoVasilhame = {
-      id: `com_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
-      empresaId: empId,
-      clienteId: cliente.id,
-      clienteNome: cliente.nome,
-      tipoRegistro,
-      tipoVasilhame,
-      produtoId: req.body?.produtoId || undefined,
-      quantidadeContratada,
-      quantidadeSaldo: quantidadeContratada,
-      valorCaucaoOuPago: Math.max(0, Number(req.body?.valorCaucaoOuPago ?? 0)),
-      status: 'ATIVO',
-      observacoes: req.body?.observacoes ? String(req.body.observacoes).trim() : undefined,
-      criadoEm: agora,
-      atualizadoEm: agora,
-    };
-
-    if (tipoRegistro === 'COMODATO' && req.body?.movimentarEstoqueBase) {
-      const prodAlvo =
-        (novo.produtoId && produtos.find((p) => p.id === novo.produtoId && belongsToTenant(p.empresaId, empId))) ||
-        produtos.find((p) => p.tipoVasilhame === tipoVasilhame && belongsToTenant(p.empresaId, empId));
-      if (prodAlvo) {
-        await registrarMovimentacaoEstoque({
-          produtoId: prodAlvo.id,
-          empresaId: empId,
-          tipoMovimentacao: 'AJUSTE_MANUAL',
-          deltaCheio: 0,
-          deltaVazio: -quantidadeContratada,
-          usuarioResponsavel: req.user?.nome || 'Comodato',
-          motivo: `Saída de ${quantidadeContratada}x ${tipoVasilhame} em comodato para ${cliente.nome}`,
-        });
-      }
-      const chave = tipoVasilhame === 'P13' || tipoVasilhame === 'P20L' || tipoVasilhame === 'P45' ? tipoVasilhame : null;
-      if (chave) {
-        cliente.vasilhamesComCliente = {
-          P13: cliente.vasilhamesComCliente?.P13 || 0,
-          P20L: cliente.vasilhamesComCliente?.P20L || 0,
-          P45: cliente.vasilhamesComCliente?.P45 || 0,
-          [chave]: (cliente.vasilhamesComCliente?.[chave] || 0) + quantidadeContratada,
-        };
-      }
-    }
-
-    comodatosVasilhames.unshift(novo);
-    await persistirComodatoVasilhame(novo);
-    res.status(201).json(novo);
-  });
-
-  app.put('/api/vasilhames/comodatos/:id', requireModule('vasilhames'), async (req: any, res) => {
-    const empId = getTargetEmpresaId(req) || 'emp1';
-    const comodato = comodatosVasilhames.find((c) => c.id === req.params.id && belongsToTenant(c.empresaId, empId));
-    if (!comodato) return res.status(404).json({ error: 'Registro de comodato/vale não encontrado.' });
-
-    const baixarQtd = Number(req.body?.baixarQuantidade ?? 0);
-    if (Number.isFinite(baixarQtd) && baixarQtd > 0) {
-      if (comodato.status === 'ENCERRADO' || comodato.quantidadeSaldo <= 0) {
-        return res.status(400).json({ error: 'Este contrato/vale já está encerrado ou sem saldo.' });
-      }
-      if (baixarQtd > comodato.quantidadeSaldo) {
-        return res.status(400).json({ error: `Saldo insuficiente (${comodato.quantidadeSaldo} restante(s)).` });
-      }
-      comodato.quantidadeSaldo = Math.max(0, comodato.quantidadeSaldo - Math.floor(baixarQtd));
-      if (comodato.quantidadeSaldo === 0) comodato.status = 'ENCERRADO';
-    }
-
-    comodato.atualizadoEm = new Date().toISOString();
-    await persistirComodatoVasilhame(comodato);
-    res.json(comodato);
-  });
-
-  async function persistirCupomDesconto(reg: CupomDesconto) {
-    try {
-      const supabase = getSupabase();
-      if (!supabase) return;
-      await supabase.from('cupons_desconto').upsert([
-        {
-          id: reg.id,
-          empresa_id: reg.empresaId,
-          codigo: reg.codigo,
-          tipo: reg.tipo,
-          valor: reg.valor,
-          pedido_minimo: reg.pedidoMinimo,
-          limite_usos: reg.limiteUsos,
-          usos_atuais: reg.usosAtuais,
-          valido_ate: reg.validoAte || null,
-          ativo: reg.ativo,
-          criado_em: reg.criadoEm,
-        },
-      ]);
-    } catch (e: any) {
-      console.warn('[cupons] persistência ignorada:', e?.message || e);
-    }
-  }
-
-  app.get('/api/cupons', (req, res) => {
-    const empId = getTargetEmpresaId(req);
-    const lista = cuponsDesconto
-      .filter((c) => belongsToTenant(c.empresaId, empId))
-      .sort((a, b) => String(b.criadoEm).localeCompare(String(a.criadoEm)));
-    res.json(lista);
-  });
-
-  app.post('/api/cupons', requirePermission('acessarCadastros'), async (req: any, res) => {
-    const empId = getTargetEmpresaId(req) || 'emp1';
-    const codigo = String(req.body?.codigo || '').trim().toUpperCase().replace(/\s+/g, '');
-    const tipo: CupomDesconto['tipo'] = req.body?.tipo === 'VALOR_FIXO' ? 'VALOR_FIXO' : 'PERCENTUAL';
-    const valor = Number(req.body?.valor || 0);
-    const pedidoMinimo = Math.max(0, Number(req.body?.pedidoMinimo || 0));
-    const limiteUsosRaw = req.body?.limiteUsos;
-    const limiteUsos =
-      limiteUsosRaw != null && limiteUsosRaw !== '' && Number(limiteUsosRaw) > 0
-        ? Math.floor(Number(limiteUsosRaw))
-        : null;
-    const validoAte = req.body?.validoAte ? String(req.body.validoAte).trim() : null;
-    const ativo = req.body?.ativo !== false;
-
-    if (!codigo) return res.status(400).json({ error: 'Código do cupom é obrigatório.' });
-    if (!Number.isFinite(valor) || valor <= 0) {
-      return res.status(400).json({ error: 'Valor do desconto deve ser maior que zero.' });
-    }
-    if (tipo === 'PERCENTUAL' && valor > 100) {
-      return res.status(400).json({ error: 'Desconto percentual não pode exceder 100%.' });
-    }
-    const duplicado = cuponsDesconto.find(
-      (c) => belongsToTenant(c.empresaId, empId) && c.codigo.toUpperCase() === codigo
-    );
-    if (duplicado) return res.status(400).json({ error: `Já existe um cupom com o código "${codigo}".` });
-
-    const novo: CupomDesconto = {
-      id: `cup_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
-      empresaId: empId,
-      codigo,
-      tipo,
-      valor,
-      pedidoMinimo,
-      limiteUsos,
-      usosAtuais: 0,
-      validoAte,
-      ativo,
-      criadoEm: new Date().toISOString(),
-    };
-    cuponsDesconto.unshift(novo);
-    await persistirCupomDesconto(novo);
-    res.status(201).json(novo);
-  });
-
-  app.put('/api/cupons/:id', requirePermission('acessarCadastros'), async (req: any, res) => {
-    const empId = getTargetEmpresaId(req) || 'emp1';
-    const cupom = cuponsDesconto.find((c) => c.id === req.params.id && belongsToTenant(c.empresaId, empId));
-    if (!cupom) return res.status(404).json({ error: 'Cupom não encontrado.' });
-
-    if (req.body?.codigo !== undefined) {
-      const novoCod = String(req.body.codigo).trim().toUpperCase().replace(/\s+/g, '');
-      if (!novoCod) return res.status(400).json({ error: 'Código inválido.' });
-      const conflito = cuponsDesconto.find(
-        (c) => c.id !== cupom.id && belongsToTenant(c.empresaId, empId) && c.codigo.toUpperCase() === novoCod
-      );
-      if (conflito) return res.status(400).json({ error: `Código "${novoCod}" já está em uso.` });
-      cupom.codigo = novoCod;
-    }
-    if (req.body?.tipo !== undefined) cupom.tipo = req.body.tipo === 'VALOR_FIXO' ? 'VALOR_FIXO' : 'PERCENTUAL';
-    if (req.body?.valor !== undefined) {
-      const v = Number(req.body.valor);
-      if (!Number.isFinite(v) || v <= 0) return res.status(400).json({ error: 'Valor inválido.' });
-      cupom.valor = cupom.tipo === 'PERCENTUAL' ? Math.min(100, v) : v;
-    }
-    if (req.body?.pedidoMinimo !== undefined) cupom.pedidoMinimo = Math.max(0, Number(req.body.pedidoMinimo) || 0);
-    if (req.body?.limiteUsos !== undefined) {
-      const l = req.body.limiteUsos;
-      cupom.limiteUsos = l != null && l !== '' && Number(l) > 0 ? Math.floor(Number(l)) : null;
-    }
-    if (req.body?.validoAte !== undefined) cupom.validoAte = req.body.validoAte ? String(req.body.validoAte).trim() : null;
-    if (req.body?.ativo !== undefined) cupom.ativo = Boolean(req.body.ativo);
-
-    await persistirCupomDesconto(cupom);
-    res.json(cupom);
-  });
-
-  app.delete('/api/cupons/:id', requirePermission('acessarCadastros'), async (req: any, res) => {
-    const empId = getTargetEmpresaId(req);
-    const idx = cuponsDesconto.findIndex((c) => c.id === req.params.id && belongsToTenant(c.empresaId, empId));
-    if (idx === -1) return res.status(404).json({ error: 'Cupom não encontrado.' });
-    const [removido] = cuponsDesconto.splice(idx, 1);
-    try {
-      const supabase = getSupabase();
-      if (supabase) await supabase.from('cupons_desconto').delete().eq('id', removido.id);
-    } catch (e: any) {
-      console.warn('[cupons] exclusão remota ignorada:', e?.message || e);
-    }
-    res.json({ sucesso: true });
-  });
-
-  app.post('/api/cupons/validar', (req, res) => {
-    const empId = getTargetEmpresaId(req) || 'emp1';
-    const codigo = String(req.body?.codigo || '').trim().toUpperCase();
-    const subtotal = Math.max(0, Number(req.body?.subtotal) || 0);
-    if (!codigo) return res.status(400).json({ valido: false, desconto: 0, error: 'Informe o código do cupom.' });
-    const cupom = cuponsDesconto.find((c) => belongsToTenant(c.empresaId, empId) && c.codigo.toUpperCase() === codigo);
-    if (!cupom) return res.status(400).json({ valido: false, desconto: 0, error: 'Cupom não encontrado.' });
-    if (!cupom.ativo) return res.status(400).json({ valido: false, desconto: 0, error: 'Este cupom está inativo.' });
-    if (cupom.validoAte) {
-      const limiteMs = Date.parse(cupom.validoAte.length === 10 ? `${cupom.validoAte}T23:59:59.999Z` : cupom.validoAte);
-      if (Number.isFinite(limiteMs) && Date.now() > limiteMs) {
-        return res.status(400).json({ valido: false, desconto: 0, error: 'Cupom expirado.' });
-      }
-    }
-    if (cupom.limiteUsos != null && cupom.limiteUsos > 0 && cupom.usosAtuais >= cupom.limiteUsos) {
-      return res.status(400).json({ valido: false, desconto: 0, error: 'Limite de usos deste cupom foi atingido.' });
-    }
-    if (cupom.pedidoMinimo > 0 && subtotal < cupom.pedidoMinimo - 0.009) {
-      return res.status(400).json({
-        valido: false,
-        desconto: 0,
-        error: `Pedido mínimo de R$ ${cupom.pedidoMinimo.toFixed(2)} para este cupom.`,
-      });
-    }
-    const descontoBruto = cupom.tipo === 'PERCENTUAL' ? (subtotal * cupom.valor) / 100 : cupom.valor;
-    const desconto = Number(Math.min(subtotal, Math.max(0, descontoBruto)).toFixed(2));
-    res.json({ valido: true, cupom, desconto });
-  });
-
+  // (Rotas de comodatos e cupons registradas em estoqueFinRoutes.ts e pdvCatalogoRoutes.ts)
   // 12. Balanço Geral de Vasilhames (Cheios, Vazios, Em Trânsito, Pendentes c/ Clientes)
   app.get('/api/vasilhames/balanco', requireModule('vasilhames'), (req, res) => {
     const empId = getTargetEmpresaId(req);
@@ -13296,10 +13401,12 @@ Se algum campo não for identificado no documento, retorne null para ele.`;
     requirePermission,
     requireSuperAdmin,
     gerarTokenJwt,
+    verificarTokenJwt,
     hashSenha,
     verificarSenha,
     gerarProximoCodigoPedido,
     gerarProximoNumeroOp,
+    gerarOpsAutomaticasParaPedido,
     registrarMovimentacaoEstoque,
     registrarEventoPedido,
     registrarAuditLog,

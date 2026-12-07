@@ -23,9 +23,17 @@ import {
   Ticket,
   Trash2,
   Truck,
+  X,
+  Star,
+  User,
+  LogIn,
+  LogOut,
+  History,
+  Repeat,
 } from 'lucide-react';
 import type { CategoriaProduto, FormaPagamento, Pedido, PromocaoComercial, TipoEntrega, TipoVendaItem, TipoVasilhame } from '../types';
 import { formatarMoeda } from '../lib/thermalPrinter';
+import { rotuloProduto } from '../lib/produto';
 import { aplicarPromocao, dataNoFuso, fusoDaEmpresa, quantidadesTotaisPorProduto } from '../lib/operacaoRegras';
 import { gerarUrlQrCodePix } from '../lib/pixPayload';
 import { consultarCep, formatarCep, formatarTelefone, isCepValido } from '../services/consultaApi';
@@ -48,6 +56,7 @@ interface ProdutoPublico {
   precoCompleto: number;
   permiteVendaCasco: boolean;
   imagemUrl?: string;
+  descricao?: string;
   maisUtilizado?: boolean;
   estoqueDisponivel?: number;
   ehCombo?: boolean;
@@ -112,6 +121,31 @@ export const CatalogoPublicoLoja: React.FC<Props> = ({ slug: slugProp, onAbrirRa
   const [categoria, setCategoria] = useState<string>('TODOS');
   const [carrinho, setCarrinho] = useState<ItemCarrinhoPublico[]>([]);
   const [etapa, setEtapa] = useState<'CATALOGO' | 'CHECKOUT' | 'SUCESSO'>('CATALOGO');
+  const [produtoDetalhe, setProdutoDetalhe] = useState<ProdutoPublico | null>(null);
+
+  // Sessão do Cliente na Loja
+  const [clienteToken, setClienteToken] = useState<string>(() => {
+    try {
+      return localStorage.getItem(`loja_cliente_token_${slug}`) || '';
+    } catch {
+      return '';
+    }
+  });
+  const [clienteConta, setClienteConta] = useState<any | null>(null);
+  const [pedidosCliente, setPedidosCliente] = useState<any[]>([]);
+  const [usarCashbackCheckout, setUsarCashbackCheckout] = useState(false);
+  const [modalAuthAberto, setModalAuthAberto] = useState(false);
+  const [abaAuth, setAbaAuth] = useState<'LOGIN' | 'CADASTRO'>('LOGIN');
+  const [authNome, setAuthNome] = useState('');
+  const [authTelefone, setAuthTelefone] = useState('');
+  const [authEmail, setAuthEmail] = useState('');
+  const [authSenha, setAuthSenha] = useState('');
+  const [authErro, setAuthErro] = useState<string | null>(null);
+  const [authCarregando, setAuthCarregando] = useState(false);
+  const [modalMinhaContaAberto, setModalMinhaContaAberto] = useState(false);
+  const [abaConta, setAbaConta] = useState<'PEDIDOS' | 'DADOS'>('PEDIDOS');
+  const [salvandoDadosConta, setSalvandoDadosConta] = useState(false);
+  const [msgDadosConta, setMsgDadosConta] = useState<string | null>(null);
 
   // Checkout
   const [nome, setNome] = useState('');
@@ -224,8 +258,169 @@ export const CatalogoPublicoLoja: React.FC<Props> = ({ slug: slugProp, onAbrirRa
     return Math.min(subtotal, Math.max(0, Number(cupomAplicado.desconto || cupomAplicado.valor || 0)));
   }, [cupomAplicado, subtotal]);
 
-  const total = Math.max(0, Number((subtotal + taxaEntrega - descontoCupom).toFixed(2)));
+  const descontoCashback = useMemo(() => {
+    if (!clienteConta || !usarCashbackCheckout) return 0;
+    const saldo = Number(clienteConta.saldoCashback || 0);
+    if (saldo <= 0) return 0;
+    return Number(Math.min(saldo, Math.max(0, subtotal - descontoCupom)).toFixed(2));
+  }, [clienteConta, usarCashbackCheckout, subtotal, descontoCupom]);
+
+  const total = Math.max(0, Number((subtotal + taxaEntrega - descontoCupom - descontoCashback).toFixed(2)));
   const totalItens = carrinho.reduce((acc, it) => acc + it.quantidade, 0);
+
+  const preencherCheckoutComCliente = (cli: any) => {
+    if (!cli) return;
+    if (cli.nome) setNome(cli.nome);
+    if (cli.telefone) setTelefone(cli.telefone);
+    if (cli.cep) setCep(cli.cep);
+    if (cli.endereco) setEndereco(cli.endereco);
+    if (cli.numero) setNumero(cli.numero);
+    if (cli.complemento !== undefined) setComplemento(cli.complemento || '');
+    if (cli.bairroId) setBairroId(cli.bairroId);
+    if (cli.referencia !== undefined) setReferencia(cli.referencia || '');
+  };
+
+  const carregarMinhaConta = async (tokenOverride?: string) => {
+    const tk = tokenOverride ?? clienteToken;
+    if (!tk || !slug) return;
+    try {
+      const res = await fetch(`/api/public/loja/${encodeURIComponent(slug)}/minha-conta`, {
+        headers: { Authorization: `Bearer ${tk}` },
+      });
+      if (!res.ok) {
+        if (res.status === 401) {
+          setClienteToken('');
+          setClienteConta(null);
+          setPedidosCliente([]);
+          try { localStorage.removeItem(`loja_cliente_token_${slug}`); } catch {}
+        }
+        return;
+      }
+      const data = await res.json();
+      if (data.cliente) {
+        setClienteConta(data.cliente);
+        preencherCheckoutComCliente(data.cliente);
+      }
+      if (Array.isArray(data.pedidos)) {
+        setPedidosCliente(data.pedidos);
+      }
+    } catch {}
+  };
+
+  useEffect(() => {
+    if (clienteToken) {
+      carregarMinhaConta(clienteToken);
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [slug, clienteToken]);
+
+  const handleAuthSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setAuthErro(null);
+    setAuthCarregando(true);
+    try {
+      const endpoint = abaAuth === 'LOGIN' ? 'auth/login' : 'auth/cadastro';
+      const payload =
+        abaAuth === 'LOGIN'
+          ? { telefone: authTelefone, senha: authSenha }
+          : {
+              nome: authNome,
+              telefone: authTelefone,
+              email: authEmail || undefined,
+              senha: authSenha,
+              cep: cep || undefined,
+              endereco: endereco || undefined,
+              numero: numero || undefined,
+              complemento: complemento || undefined,
+              bairroId: bairroId || undefined,
+              referencia: referencia || undefined,
+            };
+      const res = await fetch(`/api/public/loja/${encodeURIComponent(slug)}/${endpoint}`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) throw new Error(data.error || 'Não foi possível autenticar.');
+      setClienteToken(data.token);
+      setClienteConta(data.cliente);
+      preencherCheckoutComCliente(data.cliente);
+      try {
+        localStorage.setItem(`loja_cliente_token_${slug}`, data.token);
+      } catch {}
+      setModalAuthAberto(false);
+      setAuthSenha('');
+      await carregarMinhaConta(data.token);
+    } catch (err: any) {
+      setAuthErro(err?.message || 'Erro ao autenticar.');
+    } finally {
+      setAuthCarregando(false);
+    }
+  };
+
+  const handleLogoutCliente = () => {
+    setClienteToken('');
+    setClienteConta(null);
+    setPedidosCliente([]);
+    setUsarCashbackCheckout(false);
+    setModalMinhaContaAberto(false);
+    try {
+      localStorage.removeItem(`loja_cliente_token_${slug}`);
+    } catch {}
+  };
+
+  const handleSalvarDadosConta = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!clienteToken) return;
+    setSalvandoDadosConta(true);
+    setMsgDadosConta(null);
+    try {
+      const res = await fetch(`/api/public/loja/${encodeURIComponent(slug)}/minha-conta`, {
+        method: 'PUT',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${clienteToken}`,
+        },
+        body: JSON.stringify({
+          nome,
+          email: clienteConta?.email || '',
+          cep,
+          endereco,
+          numero,
+          complemento,
+          bairroId,
+          referencia,
+        }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) throw new Error(data.error || 'Erro ao salvar.');
+      setClienteConta(data.cliente);
+      setMsgDadosConta('Dados e endereço atualizados!');
+    } catch (err: any) {
+      setMsgDadosConta(err?.message || 'Erro ao salvar.');
+    } finally {
+      setSalvandoDadosConta(false);
+    }
+  };
+
+  const handlePedirNovamente = (ped: any) => {
+    const novos: ItemCarrinhoPublico[] = [];
+    for (const it of ped.itens || []) {
+      const p = produtos.find((x) => x.id === it.produtoId);
+      if (p) {
+        novos.push({
+          produto: p,
+          tipoVenda: it.tipoVenda || 'RECARGA',
+          quantidade: Number(it.quantidade) || 1,
+        });
+      }
+    }
+    if (novos.length > 0) {
+      setCarrinho(novos);
+      setModalMinhaContaAberto(false);
+      setEtapa('CATALOGO');
+    }
+  };
 
   const categoriasDisponiveis = useMemo(() => {
     const cats = Array.from(new Set(produtos.map((p) => p.categoria)));
@@ -337,7 +532,10 @@ export const CatalogoPublicoLoja: React.FC<Props> = ({ slug: slugProp, onAbrirRa
 
       const res = await fetch(`/api/public/loja/${encodeURIComponent(slug)}/pedidos`, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: {
+          'Content-Type': 'application/json',
+          ...(clienteToken ? { Authorization: `Bearer ${clienteToken}` } : {}),
+        },
         body: JSON.stringify({
           nome: nome.trim(),
           telefone: telefone.trim(),
@@ -354,6 +552,7 @@ export const CatalogoPublicoLoja: React.FC<Props> = ({ slug: slugProp, onAbrirRa
           trocoPara: formaPagamento === 'DINHEIRO' && trocoPara ? Number(trocoPara) : undefined,
           observacoes: observacoes.trim() || undefined,
           cupomCodigo: cupomAplicado?.codigo || undefined,
+          usarCashback: usarCashbackCheckout,
           itens: carrinho.map((it) => ({
             produtoId: it.produto.id,
             tipoVenda: it.tipoVenda,
@@ -368,7 +567,9 @@ export const CatalogoPublicoLoja: React.FC<Props> = ({ slug: slugProp, onAbrirRa
       setResultadoPedido(data);
       setCarrinho([]);
       setCupomAplicado(null);
+      setUsarCashbackCheckout(false);
       setEtapa('SUCESSO');
+      if (clienteToken) carregarMinhaConta();
     } catch (err: any) {
       setErroEnvio(err?.message || 'Erro ao enviar pedido.');
     } finally {
@@ -430,17 +631,61 @@ export const CatalogoPublicoLoja: React.FC<Props> = ({ slug: slugProp, onAbrirRa
             </div>
           </div>
 
-          {empresa.telefone && (
-            <a
-              href={gerarLinkWhatsApp(empresa.telefone, `Olá ${empresa.nomeFantasia}! Vim pelo catálogo online.`)}
-              target="_blank"
-              rel="noreferrer"
-              className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-emerald-500 hover:bg-emerald-600 text-white text-xs font-black shadow-xs"
-            >
-              <MessageCircle className="w-4 h-4" />
-              <span>Falar no WhatsApp</span>
-            </a>
-          )}
+          <div className="flex flex-wrap items-center gap-2">
+            {clienteConta ? (
+              <>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setAbaConta('PEDIDOS');
+                    setModalMinhaContaAberto(true);
+                    carregarMinhaConta();
+                  }}
+                  className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-white/15 hover:bg-white/25 text-white text-xs font-black cursor-pointer"
+                >
+                  <User className="w-3.5 h-3.5" />
+                  <span>{String(clienteConta.nome || '').split(' ')[0]}</span>
+                  {Number(clienteConta.saldoCashback || 0) > 0 && (
+                    <span className="px-1.5 py-0.2 rounded bg-amber-400 text-slate-950 text-[10px]">
+                      {formatarMoeda(clienteConta.saldoCashback)}
+                    </span>
+                  )}
+                </button>
+                <button
+                  type="button"
+                  onClick={handleLogoutCliente}
+                  title="Sair da conta"
+                  className="p-1.5 rounded-xl bg-white/10 hover:bg-white/20 text-white cursor-pointer"
+                >
+                  <LogOut className="w-4 h-4" />
+                </button>
+              </>
+            ) : (
+              <button
+                type="button"
+                onClick={() => {
+                  setAuthErro(null);
+                  setModalAuthAberto(true);
+                }}
+                className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-white text-slate-900 hover:bg-slate-100 text-xs font-black shadow-xs cursor-pointer"
+              >
+                <LogIn className="w-3.5 h-3.5" />
+                <span>Entrar / Criar Conta</span>
+              </button>
+            )}
+
+            {empresa.telefone && (
+              <a
+                href={gerarLinkWhatsApp(empresa.telefone, `Olá ${empresa.nomeFantasia}! Vim pelo catálogo online.`)}
+                target="_blank"
+                rel="noreferrer"
+                className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-emerald-500 hover:bg-emerald-600 text-white text-xs font-black shadow-xs"
+              >
+                <MessageCircle className="w-4 h-4" />
+                <span>Falar no WhatsApp</span>
+              </a>
+            )}
+          </div>
         </div>
       </header>
 
@@ -544,6 +789,34 @@ export const CatalogoPublicoLoja: React.FC<Props> = ({ slug: slugProp, onAbrirRa
                   <AlertCircle className="w-4 h-4 shrink-0" />
                   <span>{erroEnvio}</span>
                 </div>
+              )}
+
+              {!clienteConta ? (
+                <div className="p-2.5 rounded-xl bg-blue-50 border border-blue-200 text-blue-900 flex flex-wrap items-center justify-between gap-2">
+                  <span className="font-semibold">Já comprou aqui antes? Entre para preencher seu endereço e usar cashback.</span>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setAuthErro(null);
+                      setModalAuthAberto(true);
+                    }}
+                    className="px-2.5 py-1 rounded-lg bg-blue-600 text-white font-black text-[11px] cursor-pointer"
+                  >
+                    Entrar / Criar Conta
+                  </button>
+                </div>
+              ) : Number(clienteConta.saldoCashback || 0) > 0 && (
+                <label className="p-2.5 rounded-xl bg-amber-50 border border-amber-300 text-amber-950 flex items-center justify-between gap-2 cursor-pointer">
+                  <span className="font-bold">
+                    Usar saldo de Cashback disponível ({formatarMoeda(clienteConta.saldoCashback)})
+                  </span>
+                  <input
+                    type="checkbox"
+                    checked={usarCashbackCheckout}
+                    onChange={(e) => setUsarCashbackCheckout(e.target.checked)}
+                    className="rounded text-amber-600"
+                  />
+                </label>
               )}
 
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
@@ -767,7 +1040,7 @@ export const CatalogoPublicoLoja: React.FC<Props> = ({ slug: slugProp, onAbrirRa
                   return (
                     <div key={`${it.produto.id}-${it.tipoVenda}`} className="pt-2 flex items-center justify-between gap-2">
                       <div>
-                        <div className="font-bold text-slate-900">{it.produto.nome}</div>
+                        <div className="font-bold text-slate-900">{rotuloProduto(it.produto)}</div>
                         <div className="text-[11px] text-slate-500">
                           {it.quantidade}x {formatarMoeda(unit)}
                           {it.produto.permiteVendaCasco ? ` (${it.tipoVenda === 'COMPLETO' ? 'Com Casco' : 'Recarga'})` : ''}
@@ -841,6 +1114,12 @@ export const CatalogoPublicoLoja: React.FC<Props> = ({ slug: slugProp, onAbrirRa
                     <span>-{formatarMoeda(descontoCupom)}</span>
                   </div>
                 )}
+                {descontoCashback > 0 && (
+                  <div className="flex justify-between text-amber-700 font-bold">
+                    <span>Cashback usado:</span>
+                    <span>-{formatarMoeda(descontoCashback)}</span>
+                  </div>
+                )}
                 <div className="flex justify-between font-black text-base text-slate-900 pt-1.5 border-t border-slate-200">
                   <span>TOTAL</span>
                   <span>{formatarMoeda(total)}</span>
@@ -900,25 +1179,61 @@ export const CatalogoPublicoLoja: React.FC<Props> = ({ slug: slugProp, onAbrirRa
                       key={prod.id}
                       className="bg-white rounded-2xl border border-slate-200 p-4 flex flex-col justify-between gap-3 shadow-2xs hover:shadow-md transition-shadow"
                     >
-                      <div className="space-y-1.5">
-                        <div className="flex items-start justify-between gap-2">
-                          <div>
-                            <h3 className="font-black text-slate-900 text-sm leading-snug">{prod.nome}</h3>
-                            <p className="text-[11px] text-slate-500">
-                              {prod.marca || 'Tradicional'} {prod.unidadeMedida ? `· ${prod.unidadeMedida}` : ''}
-                            </p>
-                          </div>
+                      <div className="space-y-2">
+                        <button
+                          type="button"
+                          onClick={() => setProdutoDetalhe(prod)}
+                          className="w-full h-40 rounded-xl bg-slate-100 border border-slate-200/80 overflow-hidden relative flex items-center justify-center group cursor-pointer"
+                        >
+                          {prod.imagemUrl ? (
+                            <img
+                              src={prod.imagemUrl}
+                              alt={prod.nome}
+                              className="w-full h-full object-cover group-hover:scale-105 transition-transform duration-300"
+                              loading="lazy"
+                            />
+                          ) : (
+                            <Package className="w-10 h-10 text-slate-300" />
+                          )}
+                          {prod.maisUtilizado && (
+                            <span className="absolute top-2 left-2 px-2 py-0.5 rounded-full bg-amber-400 text-slate-950 text-[10px] font-black inline-flex items-center gap-1 shadow-xs">
+                              <Star className="w-3 h-3 fill-slate-950" /> Mais pedido
+                            </span>
+                          )}
                           {prod.ehCombo && (
-                            <span className="px-1.5 py-0.5 rounded bg-purple-100 text-purple-800 text-[10px] font-black inline-flex items-center gap-0.5 shrink-0">
+                            <span className="absolute top-2 right-2 px-1.5 py-0.5 rounded bg-purple-600 text-white text-[10px] font-black inline-flex items-center gap-0.5 shadow-xs">
                               <Layers className="w-3 h-3" /> COMBO
                             </span>
                           )}
-                        </div>
-                        {prod.promocaoRotulo && (
-                          <div className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-emerald-100 text-emerald-800 text-[10px] font-black">
-                            <Tag className="w-3 h-3" /> {prod.promocaoRotulo}
+                        </button>
+
+                        <div className="space-y-1">
+                          <div className="flex items-start justify-between gap-2">
+                            <div>
+                              <p className="font-mono text-[10px] font-bold text-slate-400">{prod.codigo}</p>
+                              <button
+                                type="button"
+                                onClick={() => setProdutoDetalhe(prod)}
+                                className="font-black text-slate-900 text-sm leading-snug text-left hover:text-blue-700 cursor-pointer"
+                              >
+                                {prod.nome}
+                              </button>
+                              <p className="text-[11px] text-slate-500">
+                                {prod.marca || 'Tradicional'} {prod.unidadeMedida ? `· ${prod.unidadeMedida}` : ''}
+                              </p>
+                            </div>
                           </div>
-                        )}
+                          {prod.descricao && (
+                            <p className="text-[11px] text-slate-600 line-clamp-2 leading-relaxed">
+                              {prod.descricao}
+                            </p>
+                          )}
+                          {prod.promocaoRotulo && (
+                            <div className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-emerald-100 text-emerald-800 text-[10px] font-black">
+                              <Tag className="w-3 h-3" /> {prod.promocaoRotulo}
+                            </div>
+                          )}
+                        </div>
                       </div>
 
                       <div className="space-y-2 pt-2 border-t border-slate-100">
@@ -1031,6 +1346,374 @@ export const CatalogoPublicoLoja: React.FC<Props> = ({ slug: slugProp, onAbrirRa
             >
               Continuar Pedido →
             </button>
+          </div>
+        </div>
+      )}
+
+      {produtoDetalhe && (
+        <div className="fixed inset-0 z-50 bg-slate-950/75 backdrop-blur-xs flex items-center justify-center p-3 sm:p-4">
+          <div className="bg-white rounded-2xl border border-slate-200 shadow-2xl w-full max-w-lg overflow-hidden">
+            <div className="relative h-60 bg-slate-100 flex items-center justify-center">
+              {produtoDetalhe.imagemUrl ? (
+                <img
+                  src={produtoDetalhe.imagemUrl}
+                  alt={produtoDetalhe.nome}
+                  className="w-full h-full object-cover"
+                />
+              ) : (
+                <Package className="w-16 h-16 text-slate-300" />
+              )}
+              <button
+                type="button"
+                onClick={() => setProdutoDetalhe(null)}
+                className="absolute top-3 right-3 p-2 rounded-full bg-slate-900/75 text-white hover:bg-slate-900 cursor-pointer"
+              >
+                <X className="w-4 h-4" />
+              </button>
+              {produtoDetalhe.promocaoRotulo && (
+                <span className="absolute bottom-3 left-3 px-2.5 py-1 rounded-full bg-emerald-600 text-white text-xs font-black inline-flex items-center gap-1 shadow-sm">
+                  <Tag className="w-3.5 h-3.5" /> {produtoDetalhe.promocaoRotulo}
+                </span>
+              )}
+            </div>
+            <div className="p-5 space-y-4">
+              <div>
+                <p className="font-mono text-[11px] font-bold text-slate-400">{produtoDetalhe.codigo}</p>
+                <h3 className="text-lg font-black text-slate-900">{produtoDetalhe.nome}</h3>
+                <p className="text-xs text-slate-500">
+                  {produtoDetalhe.marca || 'Tradicional'}
+                  {produtoDetalhe.unidadeMedida ? ` · ${produtoDetalhe.unidadeMedida}` : ''}
+                </p>
+              </div>
+              {produtoDetalhe.descricao && (
+                <p className="text-xs text-slate-700 leading-relaxed bg-slate-50 p-3 rounded-xl border border-slate-200">
+                  {produtoDetalhe.descricao}
+                </p>
+              )}
+              <div className="flex flex-wrap items-center justify-between gap-2 pt-2 border-t border-slate-100">
+                <div>
+                  <span className="text-[10px] font-bold text-slate-500 uppercase block">
+                    {produtoDetalhe.permiteVendaCasco && produtoDetalhe.tipoVasilhame !== 'NENHUM' ? 'Recarga' : 'Preço'}
+                  </span>
+                  <span className="text-lg font-black text-blue-700 font-mono">
+                    {formatarMoeda(precoUnitarioItem(produtoDetalhe, 'RECARGA', 1).preco)}
+                  </span>
+                </div>
+                <div className="flex items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      adicionarItem(produtoDetalhe, 'RECARGA');
+                      setProdutoDetalhe(null);
+                    }}
+                    className="px-4 py-2.5 rounded-xl bg-blue-600 hover:bg-blue-700 text-white font-black text-xs cursor-pointer"
+                  >
+                    + Adicionar {produtoDetalhe.permiteVendaCasco && produtoDetalhe.tipoVasilhame !== 'NENHUM' ? 'Recarga' : 'ao Pedido'}
+                  </button>
+                  {produtoDetalhe.permiteVendaCasco && produtoDetalhe.tipoVasilhame !== 'NENHUM' && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        adicionarItem(produtoDetalhe, 'COMPLETO');
+                        setProdutoDetalhe(null);
+                      }}
+                      className="px-4 py-2.5 rounded-xl bg-amber-500 hover:bg-amber-600 text-white font-black text-xs cursor-pointer"
+                    >
+                      + Completo ({formatarMoeda(precoUnitarioItem(produtoDetalhe, 'COMPLETO', 1).preco)})
+                    </button>
+                  )}
+                </div>
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
+      {modalAuthAberto && (
+        <div className="fixed inset-0 z-50 bg-slate-950/75 backdrop-blur-xs flex items-center justify-center p-3 sm:p-4">
+          <div className="bg-white rounded-2xl border border-slate-200 shadow-2xl w-full max-w-md overflow-hidden text-xs">
+            <div className="p-4 border-b border-slate-100 flex items-center justify-between">
+              <h3 className="font-black text-sm text-slate-900 flex items-center gap-2">
+                <User className="w-4 h-4 text-blue-600" />
+                {abaAuth === 'LOGIN' ? 'Entrar na Minha Conta' : 'Criar Conta na Loja'}
+              </h3>
+              <button
+                type="button"
+                onClick={() => setModalAuthAberto(false)}
+                className="p-1 rounded-lg text-slate-400 hover:text-slate-700 cursor-pointer"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+            <div className="p-4 space-y-3">
+              <div className="grid grid-cols-2 gap-1 p-1 rounded-xl bg-slate-100">
+                <button
+                  type="button"
+                  onClick={() => { setAbaAuth('LOGIN'); setAuthErro(null); }}
+                  className={`py-1.5 rounded-lg font-black cursor-pointer ${abaAuth === 'LOGIN' ? 'bg-slate-900 text-white' : 'text-slate-600'}`}
+                >
+                  Já tenho conta
+                </button>
+                <button
+                  type="button"
+                  onClick={() => { setAbaAuth('CADASTRO'); setAuthErro(null); }}
+                  className={`py-1.5 rounded-lg font-black cursor-pointer ${abaAuth === 'CADASTRO' ? 'bg-slate-900 text-white' : 'text-slate-600'}`}
+                >
+                  Criar Conta
+                </button>
+              </div>
+
+              {authErro && (
+                <div className="p-2.5 rounded-xl bg-rose-50 border border-rose-200 text-rose-800 font-bold">
+                  {authErro}
+                </div>
+              )}
+
+              <form onSubmit={handleAuthSubmit} className="space-y-3">
+                {abaAuth === 'CADASTRO' && (
+                  <label className="block font-bold text-slate-700">
+                    Seu Nome *
+                    <input
+                      type="text"
+                      required
+                      value={authNome}
+                      onChange={(e) => setAuthNome(e.target.value)}
+                      placeholder="Nome completo"
+                      className="mt-1 w-full px-3 py-2 rounded-xl border border-slate-300 bg-slate-50"
+                    />
+                  </label>
+                )}
+                <label className="block font-bold text-slate-700">
+                  WhatsApp / Telefone *
+                  <input
+                    type="tel"
+                    required
+                    value={authTelefone}
+                    onChange={(e) => setAuthTelefone(formatarTelefone(e.target.value))}
+                    placeholder="(11) 99999-9999"
+                    className="mt-1 w-full px-3 py-2 rounded-xl border border-slate-300 bg-slate-50"
+                  />
+                </label>
+                {abaAuth === 'CADASTRO' && (
+                  <label className="block font-bold text-slate-700">
+                    E-mail (opcional)
+                    <input
+                      type="email"
+                      value={authEmail}
+                      onChange={(e) => setAuthEmail(e.target.value)}
+                      placeholder="voce@email.com"
+                      className="mt-1 w-full px-3 py-2 rounded-xl border border-slate-300 bg-slate-50"
+                    />
+                  </label>
+                )}
+                <label className="block font-bold text-slate-700">
+                  Senha *
+                  <input
+                    type="password"
+                    required
+                    minLength={4}
+                    value={authSenha}
+                    onChange={(e) => setAuthSenha(e.target.value)}
+                    placeholder="Mínimo 4 caracteres"
+                    className="mt-1 w-full px-3 py-2 rounded-xl border border-slate-300 bg-slate-50"
+                  />
+                </label>
+                <button
+                  type="submit"
+                  disabled={authCarregando}
+                  className="w-full py-2.5 rounded-xl bg-blue-600 hover:bg-blue-700 text-white font-black cursor-pointer disabled:opacity-50"
+                >
+                  {authCarregando
+                    ? 'Aguarde...'
+                    : abaAuth === 'LOGIN'
+                    ? 'Entrar'
+                    : 'Cadastrar e Entrar'}
+                </button>
+              </form>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {modalMinhaContaAberto && clienteConta && (
+        <div className="fixed inset-0 z-50 bg-slate-950/75 backdrop-blur-xs flex items-center justify-center p-3 sm:p-4">
+          <div className="bg-white rounded-2xl border border-slate-200 shadow-2xl w-full max-w-2xl max-h-[88vh] flex flex-col overflow-hidden text-xs">
+            <div className="p-4 border-b border-slate-100 flex items-center justify-between">
+              <div>
+                <h3 className="font-black text-sm text-slate-900">Minha Conta — {clienteConta.nome}</h3>
+                <p className="text-[11px] text-slate-500">
+                  Cashback disponível: <strong className="text-emerald-700">{formatarMoeda(clienteConta.saldoCashback || 0)}</strong>
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setModalMinhaContaAberto(false)}
+                className="p-1 rounded-lg text-slate-400 hover:text-slate-700 cursor-pointer"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+            <div className="px-4 pt-3 flex gap-1">
+              <button
+                type="button"
+                onClick={() => setAbaConta('PEDIDOS')}
+                className={`px-3 py-1.5 rounded-xl font-black flex items-center gap-1.5 cursor-pointer ${
+                  abaConta === 'PEDIDOS' ? 'bg-slate-900 text-white' : 'bg-slate-100 text-slate-700'
+                }`}
+              >
+                <History className="w-3.5 h-3.5" />
+                <span>Meus Pedidos ({pedidosCliente.length})</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => setAbaConta('DADOS')}
+                className={`px-3 py-1.5 rounded-xl font-black flex items-center gap-1.5 cursor-pointer ${
+                  abaConta === 'DADOS' ? 'bg-slate-900 text-white' : 'bg-slate-100 text-slate-700'
+                }`}
+              >
+                <MapPin className="w-3.5 h-3.5" />
+                <span>Meus Dados &amp; Endereço</span>
+              </button>
+            </div>
+            <div className="p-4 overflow-y-auto flex-1">
+              {abaConta === 'PEDIDOS' ? (
+                pedidosCliente.length === 0 ? (
+                  <p className="text-center py-8 text-slate-400">Você ainda não fez pedidos nesta loja.</p>
+                ) : (
+                  <div className="space-y-2.5">
+                    {pedidosCliente.map((ped) => (
+                      <div key={ped.id} className="p-3 rounded-xl border border-slate-200 bg-slate-50 space-y-2">
+                        <div className="flex flex-wrap items-center justify-between gap-2">
+                          <div>
+                            <span className="font-black text-slate-900">{ped.codigo}</span>
+                            <span className="ml-2 px-2 py-0.5 rounded-full bg-blue-100 text-blue-800 font-bold text-[10px]">
+                              {ped.status}
+                            </span>
+                          </div>
+                          <span className="font-black text-slate-900 font-mono">{formatarMoeda(ped.total)}</span>
+                        </div>
+                        <p className="text-[11px] text-slate-600">
+                          {(ped.itens || []).map((it: any) => `${it.quantidade}x ${it.nomeProduto}`).join(', ')}
+                        </p>
+                        <div className="flex flex-wrap items-center gap-2 pt-1">
+                          {ped.rastreioToken && (
+                            <a
+                              href={`/rastreio/${ped.rastreioToken}`}
+                              onClick={(e) => {
+                                if (onAbrirRastreio) {
+                                  e.preventDefault();
+                                  setModalMinhaContaAberto(false);
+                                  onAbrirRastreio(ped.rastreioToken);
+                                }
+                              }}
+                              className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-blue-600 text-white font-bold text-[11px]"
+                            >
+                              <Truck className="w-3 h-3" />
+                              <span>Acompanhar</span>
+                            </a>
+                          )}
+                          <button
+                            type="button"
+                            onClick={() => handlePedirNovamente(ped)}
+                            className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-emerald-600 text-white font-bold text-[11px] cursor-pointer"
+                          >
+                            <Repeat className="w-3 h-3" />
+                            <span>Pedir novamente</span>
+                          </button>
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+                )
+              ) : (
+                <form onSubmit={handleSalvarDadosConta} className="space-y-3">
+                  {msgDadosConta && (
+                    <div className="p-2.5 rounded-xl bg-emerald-50 border border-emerald-200 text-emerald-800 font-bold">
+                      {msgDadosConta}
+                    </div>
+                  )}
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                    <label className="font-bold text-slate-700">
+                      Nome *
+                      <input
+                        type="text"
+                        required
+                        value={nome}
+                        onChange={(e) => setNome(e.target.value)}
+                        className="mt-1 w-full px-3 py-2 rounded-xl border border-slate-300 bg-slate-50"
+                      />
+                    </label>
+                    <label className="font-bold text-slate-700">
+                      E-mail
+                      <input
+                        type="email"
+                        value={clienteConta.email || ''}
+                        onChange={(e) => setClienteConta({ ...clienteConta, email: e.target.value })}
+                        className="mt-1 w-full px-3 py-2 rounded-xl border border-slate-300 bg-slate-50"
+                      />
+                    </label>
+                    <label className="font-bold text-slate-700">
+                      CEP
+                      <input
+                        type="text"
+                        value={cep}
+                        onChange={(e) => {
+                          const v = formatarCep(e.target.value);
+                          setCep(v);
+                          handleBuscarCep(v);
+                        }}
+                        className="mt-1 w-full px-3 py-2 rounded-xl border border-slate-300 bg-slate-50"
+                      />
+                    </label>
+                    <label className="font-bold text-slate-700">
+                      Bairro
+                      <select
+                        value={bairroId}
+                        onChange={(e) => setBairroId(e.target.value)}
+                        className="mt-1 w-full px-3 py-2 rounded-xl border border-slate-300 bg-slate-50"
+                      >
+                        {bairros.map((b) => (
+                          <option key={b.id} value={b.id}>{b.nome}</option>
+                        ))}
+                      </select>
+                    </label>
+                    <label className="font-bold text-slate-700 sm:col-span-2">
+                      Rua / Avenida
+                      <input
+                        type="text"
+                        value={endereco}
+                        onChange={(e) => setEndereco(e.target.value)}
+                        className="mt-1 w-full px-3 py-2 rounded-xl border border-slate-300 bg-slate-50"
+                      />
+                    </label>
+                    <label className="font-bold text-slate-700">
+                      Número
+                      <input
+                        type="text"
+                        value={numero}
+                        onChange={(e) => setNumero(e.target.value)}
+                        className="mt-1 w-full px-3 py-2 rounded-xl border border-slate-300 bg-slate-50"
+                      />
+                    </label>
+                    <label className="font-bold text-slate-700">
+                      Complemento / Ref.
+                      <input
+                        type="text"
+                        value={complemento}
+                        onChange={(e) => setComplemento(e.target.value)}
+                        className="mt-1 w-full px-3 py-2 rounded-xl border border-slate-300 bg-slate-50"
+                      />
+                    </label>
+                  </div>
+                  <button
+                    type="submit"
+                    disabled={salvandoDadosConta}
+                    className="px-5 py-2 rounded-xl bg-blue-600 hover:bg-blue-700 text-white font-black cursor-pointer disabled:opacity-50"
+                  >
+                    {salvandoDadosConta ? 'Salvando...' : 'Salvar Endereço e Dados'}
+                  </button>
+                </form>
+              )}
+            </div>
           </div>
         </div>
       )}

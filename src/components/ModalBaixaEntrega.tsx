@@ -11,6 +11,7 @@ import {
   TipoVasilhame,
 } from '../types';
 import { formatarMoeda } from '../lib/thermalPrinter';
+import { nomeItemComCodigo } from '../lib/produto';
 import {
   Flame,
   Droplet,
@@ -36,6 +37,8 @@ import {
 } from 'lucide-react';
 import { abrirWhatsApp, gerarMensagemWhatsApp } from '../utils/whatsapp';
 import { useFeedback } from './FeedbackSystem';
+import { useModules } from '../contexts/TenantContext';
+import { regrasOperacaoDaEmpresa } from '../lib/operacaoRegras';
 
 interface Props {
   pedido: Pedido | null;
@@ -211,6 +214,8 @@ export const ModalBaixaEntrega: React.FC<Props> = ({
   produtos: produtosProp,
 }) => {
   const { toast, priorityAlert } = useFeedback();
+  const { empresa } = useModules();
+  const regrasOp = React.useMemo(() => regrasOperacaoDaEmpresa(empresa), [empresa]);
 
   // Todos os Hooks declarados ANTES de qualquer return condicional (Rules of Hooks)
   const [modoMultiploBaixa, setModoMultiploBaixa] = useState(false);
@@ -639,6 +644,22 @@ export const ModalBaixaEntrega: React.FC<Props> = ({
 
   // Submissão da Baixa
   const handleSubmitBaixa = async () => {
+    if (regrasOp.exigirComprovanteEntrega && !assinaturaBase64 && !fotoBase64) {
+      setPodAberto(true);
+      toast.aviso('Regra da empresa: anexe uma foto ou colete a assinatura do recebedor para concluir a entrega.');
+      return;
+    }
+    if (
+      regrasOp.exigirCascoOuValeNaRecarga &&
+      cascosLista.some(
+        (c) =>
+          c.quantidadeEsperada > 0 &&
+          Number(c.quantidadeRecolhida || 0) + Number(c.quantidadePendente || 0) < c.quantidadeEsperada
+      )
+    ) {
+      toast.aviso('Regra da empresa: informe todos os cascos recolhidos ou gere pendência/vale-casco na entrega de recarga.');
+      return;
+    }
     setSalvando(true);
     try {
       let pagamentosRealizadosPayload: PagamentoItem[] | undefined = undefined;
@@ -845,7 +866,7 @@ export const ModalBaixaEntrega: React.FC<Props> = ({
                   >
                     <div className="min-w-0 flex-1">
                       <div className="font-bold text-slate-900 dark:text-white text-xs truncate">
-                        {it.nomeProduto}{' '}
+                        {nomeItemComCodigo(it, produtosCatalogo)}{' '}
                         <span className="text-[10px] font-semibold text-slate-500">
                           ({formatarMoeda(it.precoUnitario)}/un)
                         </span>
@@ -950,7 +971,7 @@ export const ModalBaixaEntrega: React.FC<Props> = ({
                               {casco.nomeCasco}
                             </div>
                             <div className="text-[10px] text-slate-500 dark:text-slate-400">
-                              Produto: {casco.nomeProduto}
+                              Produto: {nomeItemComCodigo(casco, produtosCatalogo)}
                             </div>
                           </div>
                         </div>

@@ -1,5 +1,6 @@
 import { FormaPagamento, Pedido } from '../types';
 import { textoPrevisao } from '../lib/operacaoRegras';
+import { nomeItemComCodigo } from '../lib/produto';
 
 function obterNomeEmpresaWhatsApp(fallback: string = 'Disk Entrega & Conveniência'): string {
   if (typeof window !== 'undefined') {
@@ -92,7 +93,7 @@ export function gerarMensagemConfirmacaoPedido(
         item.tipoVasilhame && item.tipoVasilhame !== 'NENHUM'
           ? ` (${item.tipoVenda === 'COMPLETO' ? 'C/ Casco Novo' : 'Troca de Vasilhame'})`
           : '';
-      return `  • ${item.quantidade}x *${item.nomeProduto}*${tipoCascoTxt} — R$ ${item.subtotal.toFixed(2)}`;
+      return `  • ${item.quantidade}x *${nomeItemComCodigo(item)}*${tipoCascoTxt} — R$ ${item.subtotal.toFixed(2)}`;
     })
     .join('\n');
 

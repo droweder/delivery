@@ -1,4 +1,5 @@
 import React, { useState, useEffect } from 'react';
+import { TABLE_TH_CLASS, TABLE_THEAD_CLASS, TABLE_TR_CLASS } from './DataTable';
 import {
   X,
   Save,
@@ -33,6 +34,7 @@ import {
   TipoEntrega,
   TipoVendaItem,
 } from '../types';
+import { nomeItemComCodigo, rotuloProduto } from '../lib/produto';
 import { useFeedback } from './FeedbackSystem';
 import { useModules } from '../contexts/TenantContext';
 import { dataNoFuso, fusoDaEmpresa, horaNoFuso, isoNoFuso } from '../lib/operacaoRegras';
@@ -96,6 +98,7 @@ export const ModalEditarPedido: React.FC<Props> = ({
   );
   const [observacoes, setObservacoes] = useState<string>(pedido?.observacoes || '');
   const [motivoAjuste, setMotivoAjuste] = useState<string>('');
+  const [abaEdicao, setAbaEdicao] = useState<'operacao' | 'itens' | 'pagamento'>('operacao');
 
   // Agendamento & Multi-Pagamento
   const [tipoEntrega, setTipoEntrega] = useState<TipoEntrega>(pedido?.tipoEntrega || 'IMEDIATA');
@@ -308,6 +311,7 @@ export const ModalEditarPedido: React.FC<Props> = ({
     const novoItem: ItemPedido = {
       id: `it_edit_${Date.now()}`,
       produtoId: prod.id,
+      codigoProduto: prod.codigo,
       nomeProduto: prod.nome,
       categoria: prod.categoria,
       tipoVasilhame: prod.tipoVasilhame,
@@ -536,9 +540,27 @@ export const ModalEditarPedido: React.FC<Props> = ({
 
         {/* Modal Body (Scrollable) */}
         <div className="p-4 sm:p-6 overflow-y-auto space-y-5 text-xs text-slate-700">
+          <div className="flex flex-wrap gap-1 p-1 rounded-xl bg-slate-200/80">
+            {([
+              ['operacao', 'Operação'],
+              ['itens', 'Itens'],
+              ['pagamento', 'Pagamento'],
+            ] as const).map(([id, label]) => (
+              <button
+                key={id}
+                type="button"
+                onClick={() => setAbaEdicao(id)}
+                className={`px-3 py-1.5 rounded-lg text-xs font-black ${
+                  abaEdicao === id ? 'bg-slate-900 text-white' : 'text-slate-600'
+                }`}
+              >
+                {label}
+              </button>
+            ))}
+          </div>
           
           {/* Top Controls: Status & Entregador */}
-          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3 bg-slate-50 p-3.5 rounded-lg border border-slate-200">
+          <div className={`grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3 bg-slate-50 p-3.5 rounded-lg border border-slate-200 ${abaEdicao === 'operacao' ? '' : 'hidden'}`}>
             <div>
               <label className="block text-[11px] font-bold text-slate-700 uppercase tracking-wider mb-1 flex items-center gap-1">
                 <Clock className="w-3.5 h-3.5 text-blue-600" /> Status Operacional
@@ -593,7 +615,7 @@ export const ModalEditarPedido: React.FC<Props> = ({
           </div>
 
           {/* Section: Dados do Cliente & Entrega */}
-          <div className="border border-slate-200 rounded-lg p-3.5 bg-[#eaecf0]">
+          <div className={`border border-slate-200 rounded-lg p-3.5 bg-[#eaecf0] ${abaEdicao === 'operacao' ? '' : 'hidden'}`}>
             <h4 className="font-bold text-slate-900 text-xs uppercase tracking-wider mb-2.5 flex items-center gap-1.5 text-blue-700">
               <User className="w-4 h-4" /> 1. Dados do Cliente e Local de Entrega
             </h4>
@@ -780,7 +802,7 @@ export const ModalEditarPedido: React.FC<Props> = ({
           </div>
 
           {/* Section: Itens do Pedido */}
-          <div className="border border-slate-200 rounded-lg p-3.5 bg-[#eaecf0] space-y-3">
+          <div className={`border border-slate-200 rounded-lg p-3.5 bg-[#eaecf0] space-y-3 ${abaEdicao === 'itens' ? '' : 'hidden'}`}>
             <div className="flex items-center justify-between">
               <h4 className="font-bold text-slate-900 text-xs uppercase tracking-wider flex items-center gap-1.5 text-blue-700">
                 <Package className="w-4 h-4" /> 2. Produtos e Vasilhames ({itens.length} {itens.length === 1 ? 'item' : 'itens'})
@@ -791,25 +813,25 @@ export const ModalEditarPedido: React.FC<Props> = ({
             </div>
 
             {/* Tabela de Itens Editáveis */}
-            <div className="overflow-x-auto border border-slate-200 rounded-md">
+            <div className="overflow-x-auto border border-slate-200 dark:border-slate-700 rounded-md">
               <table className="w-full text-left text-xs border-collapse">
-                <thead className="bg-slate-100 text-slate-700 font-bold border-b border-slate-200">
+                <thead className={TABLE_THEAD_CLASS}>
                   <tr>
-                    <th className="py-1.5 px-2.5">Produto</th>
-                    <th className="py-1.5 px-2.5 w-32">Modalidade</th>
-                    <th className="py-1.5 px-2.5 w-24 text-center">Qtd</th>
-                    <th className="py-1.5 px-2.5 w-28 text-right">Preço Unit (R$)</th>
-                    <th className="py-1.5 px-2.5 w-28 text-right">Subtotal (R$)</th>
-                    <th className="py-1.5 px-2.5 w-12 text-center">Ação</th>
+                    <th scope="col" className={TABLE_TH_CLASS}>Produto</th>
+                    <th scope="col" className={`${TABLE_TH_CLASS} w-32`}>Modalidade</th>
+                    <th scope="col" className={`${TABLE_TH_CLASS} w-24 text-center`}>Qtd</th>
+                    <th scope="col" className={`${TABLE_TH_CLASS} w-28 text-right`}>Preço Unit (R$)</th>
+                    <th scope="col" className={`${TABLE_TH_CLASS} w-28 text-right`}>Subtotal (R$)</th>
+                    <th scope="col" className={`${TABLE_TH_CLASS} w-12 text-center`}>Ação</th>
                   </tr>
                 </thead>
-                <tbody className="divide-y divide-slate-200">
+                <tbody className="divide-y divide-slate-200 dark:divide-slate-800">
                   {itens.map((item, idx) => {
                     const prod = produtos.find((p) => p.id === item.produtoId);
                     return (
-                      <tr key={item.id || idx} className="hover:bg-slate-50">
+                      <tr key={item.id || idx} className={TABLE_TR_CLASS}>
                         <td className="py-1 px-2.5">
-                          <div className="font-bold text-slate-900">{item.nomeProduto}</div>
+                          <div className="font-bold text-slate-900">{nomeItemComCodigo(item, produtos)}</div>
                           {item.tipoVasilhame !== 'NENHUM' && (
                             <span className="text-[10px] text-amber-700 font-semibold">
                               Exige casco {item.tipoVasilhame} ({item.vasilhamesRecolhidosEsperados} esperado)
@@ -891,7 +913,7 @@ export const ModalEditarPedido: React.FC<Props> = ({
                 >
                   {produtos.map((p) => (
                     <option key={p.id} value={p.id}>
-                      {p.nome} (R$ {p.precoRecarga.toFixed(2)})
+                      {rotuloProduto(p)} (R$ {p.precoRecarga.toFixed(2)})
                     </option>
                   ))}
                 </select>
@@ -931,7 +953,7 @@ export const ModalEditarPedido: React.FC<Props> = ({
           </div>
 
           {/* Section: Pagamento, Taxa, Desconto e Total */}
-          <div className="border border-slate-200 rounded-lg p-3.5 bg-[#eaecf0] space-y-3">
+          <div className={`border border-slate-200 rounded-lg p-3.5 bg-[#eaecf0] space-y-3 ${abaEdicao === 'pagamento' ? '' : 'hidden'}`}>
             <div className="flex flex-wrap items-center justify-between gap-2">
               <h4 className="font-bold text-slate-900 text-xs uppercase tracking-wider flex items-center gap-1.5 text-blue-700">
                 <DollarSign className="w-4 h-4" /> 3. Fechamento Financeiro e Meio de Pagamento

@@ -1,5 +1,6 @@
 import type { Express } from 'express';
 import type { ServerRouteContext } from '../types.js';
+import { rotuloComCodigo } from '../../lib/produto.js';
 import type {
   ContaPagar,
   FrotaAbastecimento,
@@ -585,9 +586,10 @@ export function registerLogisticaFrotaRoutes(app: Express, ctx: ServerRouteConte
       const retornoPrevistoVazios: Record<string, number> = { P13: 0, P20L: 0, P45: 0, OUTROS: 0 };
 
       const acumularItem = (item: Pedido['itens'][number], emRota: boolean) => {
+        const prodCatalogo = state.produtos.find((p) => p.id === item.produtoId);
         const atual = mapaProdutos.get(item.produtoId) || {
           produtoId: item.produtoId,
-          nomeProduto: item.nomeProduto,
+          nomeProduto: rotuloComCodigo(item.codigoProduto || prodCatalogo?.codigo, item.nomeProduto),
           tipoVasilhame: item.tipoVasilhame || 'NENHUM',
           quantidadeSaidaTotal: 0,
           quantidadeEmRota: 0,
@@ -1225,7 +1227,10 @@ export function registerLogisticaFrotaRoutes(app: Express, ctx: ServerRouteConte
       clienteNome: mascararNomeCliente(pedido.cliente?.nome),
       enderecoMascarado: mascararEnderecoCliente(pedido),
       itens: pedido.itens.map((it) => ({
-        nomeProduto: it.nomeProduto,
+        nomeProduto: rotuloComCodigo(
+          it.codigoProduto || state.produtos.find((p) => p.id === it.produtoId)?.codigo,
+          it.nomeProduto
+        ),
         quantidade: it.quantidade,
         tipoVenda: it.tipoVenda,
       })),

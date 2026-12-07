@@ -1,4 +1,7 @@
 import React, { useEffect, useState } from 'react';
+import { ExcelFilterBadgeBar, ExcelTh } from './ExcelColumnFilter';
+import { DataTableFooter, RowActionItem, RowActionMenu, TABLE_TD_CLASS, TABLE_TH_CLASS, TABLE_THEAD_CLASS, TABLE_TR_CLASS, TableEmptyRow } from './DataTable';
+import { useExcelGrid } from '../lib/excelGrid';
 import {
   Briefcase,
   Plus,
@@ -52,12 +55,17 @@ const PERMISSOES_GRUPOS: Array<{
     itens: [
       { key: 'despacharPedidos', label: 'Despachar Entregas' },
       { key: 'devolverPedidos', label: 'Devolver p/ Correção' },
+      { key: 'gerenciarJornadas', label: 'Jornadas de Frota' },
+      { key: 'operarCaixaBalcao', label: 'Caixa de Balcão' },
+      { key: 'realizarAcertoCaixa', label: 'Acerto de Entregadores' },
     ],
   },
   {
     titulo: 'Financeiro & Estoque',
     itens: [
-      { key: 'realizarAcertoCaixa', label: 'Acerto de Caixa' },
+      { key: 'gerenciarContasPagar', label: 'Contas a Pagar' },
+      { key: 'gerenciarContasReceber', label: 'Contas a Receber / Fiado' },
+      { key: 'verDreFinanceiro', label: 'DRE & Fechamento' },
       { key: 'ajustarEstoque', label: 'Ajustar Estoque' },
       { key: 'verDashboardGerencial', label: 'Dashboard Gerencial' },
     ],
@@ -67,6 +75,7 @@ const PERMISSOES_GRUPOS: Array<{
     itens: [
       { key: 'acessarCadastros', label: 'Acessar Cadastros' },
       { key: 'gerenciarUsuarios', label: 'Gerenciar Usuários & Cargos' },
+      { key: 'configurarRegrasNegocio', label: 'Regras de Negócio' },
       { key: 'importarErp', label: 'Importar ERP' },
     ],
   },
@@ -511,6 +520,20 @@ export const GestaoCargos: React.FC<Props> = ({ usuarios, usuarioLogado, buscaEx
     }));
   });
 
+  const excelCargos = useExcelGrid(
+    ocupacoesAtuais,
+    {
+      cargo: (o) => o.role.name,
+      setor: (o) => o.role.department || 'Geral',
+      colaborador: (o) => (o.holder ? o.holder.userName : 'Vago'),
+      vinculo: (o) => (o.holder ? ASSIGNMENT_BADGE[o.holder.assignmentType]?.label || o.holder.assignmentType : ''),
+      vigencia: (o) => (o.holder ? getVigenciaBadge(o.holder.endDate, o.holder.assignmentType)?.label || '' : ''),
+      inicio: (o) => (o.holder ? o.holder.startDate : ''),
+      vagas: (o) => `${o.role.vagasOcupadas ?? (o.role.activeHolders || []).filter((h) => h.assignmentType === 'titular').length}/${o.role.quantidadeVagas || 1}`,
+    },
+    { columnTypes: { inicio: 'date' }, defaultPageSize: 25 }
+  );
+
   return (
     <div className="space-y-3">
       {podeGerenciar && (
@@ -585,22 +608,32 @@ export const GestaoCargos: React.FC<Props> = ({ usuarios, usuarioLogado, buscaEx
               Visão consolidada de quem ocupa cada cadeira hoje
             </span>
           </div>
+          <div className="p-2 empty:hidden">
+            <ExcelFilterBadgeBar grid={excelCargos} />
+          </div>
           <div className="overflow-x-auto">
             <table className="w-full text-left border-collapse text-xs">
-              <thead>
-                <tr className="border-b border-slate-200 dark:border-slate-800 bg-slate-50/50 dark:bg-slate-800/60 text-[11px] font-bold uppercase tracking-wider text-slate-500 dark:text-slate-400">
-                  <th className="py-2 px-3">Cargo / Função</th>
-                  <th className="py-2 px-3">Setor</th>
-                  <th className="py-2 px-3">Colaborador Atual</th>
-                  <th className="py-2 px-3">Vínculo</th>
-                  <th className="py-2 px-3">Vigência / Expiração</th>
-                  <th className="py-2 px-3">Em exercício desde</th>
-                  <th className="py-2 px-3 text-center">Vagas</th>
-                  <th className="py-2 px-3 text-right">Ações</th>
+              <thead className={TABLE_THEAD_CLASS}>
+                <tr>
+                  <ExcelTh label="Cargo" colKey="cargo" grid={excelCargos} />
+                  <ExcelTh label="Setor" colKey="setor" grid={excelCargos} />
+                  <ExcelTh label="Colaborador Atual" colKey="colaborador" grid={excelCargos} />
+                  <ExcelTh label="Vínculo" colKey="vinculo" grid={excelCargos} />
+                  <ExcelTh label="Vigência" colKey="vigencia" grid={excelCargos} />
+                  <ExcelTh label="Em exercício desde" colKey="inicio" grid={excelCargos} />
+                  <ExcelTh label="Vagas" colKey="vagas" grid={excelCargos} align="center" />
+                  <th scope="col" className={`${TABLE_TH_CLASS} text-right`}>Ações</th>
                 </tr>
               </thead>
               <tbody className="divide-y divide-slate-100 dark:divide-slate-800/80">
-                {ocupacoesAtuais.map(({ key, role, holder }) => {
+                {excelCargos.pagedRows.length === 0 ? (
+                  <TableEmptyRow
+                    colSpan={8}
+                    hasActiveFilters={excelCargos.hasActiveFilters}
+                    onClearFilters={excelCargos.clearAllFilters}
+                    emptyMessage="Nenhum cargo encontrado."
+                  />
+                ) : excelCargos.pagedRows.map(({ key, role, holder }) => {
                   const totalVagas = role.quantidadeVagas || 1;
                   const ocupadas =
                     role.vagasOcupadas ??
@@ -609,15 +642,15 @@ export const GestaoCargos: React.FC<Props> = ({ usuarios, usuarioLogado, buscaEx
                   return (
                     <tr
                       key={key}
-                      className="hover:bg-blue-50/40 dark:hover:bg-slate-800/40 transition-colors"
+                      className={TABLE_TR_CLASS}
                     >
-                      <td className="py-1.5 px-3 font-bold text-slate-900 dark:text-slate-100">
+                      <td className={`${TABLE_TD_CLASS} font-bold text-slate-900 dark:text-slate-100`}>
                         {role.name}
                       </td>
-                      <td className="py-1.5 px-3 text-slate-600 dark:text-slate-400">
+                      <td className={`${TABLE_TD_CLASS} text-slate-600 dark:text-slate-400`}>
                         {role.department || 'Geral'}
                       </td>
-                      <td className="py-1.5 px-3">
+                      <td className={TABLE_TD_CLASS}>
                         {holder ? (
                           <div className="flex items-center gap-1.5 font-semibold text-slate-800 dark:text-slate-200">
                             <UserCheck className="w-3.5 h-3.5 text-emerald-600 shrink-0" />
@@ -635,7 +668,7 @@ export const GestaoCargos: React.FC<Props> = ({ usuarios, usuarioLogado, buscaEx
                           </span>
                         )}
                       </td>
-                      <td className="py-1.5 px-3">
+                      <td className={TABLE_TD_CLASS}>
                         {holder ? (
                           <span
                             className={`px-2 py-0.5 text-[10px] font-semibold rounded-full border ${
@@ -648,7 +681,7 @@ export const GestaoCargos: React.FC<Props> = ({ usuarios, usuarioLogado, buscaEx
                           <span className="text-slate-400">—</span>
                         )}
                       </td>
-                      <td className="py-1.5 px-3 whitespace-nowrap">
+                      <td className={TABLE_TD_CLASS}>
                         {vigencia ? (
                           <span
                             className={`px-2 py-0.5 text-[10px] font-bold rounded-full border ${vigencia.className}`}
@@ -659,10 +692,10 @@ export const GestaoCargos: React.FC<Props> = ({ usuarios, usuarioLogado, buscaEx
                           <span className="text-slate-400">—</span>
                         )}
                       </td>
-                      <td className="py-1.5 px-3 text-slate-600 dark:text-slate-400 whitespace-nowrap">
+                      <td className={`${TABLE_TD_CLASS} text-slate-600 dark:text-slate-400 tabular-nums`}>
                         {holder ? formatDateTimeBr(holder.startDate) : '—'}
                       </td>
-                      <td className="py-1.5 px-3 text-center">
+                      <td className={`${TABLE_TD_CLASS} text-center tabular-nums`}>
                         <span
                           className={`px-2 py-0.5 text-[10px] font-bold rounded-full border ${
                             ocupadas < totalVagas
@@ -673,47 +706,44 @@ export const GestaoCargos: React.FC<Props> = ({ usuarios, usuarioLogado, buscaEx
                           {ocupadas}/{totalVagas}
                         </span>
                       </td>
-                      <td className="py-1.5 px-3 text-right whitespace-nowrap">
-                        <div className="inline-flex items-center gap-1">
-                          <button
-                            type="button"
-                            onClick={() => abrirTimeline(role)}
-                            className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-slate-900 dark:bg-blue-600 hover:bg-slate-800 dark:hover:bg-blue-700 text-white text-[11px] font-semibold cursor-pointer"
-                          >
-                            <ArrowRightLeft className="w-3 h-3" />
-                            Handover
-                          </button>
-                          {podeGerenciar && holder && (
-                            <button
-                              type="button"
-                              onClick={() => handleEncerrarHolderDireto(role, holder)}
-                              className="px-2 py-1 rounded-lg border border-rose-200 dark:border-rose-900/60 text-rose-700 dark:text-rose-300 hover:bg-rose-50 dark:hover:bg-rose-950/40 text-[11px] font-semibold cursor-pointer"
-                              title="Encerrar vínculo atual deste ocupante"
-                            >
-                              Encerrar
-                            </button>
-                          )}
-                          {podeGerenciar && (
-                            <>
-                              <button
-                                type="button"
-                                onClick={() => abrirModalEditarRole(role)}
-                                className="p-1 rounded-lg border border-slate-200 dark:border-slate-700 text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 cursor-pointer"
-                                title="Editar Cargo, Vagas e Permissões"
-                              >
-                                <Edit2 className="w-3.5 h-3.5" />
-                              </button>
-                              <button
-                                type="button"
-                                onClick={() => handleExcluirRole(role)}
-                                className="p-1 rounded-lg border border-rose-200 dark:border-rose-900/60 text-rose-600 dark:text-rose-400 hover:bg-rose-50 dark:hover:bg-rose-950/40 cursor-pointer"
-                                title="Excluir Cargo"
-                              >
-                                <Trash2 className="w-3.5 h-3.5" />
-                              </button>
-                            </>
-                          )}
-                        </div>
+                      <td className={`${TABLE_TD_CLASS} text-right`}>
+                        {(() => {
+                          const acoesCargo: RowActionItem[] = [];
+                          if (podeGerenciar && holder) {
+                            acoesCargo.push({
+                              label: 'Encerrar Vínculo',
+                              variant: 'danger',
+                              onClick: () => handleEncerrarHolderDireto(role, holder),
+                            });
+                          }
+                          if (podeGerenciar) {
+                            acoesCargo.push(
+                              {
+                                label: 'Editar Cargo',
+                                icon: <Edit2 className="w-3.5 h-3.5" />,
+                                onClick: () => abrirModalEditarRole(role),
+                              },
+                              {
+                                label: 'Excluir Cargo',
+                                icon: <Trash2 className="w-3.5 h-3.5" />,
+                                variant: 'danger',
+                                onClick: () => handleExcluirRole(role),
+                              }
+                            );
+                          }
+                          return (
+                            <RowActionMenu
+                              primary={{
+                                label: 'Handover',
+                                icon: <ArrowRightLeft className="w-3 h-3" />,
+                                onClick: () => abrirTimeline(role),
+                                className:
+                                  'inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-slate-900 dark:bg-blue-600 hover:bg-slate-800 dark:hover:bg-blue-700 text-white text-[10px] font-semibold cursor-pointer',
+                              }}
+                              items={acoesCargo}
+                            />
+                          );
+                        })()}
                       </td>
                     </tr>
                   );
@@ -721,6 +751,19 @@ export const GestaoCargos: React.FC<Props> = ({ usuarios, usuarioLogado, buscaEx
               </tbody>
             </table>
           </div>
+          <DataTableFooter
+            grid={excelCargos}
+            exportFilename="cargos-e-ocupacao"
+            exportColumns={[
+              { label: 'Cargo', colKey: 'cargo' },
+              { label: 'Setor', colKey: 'setor' },
+              { label: 'Colaborador Atual', colKey: 'colaborador' },
+              { label: 'Vínculo', colKey: 'vinculo' },
+              { label: 'Vigência', colKey: 'vigencia' },
+              { label: 'Em exercício desde', colKey: 'inicio' },
+              { label: 'Vagas', colKey: 'vagas' },
+            ]}
+          />
         </div>
       )}
 

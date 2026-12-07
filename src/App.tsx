@@ -49,6 +49,15 @@ const AppEntregador = lazy(() =>
 const AcertoCaixa = lazy(() =>
   import('./components/AcertoCaixa').then((m) => ({ default: m.AcertoCaixa }))
 );
+const ContasPagarModulo = lazy(() =>
+  import('./components/ContasPagarModulo').then((m) => ({ default: m.ContasPagarModulo }))
+);
+const ContasReceberModulo = lazy(() =>
+  import('./components/ContasReceberModulo').then((m) => ({ default: m.ContasReceberModulo }))
+);
+const RegrasNegocioCadastro = lazy(() =>
+  import('./components/RegrasNegocioCadastro').then((m) => ({ default: m.RegrasNegocioCadastro }))
+);
 const EstoqueGeralModulo = lazy(() =>
   import('./components/EstoqueGeralModulo').then((m) => ({ default: m.EstoqueGeralModulo }))
 );
@@ -471,8 +480,15 @@ export default function App() {
         carregarDadosRef.current();
       }
     };
+    const handleAuthUnauthorized = () => {
+      encerrarSessaoLocal();
+    };
     window.addEventListener('sync-completed', handleSyncComplete);
-    return () => window.removeEventListener('sync-completed', handleSyncComplete);
+    window.addEventListener('auth-unauthorized', handleAuthUnauthorized);
+    return () => {
+      window.removeEventListener('sync-completed', handleSyncComplete);
+      window.removeEventListener('auth-unauthorized', handleAuthUnauthorized);
+    };
   }, []);
 
   // Handler de Login Sucesso
@@ -508,6 +524,7 @@ export default function App() {
       navigateTab(getFirstAllowedTab(usuario, emp || null, false));
     }
 
+    setSessaoConfirmada(false);
     // Carrega imediatamente os dados do servidor com a nova sessão autenticada
     await carregarDadosServidor();
   };
@@ -1093,6 +1110,8 @@ export default function App() {
                     activeTab={activeTab}
                     setActiveTab={navigateTab}
                     isSuperAdmin={isSuperAdminAtivo}
+                    empresaAtual={empresaAtual}
+                    onAtualizarEmpresa={handleSalvarEmpresa}
                     pedidosPendentesCount={pendentesCount}
                     pedidosEmRotaCount={emRotaCount}
                     pedidosEntreguesCount={entreguesCount}
@@ -1146,6 +1165,8 @@ export default function App() {
                     activeTab={activeTab}
                     setActiveTab={navigateTab}
                     isSuperAdmin={isSuperAdminAtivo}
+                    empresaAtual={empresaAtual}
+                    onAtualizarEmpresa={handleSalvarEmpresa}
                     pedidosPendentesCount={pendentesCount}
                     pedidosEmRotaCount={emRotaCount}
                     pedidosEntreguesCount={entreguesCount}
@@ -1168,12 +1189,25 @@ export default function App() {
                     activeTab={activeTab}
                     setActiveTab={navigateTab}
                     isSuperAdmin={isSuperAdminAtivo}
+                    empresaAtual={empresaAtual}
+                    onAtualizarEmpresa={handleSalvarEmpresa}
                     pedidosPendentesCount={pendentesCount}
                     pedidosEmRotaCount={emRotaCount}
                     pedidosEntreguesCount={entreguesCount}
                     onAcertoConcluido={() => carregarDadosServidor()}
                     onTurnoIniciado={() => carregarDadosServidor()}
                     onTurnoFechado={() => carregarDadosServidor()}
+                  />
+                )}
+
+                {activeTab === 'contas_pagar' && <ContasPagarModulo />}
+
+                {activeTab === 'contas_receber' && (
+                  <ContasReceberModulo
+                    pedidos={pedidos}
+                    usuarioLogado={usuarioLogado}
+                    empresa={empresaAtual}
+                    onClienteAtualizado={() => carregarDadosServidor()}
                   />
                 )}
 
@@ -1197,6 +1231,8 @@ export default function App() {
                     activeTab={activeTab}
                     setActiveTab={navigateTab}
                     isSuperAdmin={isSuperAdminAtivo}
+                    empresaAtual={empresaAtual}
+                    onAtualizarEmpresa={handleSalvarEmpresa}
                     pedidosPendentesCount={pendentesCount}
                     pedidosEmRotaCount={emRotaCount}
                     pedidosEntreguesCount={entreguesCount}
@@ -1215,6 +1251,8 @@ export default function App() {
                     activeTab={activeTab}
                     setActiveTab={navigateTab}
                     isSuperAdmin={isSuperAdminAtivo}
+                    empresaAtual={empresaAtual}
+                    onAtualizarEmpresa={handleSalvarEmpresa}
                     pedidosPendentesCount={pendentesCount}
                     pedidosEmRotaCount={emRotaCount}
                     pedidosEntreguesCount={entreguesCount}
@@ -1232,7 +1270,6 @@ export default function App() {
                 {(activeTab === 'cad_produtos' ||
                   activeTab === 'cad_tabelas' ||
                   activeTab === 'cad_clientes' ||
-                  activeTab === 'cad_regras' ||
                   activeTab === 'cad_colaboradores' ||
                   activeTab === 'cad_usuarios' ||
                   activeTab === 'cad_cargos' ||
@@ -1244,8 +1281,6 @@ export default function App() {
                         ? 'TABELAS'
                         : activeTab === 'cad_clientes'
                         ? 'CLIENTES'
-                        : activeTab === 'cad_regras'
-                        ? 'REGRAS'
                         : activeTab === 'cad_colaboradores' || activeTab === 'cad_usuarios' || activeTab === 'cad_cargos'
                         ? 'EQUIPE'
                         : activeTab === 'cad_veiculos'
@@ -1275,6 +1310,8 @@ export default function App() {
                     activeTab={activeTab}
                     setActiveTab={navigateTab}
                     isSuperAdmin={isSuperAdminAtivo}
+                    empresaAtual={empresaAtual}
+                    onAtualizarEmpresa={handleSalvarEmpresa}
                     pedidosPendentesCount={pendentesCount}
                     pedidosEmRotaCount={emRotaCount}
                     pedidosEntreguesCount={entreguesCount}
@@ -1298,12 +1335,26 @@ export default function App() {
                   />
                 )}
 
+                {activeTab === 'config_regras' && (
+                  <RegrasNegocioCadastro
+                    produtos={produtos}
+                    podeEditar={Boolean(
+                      isSuperAdminAtivo ||
+                        usuarioLogado?.perfil === 'ADMIN' ||
+                        usuarioLogado?.perfil === 'SUPER_ADMIN' ||
+                        usuarioLogado?.permissoes?.configurarRegrasNegocio
+                    )}
+                  />
+                )}
+
                 {activeTab === 'plano' && (
                   <MeuPlanoModulo
                     usuarioLogado={usuarioLogado}
                     activeTab={activeTab}
                     setActiveTab={navigateTab}
                     isSuperAdmin={isSuperAdminAtivo}
+                    empresaAtual={empresaAtual}
+                    onAtualizarEmpresa={handleSalvarEmpresa}
                     pedidosPendentesCount={pendentesCount}
                     pedidosEmRotaCount={emRotaCount}
                     pedidosEntreguesCount={entreguesCount}
@@ -1317,6 +1368,8 @@ export default function App() {
                     activeTab={activeTab}
                     setActiveTab={navigateTab}
                     isSuperAdmin={isSuperAdminAtivo}
+                    empresaAtual={empresaAtual}
+                    onAtualizarEmpresa={handleSalvarEmpresa}
                     pedidosPendentesCount={pendentesCount}
                     pedidosEmRotaCount={emRotaCount}
                     pedidosEntreguesCount={entreguesCount}

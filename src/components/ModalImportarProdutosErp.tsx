@@ -1,4 +1,5 @@
 import React, { useState } from 'react';
+import { TABLE_TH_CLASS, TABLE_THEAD_CLASS, TABLE_TR_CLASS } from './DataTable';
 import {
   X,
   UploadCloud,
@@ -588,27 +589,27 @@ export const ModalImportarProdutosErp: React.FC<Props> = ({
                 </p>
               </div>
             ) : (
-              <div className="border border-slate-200 rounded-xl overflow-x-auto shadow-xs max-h-64 overflow-y-auto">
+              <div className="border border-slate-200 dark:border-slate-700 rounded-xl overflow-x-auto shadow-xs max-h-64 overflow-y-auto">
                 <table className="w-full text-left text-xs border-collapse">
-                  <thead className="bg-slate-900 text-white font-bold sticky top-0">
+                  <thead className={TABLE_THEAD_CLASS}>
                     <tr>
-                      <th className="py-2 px-2.5">Código / EAN</th>
-                      <th className="py-2 px-2.5">Nome</th>
-                      <th className="py-2 px-2.5">Preço</th>
-                      <th className="py-2 px-2.5">Completo</th>
-                      <th className="py-2 px-2.5">Custo</th>
-                      <th className="py-2 px-2.5">Categoria / Tipo</th>
-                      <th className="py-2 px-2.5">Casco</th>
-                      <th className="py-2 px-2.5 text-center">Estoque</th>
-                      <th className="py-2 px-2.5 text-center">Status</th>
+                      <th scope="col" className={TABLE_TH_CLASS}>Código / EAN</th>
+                      <th scope="col" className={TABLE_TH_CLASS}>Nome</th>
+                      <th scope="col" className={TABLE_TH_CLASS}>Preço</th>
+                      <th scope="col" className={TABLE_TH_CLASS}>Completo</th>
+                      <th scope="col" className={TABLE_TH_CLASS}>Custo</th>
+                      <th scope="col" className={TABLE_TH_CLASS}>Categoria / Tipo</th>
+                      <th scope="col" className={TABLE_TH_CLASS}>Casco</th>
+                      <th scope="col" className={`${TABLE_TH_CLASS} text-center`}>Estoque</th>
+                      <th scope="col" className={`${TABLE_TH_CLASS} text-center`}>Status</th>
                     </tr>
                   </thead>
-                  <tbody className="divide-y divide-slate-200 bg-[#eaecf0]">
+                  <tbody className="divide-y divide-slate-200 dark:divide-slate-800 bg-white dark:bg-slate-900">
                     {itensPrevia.map((item, idx) => (
                       <tr
                         key={idx}
-                        className={`hover:bg-slate-50 transition-colors ${
-                          !item.valido ? 'bg-rose-50/70 text-rose-900' : ''
+                        className={`${TABLE_TR_CLASS} ${
+                          !item.valido ? 'bg-rose-50/70 dark:bg-rose-950/30 text-rose-900 dark:text-rose-200' : ''
                         }`}
                       >
                         <td className="py-1.5 px-2.5 font-mono font-bold text-slate-700">
