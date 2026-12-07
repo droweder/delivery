@@ -3753,6 +3753,10 @@ app.get('/favicon.ico', (req, res) => res.status(204).end());
 app.use('/api/ocr', express.json({ limit: '20mb' }));
 app.use('/api/ocr', express.urlencoded({ limit: '20mb', extended: true }));
 
+// Limite estendido de 10MB para upload de logotipo da empresa
+app.use('/api/superadmin/empresas/logo', express.json({ limit: '10mb' }));
+app.use('/api/superadmin/empresas/logo', express.urlencoded({ limit: '10mb', extended: true }));
+
 // Limite geral restritivo de 1MB para todas as demais rotas (proteção contra DoS e Payload Bombing)
 app.use(express.json({ limit: '1mb' }));
 app.use(express.urlencoded({ limit: '1mb', extended: true }));

@@ -116,7 +116,7 @@ function abrirJanelaImpressaoHtml(html: string): boolean {
   }
 }
 
-function getEmpresaHeaderInfo(empresa?: Empresa | null): { nome: string; telefone: string; cidadeUf: string } {
+function getEmpresaHeaderInfo(empresa?: Empresa | null): { nome: string; telefone: string; cidadeUf: string; logoUrl?: string } {
   let emp = empresa;
   if (!emp && typeof window !== 'undefined') {
     try {
@@ -125,11 +125,22 @@ function getEmpresaHeaderInfo(empresa?: Empresa | null): { nome: string; telefon
     } catch {}
   }
   const nomeFallback = typeof window !== 'undefined' ? localStorage.getItem('delivery_empresa_nome') : null;
+  const rawLogo = emp?.configuracoes?.logoUrl?.trim();
+  const logoUrl =
+    rawLogo && (/^https?:\/\//i.test(rawLogo) || rawLogo.startsWith('data:image/'))
+      ? rawLogo
+      : undefined;
   return {
     nome: (emp?.nomeFantasia || nomeFallback || 'DISK ENTREGA & CONVENIÊNCIA').toUpperCase(),
     telefone: emp?.telefone || '(11) 98765-4321',
     cidadeUf: emp?.cidade ? `${emp.cidade}${emp.estado ? ` - ${emp.estado}` : ''}` : 'Delivery & Atendimento',
+    logoUrl,
   };
+}
+
+function renderLogoHtml(logoUrl?: string): string {
+  if (!logoUrl) return '';
+  return `<div class="center" style="margin-bottom: 6px;"><img src="${escapeHtml(logoUrl)}" alt="Logo" style="max-width: 140px; max-height: 64px; object-fit: contain; filter: grayscale(100%) contrast(120%);" /></div>`;
 }
 
 export function formatarMoeda(valor: number): string {
@@ -381,6 +392,7 @@ export function imprimirComanda(pedido: Pedido, empresa?: Empresa | null): boole
         </style>
       </head>
       <body>
+        ${renderLogoHtml(infoEmp.logoUrl)}
         <div class="center bold" style="font-size: 14px;">${escapeHtml(infoEmp.nome)}</div>
         <div class="center">${escapeHtml(infoEmp.cidadeUf)}</div>
         <div class="center">Tel / WhatsApp: ${escapeHtml(infoEmp.telefone)}</div>
@@ -515,6 +527,7 @@ function imprimirDocumentoTermico80mm(titulo: string, corpoHtml: string, empresa
         </style>
       </head>
       <body>
+        ${renderLogoHtml(infoEmp.logoUrl)}
         <div class="center bold" style="font-size: 14px;">${escapeHtml(infoEmp.nome)}</div>
         <div class="center">${escapeHtml(infoEmp.cidadeUf)}</div>
         <div class="center">Tel / WhatsApp: ${escapeHtml(infoEmp.telefone)}</div>

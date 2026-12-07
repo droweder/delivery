@@ -86,6 +86,17 @@ const RastreioPublicoPedido = lazy(() =>
   import('./components/RastreioPublicoPedido').then((m) => ({ default: m.RastreioPublicoPedido }))
 );
 
+const RESERVED_APP_SEGMENTS = new Set([
+  'api',
+  'rastreio',
+  'loja',
+  'login',
+  'assets',
+  'sw.js',
+  'manifest.json',
+  'favicon.ico',
+]);
+
 function parsePublicRoute(): { tipo: 'loja'; slug: string } | { tipo: 'rastreio'; token: string } | null {
   if (typeof window === 'undefined') return null;
   const params = new URLSearchParams(window.location.search);
@@ -94,9 +105,12 @@ function parsePublicRoute(): { tipo: 'loja'; slug: string } | { tipo: 'rastreio'
   const rastreioParam = params.get('rastreio');
   if (rastreioParam) return { tipo: 'rastreio', token: rastreioParam };
 
-  const parts = window.location.pathname.replace(/^\/+|\/+$/g, '').split('/');
+  const parts = window.location.pathname.replace(/^\/+|\/+$/g, '').split('/').filter(Boolean);
   if (parts[0] === 'loja' && parts[1]) return { tipo: 'loja', slug: decodeURIComponent(parts[1]) };
   if (parts[0] === 'rastreio' && parts[1]) return { tipo: 'rastreio', token: decodeURIComponent(parts[1]) };
+  if (parts.length === 1 && !RESERVED_APP_SEGMENTS.has(parts[0].toLowerCase()) && !parseTabFromUrl()) {
+    return { tipo: 'loja', slug: decodeURIComponent(parts[0]) };
+  }
   return null;
 }
 

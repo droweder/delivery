@@ -602,13 +602,58 @@ export const SuperAdminHub: React.FC<SuperAdminHubProps> = ({
   const copiarLinkLoja = async (slug: string) => {
     const clean = slug.trim();
     if (!clean) return;
-    const url = `${window.location.origin}/loja/${clean}`;
+    const url = `${window.location.origin}/${clean}`;
     try {
       await navigator.clipboard.writeText(url);
-      toast.sucesso(`Link copiado: /loja/${clean}`);
+      toast.sucesso(`Link copiado: /${clean}`);
     } catch {
       toast.aviso(`Copie manualmente: ${url}`);
     }
+  };
+
+  const comprimirLogoSeNecessario = async (file: File): Promise<string> => {
+    const dataUrlOriginal = await new Promise<string>((resolve, reject) => {
+      const reader = new FileReader();
+      reader.onload = () => resolve(String(reader.result || ''));
+      reader.onerror = () => reject(new Error('Falha ao ler arquivo de imagem.'));
+      reader.readAsDataURL(file);
+    });
+
+    // SVGs e imagens pequenas (até 300 KB) são enviadas sem recompressão
+    if (file.type === 'image/svg+xml' || file.size <= 300 * 1024) {
+      return dataUrlOriginal;
+    }
+
+    return new Promise<string>((resolve) => {
+      const img = new Image();
+      img.onload = () => {
+        const maxDim = 1024;
+        let { width, height } = img;
+        if (width > maxDim || height > maxDim) {
+          const ratio = Math.min(maxDim / width, maxDim / height);
+          width = Math.max(1, Math.round(width * ratio));
+          height = Math.max(1, Math.round(height * ratio));
+        }
+        const canvas = document.createElement('canvas');
+        canvas.width = width;
+        canvas.height = height;
+        const ctx = canvas.getContext('2d');
+        if (!ctx) {
+          resolve(dataUrlOriginal);
+          return;
+        }
+        ctx.drawImage(img, 0, 0, width, height);
+        const targetType = file.type === 'image/png' ? 'image/png' : 'image/webp';
+        let compressed = canvas.toDataURL(targetType, 0.85);
+        // Se PNG ainda ficar grande (> 1.5MB em base64), converte para WebP com transparência
+        if (compressed.length > 1.5 * 1024 * 1024) {
+          compressed = canvas.toDataURL('image/webp', 0.82);
+        }
+        resolve(compressed.length < dataUrlOriginal.length ? compressed : dataUrlOriginal);
+      };
+      img.onerror = () => resolve(dataUrlOriginal);
+      img.src = dataUrlOriginal;
+    });
   };
 
   const handleUploadLogoArquivo = async (file: File) => {
@@ -619,20 +664,28 @@ export const SuperAdminHub: React.FC<SuperAdminHubProps> = ({
     }
     setEnviandoLogo(true);
     try {
-      const dataUrl = await new Promise<string>((resolve, reject) => {
-        const reader = new FileReader();
-        reader.onload = () => resolve(String(reader.result || ''));
-        reader.onerror = () => reject(new Error('Falha ao ler arquivo de imagem.'));
-        reader.readAsDataURL(file);
-      });
+      const dataUrl = await comprimirLogoSeNecessario(file);
 
       const res = await fetch('/api/superadmin/empresas/logo', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ dataUrl, empresaId: empresaEditando?.id || 'nova' }),
       });
-      const json = await res.json();
-      if (!res.ok) throw new Error(json?.error || 'Falha ao enviar logotipo.');
+      const rawText = await res.text();
+      let json: any = {};
+      try {
+        json = rawText ? JSON.parse(rawText) : {};
+      } catch {
+        json = {};
+      }
+      if (!res.ok) {
+        throw new Error(
+          json?.error ||
+            (res.status === 413
+              ? 'Imagem muito grande para envio. Tente uma imagem menor ou otimizada.'
+              : 'Falha ao enviar logotipo.')
+        );
+      }
       if (json.logoUrl) {
         setFormLogoUrl(json.logoUrl);
         toast.sucesso(
@@ -1665,7 +1718,7 @@ Em caso de dúvidas, estamos à disposição!`;
                                 title="Copiar link da loja online"
                               >
                                 <Globe className="w-3 h-3" />
-                                <span>/loja/{emp.slug}</span>
+                                <span>/{emp.slug}</span>
                                 <Copy className="w-2.5 h-2.5" />
                               </button>
                             )}
@@ -2090,12 +2143,12 @@ Em caso de dúvidas, estamos à disposição!`;
                             <span>Copiar link</span>
                           </button>
                           <a
-                            href={`/loja/${formSlug.trim()}`}
+                            href={`/${formSlug.trim()}`}
                             target="_blank"
                             rel="noreferrer"
                             className="inline-flex items-center gap-1 text-[10px] font-bold text-amber-400 hover:underline"
                           >
-                            <span>Abrir /loja/{formSlug.trim()}</span>
+                            <span>Abrir /{formSlug.trim()}</span>
                             <ExternalLink className="w-3 h-3" />
                           </a>
                         </div>
@@ -2177,7 +2230,7 @@ Em caso de dúvidas, estamos à disposição!`;
                     <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
                       <div>
                         <div className="flex items-center justify-between mb-1">
-                          <label className="block font-bold text-slate-400">Slug da Loja (/loja/...)</label>
+                          <label className="block font-bold text-slate-400">Slug da Loja (/...)</label>
                           <button
                             type="button"
                             onClick={() => {

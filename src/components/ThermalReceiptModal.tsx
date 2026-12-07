@@ -115,6 +115,13 @@ export const ThermalReceiptModal: React.FC<Props> = ({ pedido, empresa: empresaP
         <div className="p-3 bg-slate-100 max-h-[62vh] overflow-y-auto">
           <div className="bg-[#eaecf0] p-3.5 rounded-lg shadow-xs border border-slate-200 font-mono text-[11px] text-slate-800 space-y-2.5">
             <div className="text-center border-b border-dashed border-slate-300 pb-2">
+              {empresaInfo?.configuracoes?.logoUrl && (
+                <img
+                  src={empresaInfo.configuracoes.logoUrl}
+                  alt={nomeExibicao}
+                  className="max-h-14 max-w-[140px] mx-auto mb-1.5 object-contain grayscale contrast-125"
+                />
+              )}
               <div className="font-black text-xs tracking-wider uppercase text-slate-900">{nomeExibicao}</div>
               <div className="text-[10px] text-slate-500">{subtituloExibicao}</div>
               <div className="text-[10px] text-slate-500">WhatsApp / Tel: {telefoneExibicao}</div>

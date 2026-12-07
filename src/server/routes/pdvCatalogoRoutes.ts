@@ -1142,7 +1142,6 @@ export function registerPdvCatalogoRoutes(app: Express, ctx: ServerRouteContext)
           if (!ctx.belongsToTenant(p.empresaId, emp.id)) return false;
           if (p.tipoItem === 'INSUMO_MATERIA_PRIMA') return false;
           if (p.exibirNoCatalogo === false) return false;
-          if (bloquearSemEstoque && !p.geraOpAutomatica && (p.estoqueCheio ?? 0) <= 0) return false;
           return true;
         })
         .map((p: Produto) => ({
@@ -1160,6 +1159,7 @@ export function registerPdvCatalogoRoutes(app: Express, ctx: ServerRouteContext)
           descricao: p.descricao,
           maisUtilizado: p.maisUtilizado,
           estoqueDisponivel: p.estoqueCheio,
+          esgotado: bloquearSemEstoque && !p.geraOpAutomatica && !p.ehCombo && (p.estoqueCheio ?? 0) <= 0,
           ehCombo: p.ehCombo,
           itensCombo: p.itensCombo,
           promocaoRotulo: rotuloPromocao(emp.configuracoes?.promocoes, p.id, hoje),
@@ -1397,7 +1397,7 @@ export function registerPdvCatalogoRoutes(app: Express, ctx: ServerRouteContext)
         if (!prod) {
           return res.status(400).json({ error: `Produto indisponível (${produtoId}).` });
         }
-        if (bloquearSemEstoque && !prod.geraOpAutomatica && (prod.estoqueCheio ?? 0) < qtdTotal) {
+        if (bloquearSemEstoque && !prod.geraOpAutomatica && !prod.ehCombo && (prod.estoqueCheio ?? 0) < qtdTotal) {
           return res.status(400).json({
             error: `Estoque insuficiente para ${prod.nome} (disponível: ${prod.estoqueCheio ?? 0}).`,
           });

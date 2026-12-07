@@ -443,8 +443,8 @@ export const RegrasNegocioCadastro: React.FC<Props> = ({ produtos, podeEditar, b
 
   const urlCatalogoPublico =
     typeof window !== 'undefined' && form.slug
-      ? `${window.location.origin}/loja/${form.slug}`
-      : `/loja/${form.slug || empresa?.id || ''}`;
+      ? `${window.location.origin}/${form.slug}`
+      : `/${form.slug || empresa?.id || ''}`;
 
   const copiarUrlCatalogo = async () => {
     try {

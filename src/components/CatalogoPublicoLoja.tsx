@@ -59,6 +59,7 @@ interface ProdutoPublico {
   descricao?: string;
   maisUtilizado?: boolean;
   estoqueDisponivel?: number;
+  esgotado?: boolean;
   ehCombo?: boolean;
   itensCombo?: Array<{ produtoId: string; produtoNome?: string; quantidade: number }>;
   promocaoRotulo?: string | null;
@@ -102,7 +103,9 @@ function resolverSlugAtual(propSlug?: string): string {
   if (typeof window === 'undefined') return '';
   const match = window.location.pathname.match(/\/loja\/([^/?#]+)/i);
   if (match && match[1]) return decodeURIComponent(match[1]);
-  const query = new URLSearchParams(window.location.search).get('slug');
+  const parts = window.location.pathname.replace(/^\/+|\/+$/g, '').split('/').filter(Boolean);
+  if (parts.length === 1 && parts[0]) return decodeURIComponent(parts[0]);
+  const query = new URLSearchParams(window.location.search).get('slug') || new URLSearchParams(window.location.search).get('loja');
   return query ? query.trim() : '';
 }
 
@@ -1183,13 +1186,13 @@ export const CatalogoPublicoLoja: React.FC<Props> = ({ slug: slugProp, onAbrirRa
                         <button
                           type="button"
                           onClick={() => setProdutoDetalhe(prod)}
-                          className="w-full h-40 rounded-xl bg-slate-100 border border-slate-200/80 overflow-hidden relative flex items-center justify-center group cursor-pointer"
+                          className="w-full h-44 rounded-xl bg-white border border-slate-200/80 overflow-hidden relative flex items-center justify-center group cursor-pointer"
                         >
                           {prod.imagemUrl ? (
                             <img
                               src={prod.imagemUrl}
                               alt={prod.nome}
-                              className="w-full h-full object-cover group-hover:scale-105 transition-transform duration-300"
+                              className="w-full h-full object-contain p-2 group-hover:scale-105 transition-transform duration-300"
                               loading="lazy"
                             />
                           ) : (
@@ -1198,6 +1201,11 @@ export const CatalogoPublicoLoja: React.FC<Props> = ({ slug: slugProp, onAbrirRa
                           {prod.maisUtilizado && (
                             <span className="absolute top-2 left-2 px-2 py-0.5 rounded-full bg-amber-400 text-slate-950 text-[10px] font-black inline-flex items-center gap-1 shadow-xs">
                               <Star className="w-3 h-3 fill-slate-950" /> Mais pedido
+                            </span>
+                          )}
+                          {prod.esgotado && (
+                            <span className="absolute bottom-2 right-2 px-2 py-0.5 rounded-full bg-rose-600 text-white text-[10px] font-black shadow-xs">
+                              Esgotado
                             </span>
                           )}
                           {prod.ehCombo && (
@@ -1268,10 +1276,15 @@ export const CatalogoPublicoLoja: React.FC<Props> = ({ slug: slugProp, onAbrirRa
                           ) : (
                             <button
                               type="button"
+                              disabled={Boolean(prod.esgotado)}
                               onClick={() => adicionarItem(prod, 'RECARGA')}
-                              className="px-3.5 py-2 rounded-xl bg-blue-600 hover:bg-blue-700 text-white font-black text-xs cursor-pointer"
+                              className={`px-3.5 py-2 rounded-xl font-black text-xs ${
+                                prod.esgotado
+                                  ? 'bg-slate-200 text-slate-500 cursor-not-allowed'
+                                  : 'bg-blue-600 hover:bg-blue-700 text-white cursor-pointer'
+                              }`}
                             >
-                              + Adicionar
+                              {prod.esgotado ? 'Esgotado' : '+ Adicionar'}
                             </button>
                           )}
                         </div>
@@ -1308,10 +1321,15 @@ export const CatalogoPublicoLoja: React.FC<Props> = ({ slug: slugProp, onAbrirRa
                             ) : (
                               <button
                                 type="button"
+                                disabled={Boolean(prod.esgotado)}
                                 onClick={() => adicionarItem(prod, 'COMPLETO')}
-                                className="px-3 py-1.5 rounded-xl bg-amber-600 hover:bg-amber-700 text-white font-bold text-xs cursor-pointer"
+                                className={`px-3 py-1.5 rounded-xl font-bold text-xs ${
+                                  prod.esgotado
+                                    ? 'bg-slate-200 text-slate-500 cursor-not-allowed'
+                                    : 'bg-amber-600 hover:bg-amber-700 text-white cursor-pointer'
+                                }`}
                               >
-                                + c/ Casco
+                                {prod.esgotado ? 'Esgotado' : '+ c/ Casco'}
                               </button>
                             )}
                           </div>
@@ -1353,12 +1371,12 @@ export const CatalogoPublicoLoja: React.FC<Props> = ({ slug: slugProp, onAbrirRa
       {produtoDetalhe && (
         <div className="fixed inset-0 z-50 bg-slate-950/75 backdrop-blur-xs flex items-center justify-center p-3 sm:p-4">
           <div className="bg-white rounded-2xl border border-slate-200 shadow-2xl w-full max-w-lg overflow-hidden">
-            <div className="relative h-60 bg-slate-100 flex items-center justify-center">
+            <div className="relative h-64 bg-white border-b border-slate-100 flex items-center justify-center">
               {produtoDetalhe.imagemUrl ? (
                 <img
                   src={produtoDetalhe.imagemUrl}
                   alt={produtoDetalhe.nome}
-                  className="w-full h-full object-cover"
+                  className="w-full h-full object-contain p-3"
                 />
               ) : (
                 <Package className="w-16 h-16 text-slate-300" />
@@ -1402,15 +1420,22 @@ export const CatalogoPublicoLoja: React.FC<Props> = ({ slug: slugProp, onAbrirRa
                 <div className="flex items-center gap-2">
                   <button
                     type="button"
+                    disabled={Boolean(produtoDetalhe.esgotado)}
                     onClick={() => {
                       adicionarItem(produtoDetalhe, 'RECARGA');
                       setProdutoDetalhe(null);
                     }}
-                    className="px-4 py-2.5 rounded-xl bg-blue-600 hover:bg-blue-700 text-white font-black text-xs cursor-pointer"
+                    className={`px-4 py-2.5 rounded-xl font-black text-xs ${
+                      produtoDetalhe.esgotado
+                        ? 'bg-slate-200 text-slate-500 cursor-not-allowed'
+                        : 'bg-blue-600 hover:bg-blue-700 text-white cursor-pointer'
+                    }`}
                   >
-                    + Adicionar {produtoDetalhe.permiteVendaCasco && produtoDetalhe.tipoVasilhame !== 'NENHUM' ? 'Recarga' : 'ao Pedido'}
+                    {produtoDetalhe.esgotado
+                      ? 'Produto Esgotado'
+                      : `+ Adicionar ${produtoDetalhe.permiteVendaCasco && produtoDetalhe.tipoVasilhame !== 'NENHUM' ? 'Recarga' : 'ao Pedido'}`}
                   </button>
-                  {produtoDetalhe.permiteVendaCasco && produtoDetalhe.tipoVasilhame !== 'NENHUM' && (
+                  {produtoDetalhe.permiteVendaCasco && produtoDetalhe.tipoVasilhame !== 'NENHUM' && !produtoDetalhe.esgotado && (
                     <button
                       type="button"
                       onClick={() => {
