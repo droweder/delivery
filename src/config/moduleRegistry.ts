@@ -24,7 +24,15 @@ import {
 import { Empresa, MainTab, ModuloSistema, Usuario } from '../types';
 import { empresaPossuiModulo } from './modulesCatalog';
 
-export type ModuleMenuGroup = 'operacional' | 'financeiro' | 'estoque' | 'cadastros' | 'gestao';
+export type ModuleMenuGroup =
+  | 'vendas'
+  | 'logistica'
+  | 'producao_estoque'
+  | 'financeiro'
+  | 'catalogo'
+  | 'clientes_bairros'
+  | 'equipe_frota'
+  | 'gestao';
 
 export interface ModuleTabDefinition {
   id: MainTab;
@@ -63,7 +71,7 @@ export const MODULE_TABS: ModuleTabDefinition[] = [
     shortLabel: 'PDV',
     subtitle: 'Emissão rápida de vendas e atendimento ao cliente',
     descricao: 'Emissão rápida de vendas e atendimento ao cliente',
-    group: 'operacional',
+    group: 'vendas',
     icon: ShoppingBag,
     color: 'text-amber-400',
     badgeType: 'pendentes',
@@ -78,7 +86,7 @@ export const MODULE_TABS: ModuleTabDefinition[] = [
     shortLabel: 'Pedidos',
     subtitle: 'Consulta, correção e cancelamento dos pedidos',
     descricao: 'Lista completa de pedidos, com edição e cancelamento',
-    group: 'operacional',
+    group: 'vendas',
     icon: ClipboardList,
     color: 'text-blue-400',
     canUserAccess: (u, isSuper) =>
@@ -94,7 +102,7 @@ export const MODULE_TABS: ModuleTabDefinition[] = [
     shortLabel: 'Produção',
     subtitle: 'Ordens de produção, preparo e consumo de insumos',
     descricao: 'Ordens de produção, receitas e fichas técnicas',
-    group: 'operacional',
+    group: 'producao_estoque',
     icon: Factory,
     color: 'text-orange-400',
     canUserAccess: (u, isSuper) =>
@@ -110,7 +118,7 @@ export const MODULE_TABS: ModuleTabDefinition[] = [
     shortLabel: 'Despacho',
     subtitle: 'Controle de entregadores e despacho em tempo real',
     descricao: 'Despacho Kanban e rastreamento de entregas',
-    group: 'operacional',
+    group: 'logistica',
     icon: Truck,
     color: 'text-sky-400',
     badgeType: 'emRota',
@@ -125,7 +133,7 @@ export const MODULE_TABS: ModuleTabDefinition[] = [
     shortLabel: 'Acerto',
     subtitle: 'Acerto de entregadores, jornadas de frota e histórico',
     descricao: 'Conferência de caixa dos entregadores e jornadas de frota',
-    group: 'operacional',
+    group: 'logistica',
     icon: DollarSign,
     color: 'text-emerald-400',
     badgeType: 'entregues',
@@ -181,7 +189,7 @@ export const MODULE_TABS: ModuleTabDefinition[] = [
     shortLabel: 'Estoque',
     subtitle: 'Saldos físicos, matérias-primas e histórico de movimentações',
     descricao: 'Saldos de produtos, matérias-primas e movimentos',
-    group: 'estoque',
+    group: 'producao_estoque',
     icon: Boxes,
     color: 'text-amber-400',
     canUserAccess: (u, isSuper) =>
@@ -194,7 +202,7 @@ export const MODULE_TABS: ModuleTabDefinition[] = [
     shortLabel: 'Vasilhames',
     subtitle: 'Gestão de retornáveis, botijões P13, galões 20L e comodatos',
     descricao: 'Balanço de botijões P13, P45, galões 20L e cascos',
-    group: 'estoque',
+    group: 'producao_estoque',
     icon: Layers,
     color: 'text-indigo-400',
     canUserAccess: (u, isSuper) =>
@@ -233,7 +241,7 @@ export const MODULE_TABS: ModuleTabDefinition[] = [
     shortLabel: 'Produtos',
     subtitle: 'Catálogo, preços, saldo e ficha técnica',
     descricao: 'Cadastro de produtos e insumos',
-    group: 'cadastros',
+    group: 'catalogo',
     icon: Package,
     color: 'text-amber-400',
     canUserAccess: acessoCadastro,
@@ -245,7 +253,7 @@ export const MODULE_TABS: ModuleTabDefinition[] = [
     shortLabel: 'Tabelas',
     subtitle: 'Delivery, balcão e atacado',
     descricao: 'Preços por tabela comercial',
-    group: 'cadastros',
+    group: 'catalogo',
     icon: Tags,
     color: 'text-amber-300',
     canUserAccess: (u, isSuper) => isSuper || u.perfil === 'ADMIN',
@@ -257,7 +265,7 @@ export const MODULE_TABS: ModuleTabDefinition[] = [
     shortLabel: 'Clientes',
     subtitle: 'Cadastro, endereço, cashback e último pedido',
     descricao: 'Cadastro de clientes',
-    group: 'cadastros',
+    group: 'clientes_bairros',
     icon: Users,
     color: 'text-blue-400',
     canUserAccess: acessoCadastro,
@@ -269,7 +277,7 @@ export const MODULE_TABS: ModuleTabDefinition[] = [
     shortLabel: 'Equipe',
     subtitle: 'Colaboradores, usuários e cargos',
     descricao: 'Colaboradores, usuários e cargos',
-    group: 'cadastros',
+    group: 'equipe_frota',
     icon: UserCheck,
     color: 'text-cyan-400',
     canUserAccess: acessoCadastro,
@@ -281,7 +289,7 @@ export const MODULE_TABS: ModuleTabDefinition[] = [
     shortLabel: 'Usuários',
     subtitle: 'Acessos, senha e permissões',
     descricao: 'Usuários e permissões',
-    group: 'cadastros',
+    group: 'equipe_frota',
     hiddenInMenu: true,
     icon: ShieldCheck,
     color: 'text-indigo-400',
@@ -294,7 +302,7 @@ export const MODULE_TABS: ModuleTabDefinition[] = [
     shortLabel: 'Cargos',
     subtitle: 'Funções, setor e ocupação',
     descricao: 'Cargos e ocupação',
-    group: 'cadastros',
+    group: 'equipe_frota',
     hiddenInMenu: true,
     icon: Briefcase,
     color: 'text-slate-300',
@@ -307,7 +315,7 @@ export const MODULE_TABS: ModuleTabDefinition[] = [
     shortLabel: 'Veículos',
     subtitle: 'Frota, placa, odômetro e revisão',
     descricao: 'Cadastro da frota',
-    group: 'cadastros',
+    group: 'equipe_frota',
     icon: Car,
     color: 'text-orange-400',
     canUserAccess: acessoCadastro,
@@ -319,7 +327,7 @@ export const MODULE_TABS: ModuleTabDefinition[] = [
     shortLabel: 'Bairros',
     subtitle: 'Regiões atendidas, prazo e taxa de entrega',
     descricao: 'Bairros e taxas de entrega',
-    group: 'cadastros',
+    group: 'clientes_bairros',
     icon: MapPin,
     color: 'text-rose-400',
     canUserAccess: acessoCadastro,
@@ -356,7 +364,7 @@ export const MODULE_TABS: ModuleTabDefinition[] = [
     shortLabel: 'Entregador',
     subtitle: 'Interface mobile otimizada para campo e entregas offline',
     descricao: 'Aplicativo móvel de entregas offline-first',
-    group: 'operacional',
+    group: 'logistica',
     icon: Smartphone,
     color: 'text-amber-400',
     badgeType: 'campo',
@@ -377,10 +385,13 @@ export const MODULE_TABS_BY_ID: Record<MainTab, ModuleTabDefinition> = MODULE_TA
 );
 
 export const MODULE_GROUPS: Array<{ key: ModuleMenuGroup; title: string }> = [
-  { key: 'operacional', title: 'Operacional' },
+  { key: 'vendas', title: 'Vendas' },
+  { key: 'logistica', title: 'Logística' },
+  { key: 'producao_estoque', title: 'Produção & Estoque' },
   { key: 'financeiro', title: 'Financeiro' },
-  { key: 'estoque', title: 'Estoque' },
-  { key: 'cadastros', title: 'Cadastros' },
+  { key: 'catalogo', title: 'Catálogo' },
+  { key: 'clientes_bairros', title: 'Clientes & Bairros' },
+  { key: 'equipe_frota', title: 'Equipe & Frota' },
   { key: 'gestao', title: 'Gestão & Sistema' },
 ];
 

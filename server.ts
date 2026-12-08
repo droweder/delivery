@@ -1348,6 +1348,15 @@ async function authMiddleware(req: any, res: express.Response, next: express.Nex
       await getFreshUsuarios();
       user = usuarios.find((u) => u.id === payload.userId && u.ativo);
     }
+    if (!user && payload.login) {
+      const loginLower = String(payload.login).toLowerCase().trim();
+      user = usuarios.find(
+        (u) =>
+          u.ativo &&
+          ((u.login && u.login.toLowerCase().trim() === loginLower) ||
+            (u.email && u.email.toLowerCase().trim() === loginLower))
+      );
+    }
     if (!user) {
       return res.status(401).json({ error: 'Usuário associado à sessão não encontrado ou inativo.' });
     }

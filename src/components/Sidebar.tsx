@@ -1,13 +1,20 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import {
   ChevronRight,
   X,
   LogOut,
   Crown,
-  PinOff,
   KeyRound,
   UserCheck,
   Loader2,
+  ShoppingBag,
+  Truck,
+  Boxes,
+  Wallet,
+  Package,
+  MapPinned,
+  Users,
+  SlidersHorizontal,
 } from 'lucide-react';
 import { MainTab, Usuario } from '../types';
 import { MODULE_GROUPS, MODULE_TABS, MODULE_TABS_BY_ID, ModuleMenuGroup } from '../config/moduleRegistry';
@@ -47,6 +54,44 @@ interface MenuItem {
   descricao?: string;
 }
 
+const GROUP_STYLE_MAP: Record<
+  ModuleMenuGroup,
+  { icon: React.ComponentType<{ className?: string }>; badgeClass: string }
+> = {
+  vendas: {
+    icon: ShoppingBag,
+    badgeClass: 'bg-amber-500/15 text-amber-400 border-amber-500/30',
+  },
+  logistica: {
+    icon: Truck,
+    badgeClass: 'bg-sky-500/15 text-sky-400 border-sky-500/30',
+  },
+  producao_estoque: {
+    icon: Boxes,
+    badgeClass: 'bg-orange-500/15 text-orange-400 border-orange-500/30',
+  },
+  financeiro: {
+    icon: Wallet,
+    badgeClass: 'bg-emerald-500/15 text-emerald-400 border-emerald-500/30',
+  },
+  catalogo: {
+    icon: Package,
+    badgeClass: 'bg-violet-500/15 text-violet-400 border-violet-500/30',
+  },
+  clientes_bairros: {
+    icon: MapPinned,
+    badgeClass: 'bg-rose-500/15 text-rose-400 border-rose-500/30',
+  },
+  equipe_frota: {
+    icon: Users,
+    badgeClass: 'bg-cyan-500/15 text-cyan-400 border-cyan-500/30',
+  },
+  gestao: {
+    icon: SlidersHorizontal,
+    badgeClass: 'bg-indigo-500/15 text-indigo-400 border-indigo-500/30',
+  },
+};
+
 export const Sidebar: React.FC<SidebarProps> = ({
   activeTab,
   setActiveTab,
@@ -74,17 +119,43 @@ export const Sidebar: React.FC<SidebarProps> = ({
   const [erroPin, setErroPin] = useState<string | null>(null);
 
   const grupoDaAbaAtiva = (tab: MainTab): ModuleMenuGroup => {
-    if (tab === 'cad_usuarios' || tab === 'cad_cargos') return 'cadastros';
-    return MODULE_TABS_BY_ID[tab]?.group || 'operacional';
+    if (tab === 'cad_usuarios' || tab === 'cad_cargos') return 'equipe_frota';
+    return MODULE_TABS_BY_ID[tab]?.group || 'vendas';
   };
   const [grupoAberto, setGrupoAberto] = useState<ModuleMenuGroup | null>(() => grupoDaAbaAtiva(activeTab));
+  const [hoverExpanded, setHoverExpanded] = useState(false);
+  const collapseTimerRef = useRef<number | null>(null);
+
+  const limparTimerRecolhimento = () => {
+    if (collapseTimerRef.current !== null) {
+      window.clearTimeout(collapseTimerRef.current);
+      collapseTimerRef.current = null;
+    }
+  };
+
+  useEffect(() => {
+    return () => limparTimerRecolhimento();
+  }, []);
 
   useEffect(() => {
     setGrupoAberto(grupoDaAbaAtiva(activeTab));
   }, [activeTab]);
 
-  const isPinned = !collapsedProp;
-  const isExpanded = mobileOpen || isPinned;
+  const handleMouseEnterSidebar = () => {
+    limparTimerRecolhimento();
+    setHoverExpanded(true);
+    setCollapsedProp(false);
+  };
+
+  const handleMouseLeaveSidebar = () => {
+    limparTimerRecolhimento();
+    collapseTimerRef.current = window.setTimeout(() => {
+      setHoverExpanded(false);
+      setCollapsedProp(true);
+    }, 300);
+  };
+
+  const isExpanded = mobileOpen || hoverExpanded;
   const collapsed = !isExpanded;
 
   const menuItems: MenuItem[] = MODULE_TABS.map((def) => {
@@ -185,42 +256,21 @@ export const Sidebar: React.FC<SidebarProps> = ({
         }`}
       >
         <div className={`flex items-center ${collapsed ? 'justify-center' : 'gap-2.5 min-w-0 flex-1'}`}>
-          <button
-            type="button"
-            onClick={() => collapsed && setCollapsedProp(false)}
-            title={collapsed ? 'Expandir menu lateral' : 'MoveDelivery'}
-            className="relative h-10 w-10 rounded-xl bg-slate-800/90 border border-white/15 flex items-center justify-center overflow-hidden p-1 shrink-0 cursor-pointer hover:border-amber-400/50 transition-colors"
-          >
+          <div className="relative h-10 w-10 rounded-xl bg-slate-800/90 border border-white/15 flex items-center justify-center overflow-hidden p-1 shrink-0">
             <img
               src="https://phofwpyxbeulodrzfdjq.supabase.co/storage/v1/object/public/imagens_app/movedelivery_logo.png"
               alt="MoveDelivery"
               className="w-full h-full object-contain"
             />
-          </button>
+          </div>
           {!collapsed && (
             <div className="min-w-0 flex-1">
-              <div className="flex items-center justify-between gap-1.5">
-                <p className="text-[11px] font-extrabold text-white truncate leading-tight" title={empresaNome}>
-                  {empresaNome}
-                </p>
-              </div>
-              <span className="inline-block text-[11px] font-medium text-slate-300 leading-tight">
-                {usuarioLogado?.nome || 'Caixa'}
-              </span>
+              <p className="text-xs font-extrabold text-white truncate leading-tight" title={empresaNome}>
+                {empresaNome}
+              </p>
             </div>
           )}
         </div>
-
-        {!collapsed && (
-          <button
-            type="button"
-            onClick={() => setCollapsedProp(true)}
-            title="Recolher menu"
-            className="hidden lg:flex p-1.5 rounded-lg border border-white/15 bg-white/[0.06] text-slate-200 hover:bg-white/10 transition-all cursor-pointer shrink-0"
-          >
-            <PinOff className="w-3.5 h-3.5" />
-          </button>
-        )}
 
         {/* Close Mobile Overlay Button */}
         <button
@@ -249,57 +299,90 @@ export const Sidebar: React.FC<SidebarProps> = ({
         </div>
       )}
 
-      {/* Navigation Links Grouped (Acordeão com Triângulo ▶/▼) */}
+      {/* Navigation Links Grouped (Acordeão com Ícones por Grupo) */}
       <div className="flex-1 overflow-y-auto px-2 py-2.5 space-y-1.5 [scrollbar-width:none] [-ms-overflow-style:none] [&::-webkit-scrollbar]:hidden">
-        {grupos.map((grupo, idxGrupo) => {
+        {grupos.map((grupo) => {
           const itensDoGrupo = itensFiltrados.filter((i) => i.group === grupo.key);
           if (itensDoGrupo.length === 0) return null;
 
           const temItemAtivo = itensDoGrupo.some((i) => menuAtivo(i.id));
-          const aberto = collapsed || grupoAberto === grupo.key;
+          const aberto = !collapsed && grupoAberto === grupo.key;
           const badgeGrupo = itensDoGrupo.reduce((acc, i) => acc + (i.badge || 0), 0);
+          const groupStyle = GROUP_STYLE_MAP[grupo.key];
+          const GroupIcon = groupStyle.icon;
+
+          if (collapsed) {
+            return (
+              <button
+                key={grupo.key}
+                type="button"
+                onClick={() => {
+                  setGrupoAberto(grupo.key);
+                  handleMouseEnterSidebar();
+                }}
+                title={`${grupo.title} (${itensDoGrupo.length})`}
+                className={`relative w-full h-10 rounded-xl flex items-center justify-center transition-all cursor-pointer group ${
+                  temItemAtivo
+                    ? 'glass-pill-active text-white'
+                    : 'bg-white/[0.04] hover:bg-white/[0.1] border border-white/[0.06] text-slate-300 hover:text-white'
+                }`}
+              >
+                {temItemAtivo && (
+                  <div className="absolute left-0 top-2 bottom-2 w-1 bg-amber-400 rounded-r-full shadow-[0_0_8px_rgba(251,191,36,0.8)]" />
+                )}
+                <div
+                  className={`p-1.5 rounded-lg border transition-transform group-hover:scale-110 ${
+                    temItemAtivo ? 'bg-white/15 text-white border-white/20' : groupStyle.badgeClass
+                  }`}
+                >
+                  <GroupIcon className="w-4 h-4" />
+                </div>
+                {badgeGrupo > 0 && (
+                  <span className="absolute -top-1 -right-1 min-w-[16px] h-4 px-1 rounded-full bg-amber-400 text-slate-950 text-[9px] font-black flex items-center justify-center leading-none shadow-xs">
+                    {badgeGrupo > 99 ? '99+' : badgeGrupo}
+                  </span>
+                )}
+              </button>
+            );
+          }
 
           return (
             <div key={grupo.key} className="space-y-0.5">
-              {collapsed && idxGrupo > 0 && (
-                <div className="mx-2 my-1 border-t border-white/10" />
-              )}
-              {!collapsed && (
-                <button
-                  type="button"
-                  onClick={() => setGrupoAberto((prev) => (prev === grupo.key ? null : grupo.key))}
-                  aria-expanded={aberto}
-                  className={`w-full px-2.5 py-2 rounded-xl text-[11px] font-extrabold uppercase tracking-wider flex items-center justify-between transition-all cursor-pointer ${
-                    aberto
-                      ? 'bg-white/[0.08] text-white border border-white/10'
-                      : temItemAtivo
-                      ? 'bg-amber-400/15 text-amber-300 border border-amber-400/25'
-                      : 'text-slate-300 hover:bg-white/[0.06] hover:text-white border border-transparent'
-                  }`}
-                >
-                  <span className="flex items-center gap-2 min-w-0">
-                    <span
-                      className={`inline-block text-[9px] leading-none transition-transform duration-150 ${
-                        aberto ? 'rotate-90 text-amber-400' : 'text-slate-400'
-                      }`}
-                    >
-                      ▶
+              <button
+                type="button"
+                onClick={() => setGrupoAberto((prev) => (prev === grupo.key ? null : grupo.key))}
+                aria-expanded={aberto}
+                className={`w-full px-2 py-1.5 rounded-xl text-[11px] font-extrabold uppercase tracking-wider flex items-center justify-between transition-all cursor-pointer ${
+                  aberto
+                    ? 'bg-white/[0.08] text-white border border-white/10'
+                    : temItemAtivo
+                    ? 'bg-amber-400/15 text-amber-300 border border-amber-400/25'
+                    : 'text-slate-300 hover:bg-white/[0.06] hover:text-white border border-transparent'
+                }`}
+              >
+                <span className="flex items-center gap-2 min-w-0">
+                  <span className={`p-1 rounded-lg border shrink-0 ${groupStyle.badgeClass}`}>
+                    <GroupIcon className="w-3.5 h-3.5" />
+                  </span>
+                  <span className="truncate">{grupo.title}</span>
+                </span>
+                <span className="flex items-center gap-1.5 shrink-0">
+                  {!aberto && badgeGrupo > 0 && (
+                    <span className="px-1.5 py-0.2 rounded-full text-[10px] font-black bg-amber-400 text-slate-950">
+                      {badgeGrupo}
                     </span>
-                    <span className="truncate">{grupo.title}</span>
-                  </span>
-                  <span className="flex items-center gap-1.5 shrink-0">
-                    {!aberto && badgeGrupo > 0 && (
-                      <span className="px-1.5 py-0.2 rounded-full text-[10px] font-black bg-amber-400 text-slate-950">
-                        {badgeGrupo}
-                      </span>
-                    )}
-                    <span className="text-[10px] font-bold text-slate-400">{itensDoGrupo.length}</span>
-                  </span>
-                </button>
-              )}
+                  )}
+                  <span className="text-[10px] font-bold text-slate-400">{itensDoGrupo.length}</span>
+                  <ChevronRight
+                    className={`w-3.5 h-3.5 transition-transform duration-150 ${
+                      aberto ? 'rotate-90 text-amber-400' : 'text-slate-400'
+                    }`}
+                  />
+                </span>
+              </button>
 
               {aberto && (
-                <div className={`${!collapsed ? 'pl-2 pt-0.5 pb-1' : ''} space-y-0.5`}>
+                <div className="pl-2 pt-0.5 pb-1 space-y-0.5">
                   {itensDoGrupo.map((item) => {
                     const isActive = menuAtivo(item.id);
                     const Icon = item.icon;
@@ -308,10 +391,8 @@ export const Sidebar: React.FC<SidebarProps> = ({
                       <button
                         key={item.id}
                         onClick={() => handleSelectTab(item.id)}
-                        title={collapsed ? `${item.label}${item.badge ? ` (${item.badge})` : ''}` : item.descricao}
-                        className={`w-full flex items-center ${
-                          collapsed ? 'justify-center px-2' : 'gap-2.5 px-2.5'
-                        } py-1.5 rounded-xl text-xs font-semibold transition-all relative group cursor-pointer ${
+                        title={item.descricao}
+                        className={`w-full flex items-center gap-2.5 px-2.5 py-1.5 rounded-xl text-xs font-semibold transition-all relative group cursor-pointer ${
                           isActive
                             ? 'glass-pill-active text-white font-bold'
                             : 'text-slate-300 hover:bg-white/[0.08] hover:text-white border border-transparent hover:border-white/10'
@@ -328,26 +409,20 @@ export const Sidebar: React.FC<SidebarProps> = ({
                               isActive ? 'text-white' : 'text-slate-400 group-hover:text-blue-300'
                             }`}
                           />
-                          {/* Badge dot if collapsed */}
-                          {collapsed && item.badge !== undefined && item.badge > 0 && (
-                            <span className="absolute -top-1 -right-1.5 w-2 h-2 rounded-full bg-amber-400 animate-ping" />
-                          )}
                         </div>
 
-                        {!collapsed && (
-                          <div className="flex-1 flex items-center justify-between min-w-0 text-left">
-                            <span className="truncate">{item.label}</span>
-                            {item.badge !== undefined && item.badge > 0 && (
-                              <span
-                                className={`ml-2 px-1.5 py-0.2 rounded-full text-[10px] font-black shrink-0 ${
-                                  item.badgeClass || 'bg-slate-800 text-slate-200'
-                                }`}
-                              >
-                                {item.badge}
-                              </span>
-                            )}
-                          </div>
-                        )}
+                        <div className="flex-1 flex items-center justify-between min-w-0 text-left">
+                          <span className="truncate">{item.label}</span>
+                          {item.badge !== undefined && item.badge > 0 && (
+                            <span
+                              className={`ml-2 px-1.5 py-0.2 rounded-full text-[10px] font-black shrink-0 ${
+                                item.badgeClass || 'bg-slate-800 text-slate-200'
+                              }`}
+                            >
+                              {item.badge}
+                            </span>
+                          )}
+                        </div>
                       </button>
                     );
                   })}
@@ -485,13 +560,19 @@ export const Sidebar: React.FC<SidebarProps> = ({
         </div>
       )}
 
-      {/* Desktop Sidebar (Sticky quando fixada, Overlay quando desafixada para evitar layout shift) */}
-      <aside
-        className={`hidden lg:block top-0 h-screen shrink-0 z-40 ${
-          isPinned ? 'sticky w-64' : 'sticky w-16'
-        }`}
-      >
-        {navContent}
+      {/* Desktop Sidebar (Reserva w-16 fixa no fluxo e expande em overlay no hover para evitar layout shift) */}
+      <aside className="hidden lg:block sticky top-0 h-screen w-16 shrink-0 z-40">
+        <div
+          onMouseEnter={handleMouseEnterSidebar}
+          onMouseLeave={handleMouseLeaveSidebar}
+          className={`h-full transition-[width] duration-200 ${
+            hoverExpanded
+              ? 'absolute left-0 top-0 bottom-0 w-64 shadow-[12px_0_32px_rgba(0,0,0,0.45)]'
+              : 'w-16'
+          }`}
+        >
+          {navContent}
+        </div>
       </aside>
 
       {/* Mobile Drawer Overlay */}

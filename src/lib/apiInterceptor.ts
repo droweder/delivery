@@ -60,6 +60,10 @@ if (typeof window !== 'undefined' && window.fetch) {
 
       const response = await originalFetch(input, modifiedInit);
 
+      if (response.ok) {
+        avisouSessaoExpirada = false;
+      }
+
       if (response.status === 401 && !url.includes('/api/auth/login') && !url.includes('/api/usuarios/login-pin')) {
         if (!avisouSessaoExpirada) {
           avisouSessaoExpirada = true;

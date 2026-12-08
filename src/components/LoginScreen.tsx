@@ -51,6 +51,7 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({ onLoginSucesso }) => {
   const [sucessoBanner, setSucessoBanner] = useState<string | null>(null);
 
   // Onboarding Self-Service (14 dias grátis)
+  const [etapaCadastro, setEtapaCadastro] = useState<1 | 2>(1);
   const [cadEmpresa, setCadEmpresa] = useState('');
   const [cadCnpj, setCadCnpj] = useState('');
   const [cadTelefone, setCadTelefone] = useState('');
@@ -262,64 +263,55 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({ onLoginSucesso }) => {
   };
 
   return (
-    <div className="min-h-screen bg-slate-950 text-slate-100 flex flex-col justify-center items-center p-4 selection:bg-blue-600 selection:text-white relative overflow-hidden">
+    <div className="min-h-dvh bg-slate-950 text-slate-100 flex flex-col justify-center items-center p-3 sm:p-4 safe-pt safe-pb selection:bg-blue-600 selection:text-white relative overflow-hidden">
       {/* Glow Effects Background */}
       <div className="absolute -top-40 -left-40 w-96 h-96 bg-blue-600/15 rounded-full blur-3xl pointer-events-none" />
       <div className="absolute -bottom-40 -right-40 w-96 h-96 bg-amber-500/10 rounded-full blur-3xl pointer-events-none" />
 
-      <div className={`w-full ${modo === 'cadastro' ? 'max-w-lg' : 'max-w-md'} relative z-10 transition-all`}>
+      <div className={`w-full ${modo === 'cadastro' ? 'max-w-md sm:max-w-lg' : 'max-w-sm sm:max-w-md'} relative z-10 transition-all`}>
         {/* Brand Header */}
-        <div className="text-center mb-6">
-          <div className="inline-flex items-center justify-center mb-3">
+        <div className="text-center mb-4 sm:mb-6">
+          <div className="inline-flex items-center justify-center mb-1.5 sm:mb-2">
             <img
               src="https://phofwpyxbeulodrzfdjq.supabase.co/storage/v1/object/public/imagens_app/movedelivery_logo.png"
               alt="MoveDelivery"
-              className="h-20 sm:h-24 w-auto max-w-[280px] object-contain drop-shadow-[0_6px_24px_rgba(59,130,246,0.3)]"
+              className="h-14 sm:h-20 w-auto max-w-[220px] sm:max-w-[260px] object-contain drop-shadow-[0_6px_24px_rgba(59,130,246,0.28)]"
             />
           </div>
-          <p className="text-xs text-slate-400 mt-1 max-w-xs mx-auto">
-            Plataforma Integrada de Gestão de Entregas, PDV Rápido e Logística em Tempo Real
+          <p className="hidden sm:block text-xs text-slate-400 mt-1 max-w-xs mx-auto">
+            Gestão de Entregas, PDV Rápido e Logística em Tempo Real
           </p>
         </div>
 
         {/* Card Principal */}
-        <div className="bg-slate-900/90 backdrop-blur-md border border-slate-800 shadow-2xl rounded-3xl p-6 sm:p-7">
-          {/* Seletor Entrar / Criar Conta Grátis */}
-          {modo !== 'redefinir' ? (
-            <div className="grid grid-cols-2 gap-1.5 p-1 bg-slate-950 border border-slate-800 rounded-2xl mb-5">
+        <div className="bg-slate-900/90 backdrop-blur-md border border-slate-800 shadow-2xl rounded-2xl sm:rounded-3xl p-5 sm:p-7">
+          {modo === 'cadastro' && (
+            <div className="flex items-center justify-between mb-4 pb-3 border-b border-slate-800 gap-2">
+              <div>
+                <h2 className="text-sm sm:text-base font-black text-white flex items-center gap-1.5">
+                  <Sparkles className="w-4 h-4 text-amber-400 shrink-0" />
+                  <span>Teste Grátis 14 Dias</span>
+                </h2>
+                <p className="text-[11px] text-slate-400">
+                  Etapa {etapaCadastro} de 2 — {etapaCadastro === 1 ? 'Sua Empresa' : 'Seu Acesso'}
+                </p>
+              </div>
               <button
                 type="button"
                 onClick={() => {
                   setModo('login');
+                  setEtapaCadastro(1);
                   setErroMsg(null);
                 }}
-                className={`py-2 px-3 rounded-xl text-xs font-black flex items-center justify-center gap-1.5 transition-all cursor-pointer ${
-                  modo === 'login'
-                    ? 'bg-blue-600 text-white shadow-md'
-                    : 'text-slate-400 hover:text-white'
-                }`}
+                className="px-2.5 py-1.5 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-300 text-xs font-bold flex items-center gap-1 cursor-pointer shrink-0"
               >
-                <KeyRound className="w-3.5 h-3.5" />
-                <span>Entrar na Conta</span>
-              </button>
-              <button
-                type="button"
-                onClick={() => {
-                  setModo('cadastro');
-                  setErroMsg(null);
-                  setSucessoBanner(null);
-                }}
-                className={`py-2 px-3 rounded-xl text-xs font-black flex items-center justify-center gap-1.5 transition-all cursor-pointer ${
-                  modo === 'cadastro'
-                    ? 'bg-amber-500 text-slate-950 shadow-md'
-                    : 'text-slate-300 hover:text-amber-300'
-                }`}
-              >
-                <Sparkles className="w-3.5 h-3.5" />
-                <span>Criar Conta Grátis (14d)</span>
+                <ArrowLeft className="w-3.5 h-3.5" />
+                <span>Login</span>
               </button>
             </div>
-          ) : (
+          )}
+
+          {modo === 'redefinir' && (
             <div className="flex items-center justify-between mb-5 pb-4 border-b border-slate-800">
               <div>
                 <h2 className="text-base font-black text-white">Redefinir Senha</h2>
@@ -356,286 +348,329 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({ onLoginSucesso }) => {
 
           {/* MODO 1: LOGIN PRINCIPAL */}
           {modo === 'login' && (
-            <>
-              <div className="flex items-center justify-between mb-4 pb-3 border-b border-slate-800">
-                <div>
-                  <h2 className="text-base font-black text-white">Acessar Conta</h2>
-                  <p className="text-xs text-slate-400">Entre com seu e-mail ou login e senha</p>
-                </div>
-                <div className="p-2 bg-slate-800 rounded-xl text-blue-400 border border-slate-700">
-                  <ShieldCheck className="w-5 h-5" />
+            <form onSubmit={handleSubmeterLogin} className="space-y-4">
+              <div>
+                <label className="block text-xs font-bold text-slate-300 mb-1.5">
+                  E-mail ou Login
+                </label>
+                <div className="relative">
+                  <div className="absolute inset-y-0 left-0 pl-3.5 flex items-center pointer-events-none text-slate-500">
+                    <Mail className="w-4 h-4" />
+                  </div>
+                  <input
+                    type="text"
+                    required
+                    autoComplete="username"
+                    value={login}
+                    onChange={(e) => setLogin(e.target.value)}
+                    placeholder="ex: admin@empresa.com.br"
+                    className="w-full pl-10 pr-4 py-2.5 bg-slate-950 border border-slate-700 rounded-xl text-white placeholder-slate-500 text-sm focus:outline-none focus:ring-2 focus:ring-blue-500 focus:border-transparent transition-all"
+                  />
                 </div>
               </div>
 
-              <form onSubmit={handleSubmeterLogin} className="space-y-4">
-                <div>
-                  <label className="block text-xs font-bold text-slate-300 mb-1.5 flex items-center justify-between">
-                    <span>E-mail ou Login</span>
-                    <span className="text-[10px] text-blue-400 font-normal">Sessão Segura JWT</span>
+              <div>
+                <div className="flex items-center justify-between mb-1.5">
+                  <label className="block text-xs font-bold text-slate-300">
+                    Senha de Acesso
                   </label>
-                  <div className="relative">
-                    <div className="absolute inset-y-0 left-0 pl-3.5 flex items-center pointer-events-none text-slate-500">
-                      <Mail className="w-4 h-4" />
-                    </div>
-                    <input
-                      type="text"
-                      required
-                      autoComplete="username"
-                      value={login}
-                      onChange={(e) => setLogin(e.target.value)}
-                      placeholder="ex: admin@empresa.com.br"
-                      className="w-full pl-10 pr-4 py-2.5 bg-slate-950 border border-slate-700 rounded-xl text-white placeholder-slate-500 text-sm focus:outline-none focus:ring-2 focus:ring-blue-500 focus:border-transparent transition-all"
-                    />
-                  </div>
-                </div>
-
-                <div>
-                  <div className="flex items-center justify-between mb-1.5">
-                    <label className="block text-xs font-bold text-slate-300">
-                      Senha de Acesso
-                    </label>
-                    <button
-                      type="button"
-                      onClick={() => {
-                        setEmailRecuperacao(login.includes('@') ? login : '');
-                        setModalEsqueciAberto(true);
-                        setMsgSucessoRecuperacao(null);
-                        setTokenDevRecebido(null);
-                      }}
-                      className="text-xs text-blue-400 hover:text-blue-300 font-semibold hover:underline transition-colors cursor-pointer"
-                    >
-                      Esqueci minha senha
-                    </button>
-                  </div>
-                  <div className="relative">
-                    <div className="absolute inset-y-0 left-0 pl-3.5 flex items-center pointer-events-none text-slate-500">
-                      <Lock className="w-4 h-4" />
-                    </div>
-                    <input
-                      type={mostrarSenha ? 'text' : 'password'}
-                      required
-                      autoComplete="current-password"
-                      value={senha}
-                      onChange={(e) => setSenha(e.target.value)}
-                      placeholder="Digite sua senha"
-                      className="w-full pl-10 pr-11 py-2.5 bg-slate-950 border border-slate-700 rounded-xl text-white placeholder-slate-500 text-sm focus:outline-none focus:ring-2 focus:ring-blue-500 focus:border-transparent transition-all"
-                    />
-                    <button
-                      type="button"
-                      onClick={() => setMostrarSenha(!mostrarSenha)}
-                      title={mostrarSenha ? 'Ocultar senha' : 'Ver senha'}
-                      className="absolute inset-y-0 right-0 pr-3.5 flex items-center text-slate-400 hover:text-white transition-colors cursor-pointer"
-                    >
-                      {mostrarSenha ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
-                    </button>
-                  </div>
-                </div>
-
-                <button
-                  type="submit"
-                  disabled={carregando}
-                  className="w-full py-3 px-4 bg-gradient-to-r from-blue-600 to-blue-500 hover:from-blue-500 hover:to-blue-400 active:scale-[0.99] text-white font-black text-sm rounded-xl shadow-lg shadow-blue-600/30 transition-all flex items-center justify-center gap-2 mt-2 disabled:opacity-50 cursor-pointer"
-                >
-                  {carregando ? (
-                    <>
-                      <RefreshCw className="w-4 h-4 animate-spin" />
-                      <span>Autenticando...</span>
-                    </>
-                  ) : (
-                    <>
-                      <KeyRound className="w-4 h-4" />
-                      <span>Entrar no Sistema</span>
-                    </>
-                  )}
-                </button>
-
-                <div className="pt-2 border-t border-slate-800/80 flex items-center justify-between text-[11px]">
                   <button
                     type="button"
                     onClick={() => {
-                      setModo('redefinir');
-                      setErroMsg(null);
+                      setEmailRecuperacao(login.includes('@') ? login : '');
+                      setModalEsqueciAberto(true);
+                      setMsgSucessoRecuperacao(null);
+                      setTokenDevRecebido(null);
                     }}
-                    className="text-slate-400 hover:text-blue-300 font-semibold transition-colors cursor-pointer"
+                    className="text-xs text-blue-400 hover:text-blue-300 font-semibold hover:underline transition-colors cursor-pointer"
                   >
-                    Já tenho um código/token de recuperação
+                    Esqueci minha senha
                   </button>
+                </div>
+                <div className="relative">
+                  <div className="absolute inset-y-0 left-0 pl-3.5 flex items-center pointer-events-none text-slate-500">
+                    <Lock className="w-4 h-4" />
+                  </div>
+                  <input
+                    type={mostrarSenha ? 'text' : 'password'}
+                    required
+                    autoComplete="current-password"
+                    value={senha}
+                    onChange={(e) => setSenha(e.target.value)}
+                    placeholder="Digite sua senha"
+                    className="w-full pl-10 pr-11 py-2.5 bg-slate-950 border border-slate-700 rounded-xl text-white placeholder-slate-500 text-sm focus:outline-none focus:ring-2 focus:ring-blue-500 focus:border-transparent transition-all"
+                  />
                   <button
                     type="button"
-                    onClick={() => {
-                      setModo('cadastro');
-                      setErroMsg(null);
-                    }}
-                    className="text-amber-400 hover:text-amber-300 font-bold transition-colors cursor-pointer"
+                    onClick={() => setMostrarSenha(!mostrarSenha)}
+                    title={mostrarSenha ? 'Ocultar senha' : 'Ver senha'}
+                    className="absolute inset-y-0 right-0 pr-3.5 flex items-center text-slate-400 hover:text-white transition-colors cursor-pointer"
                   >
-                    Testar 14 dias grátis →
+                    {mostrarSenha ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
                   </button>
-                </div>
-              </form>
-            </>
-          )}
-
-          {/* MODO 2: ONBOARDING SELF-SERVICE (14 DIAS GRÁTIS) */}
-          {modo === 'cadastro' && (
-            <form onSubmit={handleSubmeterCadastroGratis} className="space-y-3 text-xs">
-              <div className="p-3 rounded-2xl bg-amber-500/10 border border-amber-500/30 flex items-center gap-2.5 text-amber-200">
-                <Sparkles className="w-4 h-4 text-amber-400 shrink-0" />
-                <span>
-                  Crie sua conta em segundos com <strong>14 dias grátis</strong> de acesso completo e entrada imediata no sistema.
-                </span>
-              </div>
-
-              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-                <div className="sm:col-span-2">
-                  <label className="block font-bold text-slate-300 mb-1">
-                    Nome da Empresa / Distribuidora *
-                  </label>
-                  <input
-                    type="text"
-                    required
-                    value={cadEmpresa}
-                    onChange={(e) => setCadEmpresa(e.target.value)}
-                    placeholder="Ex: Disk Gás & Água Central"
-                    className="w-full px-3.5 py-2 bg-slate-950 border border-slate-700 rounded-xl text-white placeholder-slate-500 focus:outline-none focus:ring-2 focus:ring-amber-500"
-                  />
-                </div>
-
-                <div>
-                  <label className="block font-bold text-slate-300 mb-1">CNPJ (opcional)</label>
-                  <input
-                    type="text"
-                    value={cadCnpj}
-                    onChange={(e) => setCadCnpj(formatarCnpjInput(e.target.value))}
-                    placeholder="00.000.000/0001-00"
-                    className="w-full px-3.5 py-2 bg-slate-950 border border-slate-700 rounded-xl text-white placeholder-slate-500 font-mono focus:outline-none focus:ring-2 focus:ring-amber-500"
-                  />
-                </div>
-
-                <div>
-                  <label className="block font-bold text-slate-300 mb-1">Telefone / WhatsApp</label>
-                  <input
-                    type="text"
-                    value={cadTelefone}
-                    onChange={(e) => setCadTelefone(formatarTelefoneInput(e.target.value))}
-                    placeholder="(11) 99999-9999"
-                    className="w-full px-3.5 py-2 bg-slate-950 border border-slate-700 rounded-xl text-white placeholder-slate-500 focus:outline-none focus:ring-2 focus:ring-amber-500"
-                  />
-                </div>
-
-                <div>
-                  <label className="block font-bold text-slate-300 mb-1">Cidade</label>
-                  <input
-                    type="text"
-                    value={cadCidade}
-                    onChange={(e) => setCadCidade(e.target.value)}
-                    placeholder="São Paulo"
-                    className="w-full px-3.5 py-2 bg-slate-950 border border-slate-700 rounded-xl text-white placeholder-slate-500 focus:outline-none focus:ring-2 focus:ring-amber-500"
-                  />
-                </div>
-
-                <div className="grid grid-cols-2 gap-2">
-                  <div>
-                    <label className="block font-bold text-slate-300 mb-1">UF</label>
-                    <input
-                      type="text"
-                      maxLength={2}
-                      value={cadEstado}
-                      onChange={(e) => setCadEstado(e.target.value.toUpperCase())}
-                      placeholder="SP"
-                      className="w-full px-3 py-2 bg-slate-950 border border-slate-700 rounded-xl text-white text-center font-bold focus:outline-none focus:ring-2 focus:ring-amber-500"
-                    />
-                  </div>
-                  <div>
-                    <label className="block font-bold text-slate-300 mb-1">Plano Trial</label>
-                    <select
-                      value={cadPlano}
-                      onChange={(e) => setCadPlano(e.target.value as PlanoEmpresa)}
-                      className="w-full px-2 py-2 bg-slate-950 border border-slate-700 rounded-xl text-white font-bold focus:outline-none focus:ring-2 focus:ring-amber-500"
-                    >
-                      <option value="PRO">PRO (14d)</option>
-                      <option value="BASICO">BÁSICO (14d)</option>
-                      <option value="ENTERPRISE">ENTERPRISE (14d)</option>
-                    </select>
-                  </div>
-                </div>
-
-                <div>
-                  <label className="block font-bold text-slate-300 mb-1">Seu Nome (Admin) *</label>
-                  <input
-                    type="text"
-                    required
-                    value={cadResponsavel}
-                    onChange={(e) => setCadResponsavel(e.target.value)}
-                    placeholder="Ex: Carlos Souza"
-                    className="w-full px-3.5 py-2 bg-slate-950 border border-slate-700 rounded-xl text-white placeholder-slate-500 focus:outline-none focus:ring-2 focus:ring-amber-500"
-                  />
-                </div>
-
-                <div>
-                  <label className="block font-bold text-slate-300 mb-1">E-mail de Acesso *</label>
-                  <input
-                    type="email"
-                    required
-                    value={cadEmail}
-                    onChange={(e) => setCadEmail(e.target.value.toLowerCase().trim())}
-                    placeholder="admin@suaempresa.com.br"
-                    className="w-full px-3.5 py-2 bg-slate-950 border border-slate-700 rounded-xl text-white placeholder-slate-500 focus:outline-none focus:ring-2 focus:ring-amber-500"
-                  />
-                </div>
-
-                <div>
-                  <label className="block font-bold text-slate-300 mb-1">Senha (mín. 6 chars) *</label>
-                  <div className="relative">
-                    <input
-                      type={mostrarCadSenha ? 'text' : 'password'}
-                      required
-                      minLength={6}
-                      value={cadSenha}
-                      onChange={(e) => setCadSenha(e.target.value)}
-                      placeholder="Mínimo 6 caracteres"
-                      className="w-full px-3.5 pr-9 py-2 bg-slate-950 border border-slate-700 rounded-xl text-white placeholder-slate-500 focus:outline-none focus:ring-2 focus:ring-amber-500"
-                    />
-                    <button
-                      type="button"
-                      onClick={() => setMostrarCadSenha(!mostrarCadSenha)}
-                      className="absolute inset-y-0 right-0 pr-3 flex items-center text-slate-400 hover:text-white cursor-pointer"
-                    >
-                      {mostrarCadSenha ? <EyeOff className="w-3.5 h-3.5" /> : <Eye className="w-3.5 h-3.5" />}
-                    </button>
-                  </div>
-                </div>
-
-                <div>
-                  <label className="block font-bold text-slate-300 mb-1">Confirmar Senha *</label>
-                  <input
-                    type={mostrarCadSenha ? 'text' : 'password'}
-                    required
-                    minLength={6}
-                    value={cadConfirmarSenha}
-                    onChange={(e) => setCadConfirmarSenha(e.target.value)}
-                    placeholder="Repita a senha"
-                    className="w-full px-3.5 py-2 bg-slate-950 border border-slate-700 rounded-xl text-white placeholder-slate-500 focus:outline-none focus:ring-2 focus:ring-amber-500"
-                  />
                 </div>
               </div>
 
               <button
                 type="submit"
                 disabled={carregando}
-                className="w-full py-3 px-4 bg-gradient-to-r from-amber-500 to-amber-400 hover:from-amber-400 hover:to-amber-300 text-slate-950 font-black text-sm rounded-xl shadow-lg shadow-amber-500/25 transition-all flex items-center justify-center gap-2 mt-2 disabled:opacity-50 cursor-pointer"
+                className="w-full py-3 px-4 bg-gradient-to-r from-blue-600 to-blue-500 hover:from-blue-500 hover:to-blue-400 active:scale-[0.99] text-white font-black text-sm rounded-xl shadow-lg shadow-blue-600/30 transition-all flex items-center justify-center gap-2 disabled:opacity-50 cursor-pointer"
               >
                 {carregando ? (
                   <>
                     <RefreshCw className="w-4 h-4 animate-spin" />
-                    <span>Preparando seu ambiente...</span>
+                    <span>Autenticando...</span>
                   </>
                 ) : (
                   <>
-                    <UserPlus className="w-4 h-4" />
-                    <span>Começar 14 Dias Grátis Agora</span>
+                    <KeyRound className="w-4 h-4" />
+                    <span>Entrar no Sistema</span>
                   </>
                 )}
               </button>
+
+              <div className="pt-3 border-t border-slate-800/80 text-center">
+                <button
+                  type="button"
+                  onClick={() => {
+                    setModo('cadastro');
+                    setEtapaCadastro(1);
+                    setErroMsg(null);
+                    setSucessoBanner(null);
+                  }}
+                  className="text-xs text-slate-400 hover:text-amber-300 transition-colors cursor-pointer"
+                >
+                  Não tem conta? <span className="text-amber-400 font-bold">Criar conta grátis — 14 dias</span>
+                </button>
+              </div>
+            </form>
+          )}
+
+          {/* MODO 2: ONBOARDING SELF-SERVICE (14 DIAS GRÁTIS EM 2 ETAPAS) */}
+          {modo === 'cadastro' && (
+            <form onSubmit={handleSubmeterCadastroGratis} className="space-y-3.5 text-xs">
+              {/* Indicador de progresso em 2 etapas */}
+              <div className="grid grid-cols-2 gap-1.5">
+                <button
+                  type="button"
+                  onClick={() => {
+                    setEtapaCadastro(1);
+                    setErroMsg(null);
+                  }}
+                  className={`py-1.5 px-2.5 rounded-xl text-[11px] font-bold border transition-all cursor-pointer ${
+                    etapaCadastro === 1
+                      ? 'bg-amber-500/15 border-amber-500/50 text-amber-300'
+                      : 'bg-slate-950/60 border-slate-800 text-slate-400 hover:text-slate-200'
+                  }`}
+                >
+                  1. Sua Empresa
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    if (!cadEmpresa.trim()) {
+                      setErroMsg('Informe o nome da empresa para continuar.');
+                      return;
+                    }
+                    setErroMsg(null);
+                    setEtapaCadastro(2);
+                  }}
+                  className={`py-1.5 px-2.5 rounded-xl text-[11px] font-bold border transition-all cursor-pointer ${
+                    etapaCadastro === 2
+                      ? 'bg-amber-500/15 border-amber-500/50 text-amber-300'
+                      : 'bg-slate-950/60 border-slate-800 text-slate-400 hover:text-slate-200'
+                  }`}
+                >
+                  2. Seu Acesso
+                </button>
+              </div>
+
+              {etapaCadastro === 1 ? (
+                <>
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                    <div className="sm:col-span-2">
+                      <label className="block font-bold text-slate-300 mb-1">
+                        Nome da Empresa / Distribuidora *
+                      </label>
+                      <input
+                        type="text"
+                        required
+                        value={cadEmpresa}
+                        onChange={(e) => setCadEmpresa(e.target.value)}
+                        placeholder="Ex: Disk Gás & Água Central"
+                        className="w-full px-3.5 py-2.5 bg-slate-950 border border-slate-700 rounded-xl text-white placeholder-slate-500 focus:outline-none focus:ring-2 focus:ring-amber-500"
+                      />
+                    </div>
+
+                    <div>
+                      <label className="block font-bold text-slate-300 mb-1">CNPJ (opcional)</label>
+                      <input
+                        type="text"
+                        value={cadCnpj}
+                        onChange={(e) => setCadCnpj(formatarCnpjInput(e.target.value))}
+                        placeholder="00.000.000/0001-00"
+                        className="w-full px-3.5 py-2.5 bg-slate-950 border border-slate-700 rounded-xl text-white placeholder-slate-500 font-mono focus:outline-none focus:ring-2 focus:ring-amber-500"
+                      />
+                    </div>
+
+                    <div>
+                      <label className="block font-bold text-slate-300 mb-1">Telefone / WhatsApp</label>
+                      <input
+                        type="text"
+                        value={cadTelefone}
+                        onChange={(e) => setCadTelefone(formatarTelefoneInput(e.target.value))}
+                        placeholder="(11) 99999-9999"
+                        className="w-full px-3.5 py-2.5 bg-slate-950 border border-slate-700 rounded-xl text-white placeholder-slate-500 focus:outline-none focus:ring-2 focus:ring-amber-500"
+                      />
+                    </div>
+
+                    <div>
+                      <label className="block font-bold text-slate-300 mb-1">Cidade</label>
+                      <input
+                        type="text"
+                        value={cadCidade}
+                        onChange={(e) => setCadCidade(e.target.value)}
+                        placeholder="São Paulo"
+                        className="w-full px-3.5 py-2.5 bg-slate-950 border border-slate-700 rounded-xl text-white placeholder-slate-500 focus:outline-none focus:ring-2 focus:ring-amber-500"
+                      />
+                    </div>
+
+                    <div className="grid grid-cols-2 gap-2">
+                      <div>
+                        <label className="block font-bold text-slate-300 mb-1">UF</label>
+                        <input
+                          type="text"
+                          maxLength={2}
+                          value={cadEstado}
+                          onChange={(e) => setCadEstado(e.target.value.toUpperCase())}
+                          placeholder="SP"
+                          className="w-full px-3 py-2.5 bg-slate-950 border border-slate-700 rounded-xl text-white text-center font-bold focus:outline-none focus:ring-2 focus:ring-amber-500"
+                        />
+                      </div>
+                      <div>
+                        <label className="block font-bold text-slate-300 mb-1">Plano Trial</label>
+                        <select
+                          value={cadPlano}
+                          onChange={(e) => setCadPlano(e.target.value as PlanoEmpresa)}
+                          className="w-full px-2 py-2.5 bg-slate-950 border border-slate-700 rounded-xl text-white font-bold focus:outline-none focus:ring-2 focus:ring-amber-500"
+                        >
+                          <option value="PRO">PRO (14d)</option>
+                          <option value="BASICO">BÁSICO (14d)</option>
+                          <option value="ENTERPRISE">ENTERPRISE (14d)</option>
+                        </select>
+                      </div>
+                    </div>
+                  </div>
+
+                  <button
+                    type="button"
+                    onClick={() => {
+                      if (!cadEmpresa.trim()) {
+                        setErroMsg('Informe o nome da sua empresa para continuar.');
+                        return;
+                      }
+                      setErroMsg(null);
+                      setEtapaCadastro(2);
+                    }}
+                    className="w-full py-3 px-4 bg-gradient-to-r from-amber-500 to-amber-400 hover:from-amber-400 hover:to-amber-300 text-slate-950 font-black text-sm rounded-xl shadow-lg shadow-amber-500/25 transition-all flex items-center justify-center gap-2 cursor-pointer"
+                  >
+                    <span>Continuar para Seu Acesso →</span>
+                  </button>
+                </>
+              ) : (
+                <>
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                    <div>
+                      <label className="block font-bold text-slate-300 mb-1">Seu Nome (Admin) *</label>
+                      <input
+                        type="text"
+                        required
+                        value={cadResponsavel}
+                        onChange={(e) => setCadResponsavel(e.target.value)}
+                        placeholder="Ex: Carlos Souza"
+                        className="w-full px-3.5 py-2.5 bg-slate-950 border border-slate-700 rounded-xl text-white placeholder-slate-500 focus:outline-none focus:ring-2 focus:ring-amber-500"
+                      />
+                    </div>
+
+                    <div>
+                      <label className="block font-bold text-slate-300 mb-1">E-mail de Acesso *</label>
+                      <input
+                        type="email"
+                        required
+                        value={cadEmail}
+                        onChange={(e) => setCadEmail(e.target.value.toLowerCase().trim())}
+                        placeholder="admin@suaempresa.com.br"
+                        className="w-full px-3.5 py-2.5 bg-slate-950 border border-slate-700 rounded-xl text-white placeholder-slate-500 focus:outline-none focus:ring-2 focus:ring-amber-500"
+                      />
+                    </div>
+
+                    <div>
+                      <label className="block font-bold text-slate-300 mb-1">Senha (mín. 6 chars) *</label>
+                      <div className="relative">
+                        <input
+                          type={mostrarCadSenha ? 'text' : 'password'}
+                          required
+                          minLength={6}
+                          value={cadSenha}
+                          onChange={(e) => setCadSenha(e.target.value)}
+                          placeholder="Mínimo 6 caracteres"
+                          className="w-full px-3.5 pr-9 py-2.5 bg-slate-950 border border-slate-700 rounded-xl text-white placeholder-slate-500 focus:outline-none focus:ring-2 focus:ring-amber-500"
+                        />
+                        <button
+                          type="button"
+                          onClick={() => setMostrarCadSenha(!mostrarCadSenha)}
+                          className="absolute inset-y-0 right-0 pr-3 flex items-center text-slate-400 hover:text-white cursor-pointer"
+                        >
+                          {mostrarCadSenha ? <EyeOff className="w-3.5 h-3.5" /> : <Eye className="w-3.5 h-3.5" />}
+                        </button>
+                      </div>
+                    </div>
+
+                    <div>
+                      <label className="block font-bold text-slate-300 mb-1">Confirmar Senha *</label>
+                      <input
+                        type={mostrarCadSenha ? 'text' : 'password'}
+                        required
+                        minLength={6}
+                        value={cadConfirmarSenha}
+                        onChange={(e) => setCadConfirmarSenha(e.target.value)}
+                        placeholder="Repita a senha"
+                        className="w-full px-3.5 py-2.5 bg-slate-950 border border-slate-700 rounded-xl text-white placeholder-slate-500 focus:outline-none focus:ring-2 focus:ring-amber-500"
+                      />
+                    </div>
+                  </div>
+
+                  <div className="flex items-center gap-2 pt-1">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setEtapaCadastro(1);
+                        setErroMsg(null);
+                      }}
+                      className="px-3.5 py-3 bg-slate-800 hover:bg-slate-700 text-slate-200 font-bold text-xs rounded-xl border border-slate-700 transition-all cursor-pointer shrink-0"
+                    >
+                      ← Voltar
+                    </button>
+                    <button
+                      type="submit"
+                      disabled={carregando}
+                      className="flex-1 py-3 px-4 bg-gradient-to-r from-amber-500 to-amber-400 hover:from-amber-400 hover:to-amber-300 text-slate-950 font-black text-sm rounded-xl shadow-lg shadow-amber-500/25 transition-all flex items-center justify-center gap-2 disabled:opacity-50 cursor-pointer"
+                    >
+                      {carregando ? (
+                        <>
+                          <RefreshCw className="w-4 h-4 animate-spin" />
+                          <span>Preparando...</span>
+                        </>
+                      ) : (
+                        <>
+                          <UserPlus className="w-4 h-4" />
+                          <span>Começar 14 Dias Grátis</span>
+                        </>
+                      )}
+                    </button>
+                  </div>
+                </>
+              )}
             </form>
           )}
 
@@ -718,8 +753,8 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({ onLoginSucesso }) => {
 
       {/* Modal Esqueci Minha Senha */}
       {modalEsqueciAberto && (
-        <div className="fixed inset-0 z-50 bg-black/80 backdrop-blur-sm flex items-center justify-center p-4">
-          <div className="bg-slate-900 border border-slate-700 rounded-3xl max-w-md w-full p-6 shadow-2xl animate-in fade-in zoom-in-95 duration-150">
+        <div className="fixed inset-0 z-50 bg-black/80 backdrop-blur-sm flex items-center justify-center p-3 sm:p-4 safe-pt safe-pb">
+          <div className="bg-slate-900 border border-slate-700 rounded-3xl max-w-md w-full max-h-[90dvh] overflow-y-auto p-5 sm:p-6 shadow-2xl animate-in fade-in zoom-in-95 duration-150">
             <div className="flex items-center justify-between mb-4">
               <div className="flex items-center gap-2.5">
                 <div className="p-2 bg-blue-500/20 text-blue-400 rounded-xl border border-blue-500/30">
@@ -793,7 +828,7 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({ onLoginSucesso }) => {
                   />
                 </div>
 
-                <div className="flex items-center justify-between gap-2 pt-2">
+                <div className="flex flex-wrap items-center justify-between gap-2 pt-2">
                   <button
                     type="button"
                     onClick={() => {
