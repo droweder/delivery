@@ -289,8 +289,27 @@ export default function App() {
   };
 
   // Carrega todos os dados do backend
-  const carregarDadosServidor = async (forceSupabaseSync = false) => {
-    const token = localStorage.getItem('delivery_auth_token');
+  const carregarDadosServidor = async (
+    forceOrOptions:
+      | boolean
+      | {
+          forceSupabaseSync?: boolean;
+          tokenOverride?: string;
+          usuarioOverride?: Usuario | null;
+          empresaOverride?: Empresa | null;
+        } = false
+  ) => {
+    const opts =
+      typeof forceOrOptions === 'boolean' ? { forceSupabaseSync: forceOrOptions } : forceOrOptions || {};
+    const forceSupabaseSync = Boolean(opts.forceSupabaseSync);
+    const token = opts.tokenOverride || localStorage.getItem('delivery_auth_token');
+    const usuarioContexto = opts.usuarioOverride !== undefined ? opts.usuarioOverride : usuarioLogado;
+    const empresaContexto =
+      opts.empresaOverride !== undefined
+        ? opts.empresaOverride
+        : usuarioContexto?.perfil === 'SUPER_ADMIN' && modoSuperAdminHub
+          ? null
+          : empresaAtual;
 
     // Sem token não há sessão. A tela de login não consulta as APIs privadas.
     if (!token) {
@@ -331,11 +350,11 @@ export default function App() {
       const headers: Record<string, string> = {
         Authorization: `Bearer ${token}`,
       };
-      if (empresaAtual?.id) {
-        headers['x-empresa-id'] = empresaAtual.id;
+      if (empresaContexto?.id) {
+        headers['x-empresa-id'] = empresaContexto.id;
       }
-      if (usuarioLogado?.id) {
-        headers['x-user-id'] = usuarioLogado.id;
+      if (usuarioContexto?.id) {
+        headers['x-user-id'] = usuarioContexto.id;
       }
 
       const parseSafeJson = async (res: Response) => {
@@ -354,10 +373,12 @@ export default function App() {
       };
 
       // 1. Atualiza contexto da sessão e entitlements atuais da empresa
-      let empresaResolvida: Empresa | null = empresaAtual;
+      let empresaResolvida: Empresa | null = empresaContexto;
       const resCtx = await fetch('/api/me/context', { headers });
       if (!resCtx.ok) {
-        encerrarSessaoLocal();
+        if (resCtx.status === 401) {
+          encerrarSessaoLocal();
+        }
         return;
       }
       const dataCtx = await parseSafeJson(resCtx);
@@ -513,8 +534,10 @@ export default function App() {
       localStorage.setItem('delivery_auth_token', token);
     }
 
+    let empresaParaCarga: Empresa | null = null;
     if (usuario.perfil === 'SUPER_ADMIN') {
       if (empresa) {
+        empresaParaCarga = empresa;
         setEmpresaAtual(empresa);
         setEmpresaNome(empresa.nomeFantasia);
         setModoSuperAdminHub(false);
@@ -522,12 +545,14 @@ export default function App() {
         localStorage.setItem('delivery_empresa_nome', empresa.nomeFantasia);
         navigateTab(getFirstAllowedTab(usuario, empresa, true));
       } else {
+        empresaParaCarga = null;
         setEmpresaAtual(null);
         setModoSuperAdminHub(true);
         localStorage.removeItem('delivery_auth_empresa');
       }
     } else {
-      const emp = empresa || empresas.find((e) => e.id === usuario.empresaId) || empresas[0];
+      const emp = empresa || empresas.find((e) => e.id === usuario.empresaId) || empresas[0] || null;
+      empresaParaCarga = emp;
       setEmpresaAtual(emp);
       setEmpresaNome(emp?.nomeFantasia || 'Disk Entrega & Conveniência');
       setModoSuperAdminHub(false);
@@ -540,7 +565,11 @@ export default function App() {
 
     setSessaoConfirmada(false);
     // Carrega imediatamente os dados do servidor com a nova sessão autenticada
-    await carregarDadosServidor();
+    await carregarDadosServidor({
+      tokenOverride: token,
+      usuarioOverride: usuario,
+      empresaOverride: empresaParaCarga,
+    });
   };
 
   // Garante que o usuário logado só fique em abas autorizadas para seu perfil (RBAC)
@@ -564,7 +593,7 @@ export default function App() {
     localStorage.setItem('delivery_auth_empresa', JSON.stringify(empresa));
     localStorage.setItem('delivery_empresa_nome', empresa.nomeFantasia);
     navigateTab(getFirstAllowedTab(usuarioLogado, empresa, true));
-    void carregarDadosServidor();
+    void carregarDadosServidor({ empresaOverride: empresa });
   };
 
   // Super Admin volta para o painel de empresas
@@ -979,7 +1008,7 @@ export default function App() {
           onSalvarEmpresa={handleSalvarEmpresa}
           onExcluirEmpresa={handleExcluirEmpresa}
           onLogout={handleLogout}
-          onRecarregar={carregarDadosServidor}
+          onRecarregar={() => carregarDadosServidor()}
         />
       </Suspense>
     );

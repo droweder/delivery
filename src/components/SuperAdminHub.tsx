@@ -135,13 +135,18 @@ export const SuperAdminHub: React.FC<SuperAdminHubProps> = ({
   const [processandoUpgradeId, setProcessandoUpgradeId] = useState<string | null>(null);
 
   const carregarComercializacao = async () => {
+    const token = localStorage.getItem('delivery_auth_token');
+    if (!token) return;
+    const headers: Record<string, string> = {
+      Authorization: `Bearer ${token}`,
+    };
     try {
       setCarregandoComercializacao(true);
       const [resUp, resBil, resFat, resMet] = await Promise.all([
-        fetch('/api/superadmin/solicitacoes-upgrade'),
-        fetch('/api/superadmin/billing-eventos'),
-        fetch('/api/superadmin/faturas'),
-        fetch('/api/superadmin/metricas'),
+        fetch('/api/superadmin/solicitacoes-upgrade', { headers }),
+        fetch('/api/superadmin/billing-eventos', { headers }),
+        fetch('/api/superadmin/faturas', { headers }),
+        fetch('/api/superadmin/metricas', { headers }),
       ]);
       if (resUp.ok) {
         const dataUp = await resUp.json();

@@ -64,7 +64,7 @@ if (typeof window !== 'undefined' && window.fetch) {
         avisouSessaoExpirada = false;
       }
 
-      if (response.status === 401 && !url.includes('/api/auth/login') && !url.includes('/api/usuarios/login-pin')) {
+      if (response.status === 401 && url.includes('/api/me/context')) {
         if (!avisouSessaoExpirada) {
           avisouSessaoExpirada = true;
           console.warn('[Auth] Sessão não autorizada. Entre novamente.');
