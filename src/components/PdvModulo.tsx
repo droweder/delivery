@@ -91,12 +91,14 @@ import {
   diaSemanaNoFuso,
   diasBloqueioFiado,
   diasDividaFiado,
+  empresaExibeProdutosSemEstoque,
   empresaPodeVender,
   excessoDeCapacidade,
   faixaFiado,
   fusoDaEmpresa,
   horaNoFuso,
   isoNoFuso,
+  produtoTemEstoqueCheio,
   recorrenciaDisponivelHoje,
   textoPedidoRecorrente,
   minutosAntecedenciaAgenda,
@@ -166,7 +168,9 @@ export const PdvModulo: React.FC<Props> = ({
   const temDelivery = hasModule('delivery_rotas');
   const temVasilhames = hasModule('vasilhames');
   const temFrota = hasModule('frota_jornadas');
+  const temProducao = hasModule('producao');
   const temImportadorErp = hasModule('importador_erp');
+  const exibirSemEstoque = empresaExibeProdutosSemEstoque(empresa);
 
   const { toast, confirmDialog, promptDialog, priorityAlert } = useFeedback();
   // Search & Client State
@@ -226,6 +230,9 @@ export const PdvModulo: React.FC<Props> = ({
   // Catalog, Search & ERP Modal State
   const [buscaProduto, setBuscaProduto] = useState('');
   const [categoriaAtiva, setCategoriaAtiva] = useState<CategoriaProduto | 'TODOS' | 'MAIS_UTILIZADOS'>('TODOS');
+  const [filtroEstoqueLoja, setFiltroEstoqueLoja] = useState<'TODOS' | 'COM_ESTOQUE' | 'SEM_ESTOQUE' | 'BAIXO'>('TODOS');
+  const [filtroTipoLoja, setFiltroTipoLoja] = useState<'TODOS' | 'REVENDA' | 'PRODUTO_FINAL' | 'INSUMO'>('TODOS');
+  const [ordenacaoLoja, setOrdenacaoLoja] = useState<'NOME' | 'PRECO_ASC' | 'PRECO_DESC' | 'ESTOQUE'>('NOME');
   const [modalImportarErp, setModalImportarErp] = useState(false);
   const [carrinho, setCarrinho] = useState<ItemCarrinho[]>([]);
   
@@ -731,21 +738,56 @@ export const PdvModulo: React.FC<Props> = ({
     }
   };
 
-  // List of top frequently used products for the quick-access bar
-  const produtosMaisUtilizados = useMemo(() => produtos.filter((p) => p.maisUtilizado), [produtos]);
+  // Catálogo da loja respeitando regra da empresa (ocultar sem estoque)
+  const produtosLojaBase = useMemo(() => {
+    return produtos.filter((p) => {
+      if (p.tipoItem === 'INSUMO_MATERIA_PRIMA') return false;
+      if (!exibirSemEstoque && !produtoTemEstoqueCheio(p)) return false;
+      return true;
+    });
+  }, [produtos, exibirSemEstoque]);
 
-  // Products filtered by category and search
+  // List of top frequently used products for the quick-access bar
+  const produtosMaisUtilizados = useMemo(
+    () => produtosLojaBase.filter((p) => p.maisUtilizado),
+    [produtosLojaBase]
+  );
+
+  const contagemPorCategoria = useMemo(() => {
+    const mapa = new Map<string, number>();
+    for (const p of produtosLojaBase) {
+      mapa.set(p.categoria, (mapa.get(p.categoria) || 0) + 1);
+    }
+    return mapa;
+  }, [produtosLojaBase]);
+
+  // Products filtered by category, stock, tipo, search and sort
   const produtosFiltrados = useMemo(() => {
     const q = buscaProduto.toLowerCase().trim();
-    return produtos.filter((p) => {
-      // 1. Categoria ou Mais Utilizados filter
+    const filtrados = produtosLojaBase.filter((p) => {
+      // 1. Categoria ou Mais Utilizados
       if (categoriaAtiva === 'MAIS_UTILIZADOS') {
         if (!p.maisUtilizado) return false;
       } else if (categoriaAtiva !== 'TODOS') {
         if (p.categoria !== categoriaAtiva) return false;
       }
 
-      // 2. Campo de busca de produtos
+      // 2. Filtro de estoque da loja
+      const saldo = Number(p.estoqueCheio || 0);
+      const minimo = Number(p.estoqueMinimo || 5);
+      if (filtroEstoqueLoja === 'COM_ESTOQUE' && saldo <= 0) return false;
+      if (filtroEstoqueLoja === 'SEM_ESTOQUE' && saldo > 0) return false;
+      if (filtroEstoqueLoja === 'BAIXO' && !(saldo > 0 && saldo <= minimo)) return false;
+
+      // 3. Tipo de item (quando produção está ativa)
+      if (filtroTipoLoja !== 'TODOS') {
+        const tipo = p.tipoItem || 'REVENDA';
+        if (filtroTipoLoja === 'REVENDA' && tipo !== 'REVENDA') return false;
+        if (filtroTipoLoja === 'PRODUTO_FINAL' && tipo !== 'PRODUTO_FINAL') return false;
+        if (filtroTipoLoja === 'INSUMO' && tipo !== 'INSUMO_MATERIA_PRIMA') return false;
+      }
+
+      // 4. Campo de busca de produtos
       if (q) {
         const matchNome = p.nome.toLowerCase().includes(q);
         const matchCodigo = p.codigo.toLowerCase().includes(q);
@@ -757,7 +799,23 @@ export const PdvModulo: React.FC<Props> = ({
 
       return true;
     });
-  }, [produtos, categoriaAtiva, buscaProduto]);
+
+    const ordenados = [...filtrados];
+    ordenados.sort((a, b) => {
+      if (ordenacaoLoja === 'PRECO_ASC') return a.precoRecarga - b.precoRecarga;
+      if (ordenacaoLoja === 'PRECO_DESC') return b.precoRecarga - a.precoRecarga;
+      if (ordenacaoLoja === 'ESTOQUE') return (b.estoqueCheio || 0) - (a.estoqueCheio || 0);
+      return a.nome.localeCompare(b.nome, 'pt-BR');
+    });
+    return ordenados;
+  }, [
+    produtosLojaBase,
+    categoriaAtiva,
+    buscaProduto,
+    filtroEstoqueLoja,
+    filtroTipoLoja,
+    ordenacaoLoja,
+  ]);
 
   // Totais do Carrinho
   const subtotal = useMemo(() => {
@@ -825,6 +883,10 @@ export const PdvModulo: React.FC<Props> = ({
 
   // Cart operations
   const adicionarAoCarrinho = (produto: Produto, tipoVenda: TipoVendaItem = 'RECARGA') => {
+    if (!produtoTemEstoqueCheio(produto)) {
+      toast.aviso(`"${produto.nome}" está sem estoque e não pode ser vendido.`);
+      return;
+    }
     const avisoCasco = avisoCascoNaVenda(clienteSelecionado, produto.tipoVasilhame, tipoVenda);
     if (avisoCasco) toast.aviso(avisoCasco);
     setCarrinho((prev) => {
@@ -833,7 +895,12 @@ export const PdvModulo: React.FC<Props> = ({
       );
       if (idx >= 0) {
         const novo = [...prev];
-        novo[idx].quantidade += 1;
+        const novaQtd = novo[idx].quantidade + 1;
+        if (novaQtd > Number(produto.estoqueCheio || 0)) {
+          toast.aviso(`Estoque insuficiente de "${produto.nome}" (saldo: ${produto.estoqueCheio}).`);
+          return prev;
+        }
+        novo[idx] = { ...novo[idx], quantidade: novaQtd };
         return novo;
       }
       return [...prev, { produto, tipoVenda, quantidade: 1 }];
@@ -841,14 +908,20 @@ export const PdvModulo: React.FC<Props> = ({
   };
 
   const alterarQuantidade = (index: number, delta: number) => {
+    const itemAtual = carrinho[index];
+    if (!itemAtual) return;
+    const novaQtd = itemAtual.quantidade + delta;
+    if (delta > 0 && novaQtd > Number(itemAtual.produto.estoqueCheio || 0)) {
+      toast.aviso(`Estoque insuficiente de "${itemAtual.produto.nome}" (saldo: ${itemAtual.produto.estoqueCheio}).`);
+      return;
+    }
     setCarrinho((prev) => {
+      const item = prev[index];
+      if (!item) return prev;
+      const qtd = item.quantidade + delta;
+      if (qtd <= 0) return prev.filter((_, i) => i !== index);
       const novo = [...prev];
-      const novaQtd = novo[index].quantidade + delta;
-      if (novaQtd <= 0) {
-        novo.splice(index, 1);
-      } else {
-        novo[index].quantidade = novaQtd;
-      }
+      novo[index] = { ...item, quantidade: qtd };
       return novo;
     });
   };
@@ -1369,25 +1442,42 @@ export const PdvModulo: React.FC<Props> = ({
     };
 
     const tabs: TabItem<CategoriaProduto | 'TODOS' | 'MAIS_UTILIZADOS'>[] = [
-      { id: 'TODOS', label: 'Todos', badge: produtos.length },
+      { id: 'TODOS', label: 'Todos', badge: produtosLojaBase.length },
       { id: 'MAIS_UTILIZADOS', label: 'Mais Utilizados', icon: Star, badge: produtosMaisUtilizados.length },
     ];
 
-    const categoriasEncontradas = Array.from(new Set(produtos.map((p) => p.categoria))) as CategoriaProduto[];
-    const ordemBase: CategoriaProduto[] =
+    const ordemPreferencial: CategoriaProduto[] = [
+      'GAS',
+      'AGUA',
+      'BEBIDAS',
+      'CONVENIENCIA',
+      'ALIMENTOS',
+      'SALGADOS',
+      'OUTROS',
+      'INSUMOS',
+    ];
+    const categoriasEncontradas = Array.from(new Set(produtosLojaBase.map((p) => p.categoria))) as CategoriaProduto[];
+    const ordemBase =
       categoriasEncontradas.length > 0
-        ? categoriasEncontradas
+        ? ordemPreferencial.filter((c) => categoriasEncontradas.includes(c)).concat(
+            categoriasEncontradas.filter((c) => !ordemPreferencial.includes(c))
+          )
         : temVasilhames
-        ? ['GAS', 'AGUA', 'BEBIDAS', 'CONVENIENCIA']
-        : ['BEBIDAS', 'CONVENIENCIA'];
+          ? (['GAS', 'AGUA', 'BEBIDAS', 'CONVENIENCIA'] as CategoriaProduto[])
+          : (['BEBIDAS', 'CONVENIENCIA', 'ALIMENTOS', 'SALGADOS'] as CategoriaProduto[]);
 
     ordemBase.forEach((cat) => {
       const cfg = catalogoCategorias[cat] || { label: cat, icon: Tag };
-      tabs.push({ id: cat, label: cfg.label, icon: cfg.icon });
+      tabs.push({
+        id: cat,
+        label: cfg.label,
+        icon: cfg.icon,
+        badge: contagemPorCategoria.get(cat) || 0,
+      });
     });
 
     return tabs;
-  }, [produtos, produtosMaisUtilizados.length, temVasilhames]);
+  }, [produtosLojaBase, produtosMaisUtilizados.length, temVasilhames, contagemPorCategoria]);
 
   useEffect(() => {
     if (!tabsCategorias.some((t) => t.id === categoriaAtiva)) {
@@ -2350,11 +2440,18 @@ export const PdvModulo: React.FC<Props> = ({
             <div className="flex items-center justify-between pb-1.5 border-b border-slate-300/60">
               <div className="flex items-center gap-1.5">
                 <Package className="w-4 h-4 text-blue-600" />
-                <h3 className="font-bold text-slate-900 text-xs sm:text-sm">2. Coluna de Produtos</h3>
+                <h3 className="font-bold text-slate-900 text-xs sm:text-sm">2. Loja / Catálogo</h3>
               </div>
-              <span className="px-2 py-0.2 rounded-full text-[10px] font-black bg-blue-100 text-blue-800 border border-blue-200">
-                {produtosFiltrados.length} disp.
-              </span>
+              <div className="flex items-center gap-1.5">
+                {!exibirSemEstoque && (
+                  <span className="px-2 py-0.5 rounded-full text-[10px] font-bold bg-amber-100 text-amber-800 border border-amber-200">
+                    Ocultando sem estoque
+                  </span>
+                )}
+                <span className="px-2 py-0.5 rounded-full text-[10px] font-black bg-blue-100 text-blue-800 border border-blue-200">
+                  {produtosFiltrados.length} disp.
+                </span>
+              </div>
             </div>
 
             {/* Product Search Input Bar */}
@@ -2365,7 +2462,7 @@ export const PdvModulo: React.FC<Props> = ({
                 type="text"
                 value={buscaProduto}
                 onChange={(e) => setBuscaProduto(e.target.value)}
-                placeholder="Buscar produto ou código..."
+                placeholder="Buscar produto, marca ou código..."
                 className="w-full pl-8 pr-7 py-1.5 rounded-xl border border-slate-300 bg-slate-50 focus:bg-white text-slate-900 text-xs focus:ring-2 focus:ring-blue-500 focus:outline-none transition-all font-medium"
               />
               {buscaProduto && (
@@ -2381,7 +2478,7 @@ export const PdvModulo: React.FC<Props> = ({
             </div>
 
             {/* Category Filter Tabs */}
-            <div className="overflow-x-auto pb-1">
+            <div className="overflow-x-auto pb-1 no-scrollbar">
               <SegmentedTabs
                 tabs={tabsCategorias}
                 activeTab={categoriaAtiva}
@@ -2390,17 +2487,73 @@ export const PdvModulo: React.FC<Props> = ({
               />
             </div>
 
+            {/* Filtros adicionais da loja */}
+            <div className="flex flex-wrap items-center gap-1.5">
+              {(
+                [
+                  { id: 'TODOS', label: 'Estoque: todos' },
+                  { id: 'COM_ESTOQUE', label: 'Com estoque' },
+                  { id: 'SEM_ESTOQUE', label: 'Sem estoque' },
+                  { id: 'BAIXO', label: 'Estoque baixo' },
+                ] as const
+              )
+                .filter((opt) => exibirSemEstoque || opt.id !== 'SEM_ESTOQUE')
+                .map((opt) => (
+                  <button
+                    key={opt.id}
+                    type="button"
+                    onClick={() => setFiltroEstoqueLoja(opt.id)}
+                    className={`px-2 py-1 rounded-lg text-[10px] font-bold border transition-all cursor-pointer ${
+                      filtroEstoqueLoja === opt.id
+                        ? 'bg-slate-900 text-white border-slate-900'
+                        : 'bg-white text-slate-600 border-slate-300 hover:bg-slate-50'
+                    }`}
+                  >
+                    {opt.label}
+                  </button>
+                ))}
+
+              {temProducao && (
+                <select
+                  value={filtroTipoLoja}
+                  onChange={(e) => setFiltroTipoLoja(e.target.value as typeof filtroTipoLoja)}
+                  className="px-2 py-1 rounded-lg text-[10px] font-bold border border-slate-300 bg-white text-slate-700"
+                  title="Filtrar por tipo de item"
+                >
+                  <option value="TODOS">Tipo: todos</option>
+                  <option value="REVENDA">Revenda</option>
+                  <option value="PRODUTO_FINAL">Produto final</option>
+                </select>
+              )}
+
+              <select
+                value={ordenacaoLoja}
+                onChange={(e) => setOrdenacaoLoja(e.target.value as typeof ordenacaoLoja)}
+                className="ml-auto px-2 py-1 rounded-lg text-[10px] font-bold border border-slate-300 bg-white text-slate-700"
+                title="Ordenar catálogo"
+              >
+                <option value="NOME">Ordenar: nome</option>
+                <option value="PRECO_ASC">Menor preço</option>
+                <option value="PRECO_DESC">Maior preço</option>
+                <option value="ESTOQUE">Maior estoque</option>
+              </select>
+            </div>
+
             {/* Products Vertical List */}
             {produtosFiltrados.length === 0 ? (
-              produtos.length === 0 ? (
+              produtosLojaBase.length === 0 ? (
                 <div className="py-8 px-4 text-center space-y-3 border-2 border-dashed border-amber-300 rounded-2xl bg-amber-50/50">
                   <div className="w-10 h-10 rounded-xl bg-amber-100 text-amber-700 flex items-center justify-center mx-auto">
                     <Package className="w-5 h-5 stroke-[2]" />
                   </div>
                   <div>
-                    <h5 className="text-xs font-black text-slate-900">Nenhum produto cadastrado</h5>
+                    <h5 className="text-xs font-black text-slate-900">
+                      {produtos.length === 0 ? 'Nenhum produto cadastrado' : 'Nenhum produto disponível na loja'}
+                    </h5>
                     <p className="text-[11px] text-slate-600 mt-0.5">
-                      Cadastre produtos (salgadinhos, bebidas, gás, água) ou insumos na Central de Cadastros para iniciar suas vendas.
+                      {produtos.length === 0
+                        ? 'Cadastre produtos (salgadinhos, bebidas, gás, água) na Central de Cadastros para iniciar suas vendas.'
+                        : 'Todos os itens estão sem estoque ou ocultos pela regra da empresa. Ajuste o estoque ou permita exibir produtos sem estoque em Cadastros.'}
                     </p>
                   </div>
                   <button
@@ -2408,7 +2561,7 @@ export const PdvModulo: React.FC<Props> = ({
                     className="inline-flex items-center gap-1.5 px-3 py-1.5 bg-amber-400 hover:bg-amber-300 text-slate-950 font-bold rounded-xl text-xs transition-all shadow-xs active:scale-95"
                   >
                     <Plus className="w-3.5 h-3.5 stroke-[3]" />
-                    <span>+ Cadastrar Produtos Agora</span>
+                    <span>{produtos.length === 0 ? '+ Cadastrar Produtos Agora' : 'Abrir Cadastros'}</span>
                   </button>
                 </div>
               ) : (
@@ -2418,17 +2571,22 @@ export const PdvModulo: React.FC<Props> = ({
                 </div>
               )
             ) : (
-              <div className="space-y-2 max-h-[calc(100vh-250px)] overflow-y-auto pr-1">
+              <div className="space-y-2 max-h-[calc(100vh-280px)] overflow-y-auto pr-1 supports-[height:100dvh]:max-h-[calc(100dvh-280px)]">
                 {produtosFiltrados.map((prod) => {
                   const temCasco = temVasilhames && prod.tipoVasilhame !== 'NENHUM';
+                  const semEstoque = !produtoTemEstoqueCheio(prod);
+                  const estoqueBaixo =
+                    !semEstoque && Number(prod.estoqueCheio || 0) <= Number(prod.estoqueMinimo || 5);
 
                   return (
                     <div
                       key={prod.id}
                       className={`p-2.5 rounded-xl border transition-all flex flex-col justify-between gap-1.5 shadow-2xs ${
-                        prod.maisUtilizado
-                          ? 'border-amber-300 bg-amber-50/40 hover:border-amber-400 hover:bg-amber-50/60'
-                          : 'border-slate-300/80 bg-slate-100/90 hover:border-blue-400 hover:bg-slate-200/60'
+                        semEstoque
+                          ? 'border-rose-200 bg-rose-50/50 opacity-80'
+                          : prod.maisUtilizado
+                            ? 'border-amber-300 bg-amber-50/40 hover:border-amber-400 hover:bg-amber-50/60'
+                            : 'border-slate-300/80 bg-slate-100/90 hover:border-blue-400 hover:bg-slate-200/60'
                       }`}
                     >
                       <div>
@@ -2439,14 +2597,27 @@ export const PdvModulo: React.FC<Props> = ({
                               {prod.nome}
                             </div>
                             <div className="flex items-center flex-wrap gap-1 mt-0.5 text-[9px]">
+                              <span className="px-1 py-0.5 rounded bg-slate-200 text-slate-700 font-bold border border-slate-300/60">
+                                {prod.categoria}
+                              </span>
                               {prod.marca && (
-                                <span className="px-1 py-0.2 rounded bg-slate-200 text-slate-700 font-bold border border-slate-300/60">
+                                <span className="px-1 py-0.5 rounded bg-slate-200 text-slate-700 font-bold border border-slate-300/60">
                                   {prod.marca}
                                 </span>
                               )}
                               {prod.unidadeMedida && (
-                                <span className="px-1 py-0.2 rounded bg-blue-50 text-blue-700 border border-blue-200 font-semibold">
+                                <span className="px-1 py-0.5 rounded bg-blue-50 text-blue-700 border border-blue-200 font-semibold">
                                   {prod.unidadeMedida}
+                                </span>
+                              )}
+                              {semEstoque && (
+                                <span className="px-1 py-0.5 rounded bg-rose-100 text-rose-700 border border-rose-200 font-bold">
+                                  Sem estoque
+                                </span>
+                              )}
+                              {estoqueBaixo && (
+                                <span className="px-1 py-0.5 rounded bg-amber-100 text-amber-800 border border-amber-200 font-bold">
+                                  Estoque baixo
                                 </span>
                               )}
                             </div>
@@ -2465,7 +2636,7 @@ export const PdvModulo: React.FC<Props> = ({
                             >
                               <Star className={`w-3 h-3 ${prod.maisUtilizado ? 'fill-amber-400' : ''}`} />
                             </button>
-                            <span className="px-1 py-0.2 rounded text-[9px] font-mono font-bold bg-slate-200 text-slate-700">
+                            <span className="px-1 py-0.5 rounded text-[9px] font-mono font-bold bg-slate-200 text-slate-700">
                               {prod.codigo}
                             </span>
                           </div>
@@ -2475,7 +2646,7 @@ export const PdvModulo: React.FC<Props> = ({
                         <div className="text-[10px] text-slate-600 mt-1 flex items-center justify-between">
                           <span>
                             Cheio:{' '}
-                            <strong className={`font-bold ${prod.estoqueCheio <= (prod.estoqueMinimo || 5) ? 'text-rose-600' : 'text-emerald-700'}`}>
+                            <strong className={`font-bold ${semEstoque || estoqueBaixo ? 'text-rose-600' : 'text-emerald-700'}`}>
                               {prod.estoqueCheio}
                             </strong>
                           </span>
@@ -2493,8 +2664,9 @@ export const PdvModulo: React.FC<Props> = ({
                           <div className="grid grid-cols-2 gap-1">
                             <button
                               id={`btn-add-recarga-${prod.id}`}
+                              disabled={semEstoque}
                               onClick={() => adicionarAoCarrinho(prod, 'RECARGA')}
-                              className="flex flex-col items-center justify-center p-1 rounded-lg bg-blue-600 hover:bg-blue-700 active:scale-95 text-white font-bold text-[11px] transition-all shadow-2xs cursor-pointer"
+                              className="flex flex-col items-center justify-center p-1 rounded-lg bg-blue-600 hover:bg-blue-700 active:scale-95 text-white font-bold text-[11px] transition-all shadow-2xs cursor-pointer disabled:opacity-45 disabled:cursor-not-allowed disabled:active:scale-100"
                             >
                               <span className="text-[8px] font-medium opacity-90">RECARGA</span>
                               <span className="font-mono font-black">{formatarMoeda(prod.precoRecarga)}</span>
@@ -2502,8 +2674,9 @@ export const PdvModulo: React.FC<Props> = ({
 
                             <button
                               id={`btn-add-completo-${prod.id}`}
+                              disabled={semEstoque}
                               onClick={() => adicionarAoCarrinho(prod, 'COMPLETO')}
-                              className="flex flex-col items-center justify-center p-1 rounded-lg bg-amber-600 hover:bg-amber-700 active:scale-95 text-white font-bold text-[11px] transition-all shadow-2xs cursor-pointer"
+                              className="flex flex-col items-center justify-center p-1 rounded-lg bg-amber-600 hover:bg-amber-700 active:scale-95 text-white font-bold text-[11px] transition-all shadow-2xs cursor-pointer disabled:opacity-45 disabled:cursor-not-allowed disabled:active:scale-100"
                             >
                               <span className="text-[8px] font-medium opacity-90">+CASCO</span>
                               <span className="font-mono font-black">{formatarMoeda(prod.precoCompleto)}</span>
@@ -2512,10 +2685,11 @@ export const PdvModulo: React.FC<Props> = ({
                         ) : (
                           <button
                             id={`btn-add-item-${prod.id}`}
+                            disabled={semEstoque}
                             onClick={() => adicionarAoCarrinho(prod, 'RECARGA')}
-                            className="w-full flex items-center justify-between px-2.5 py-1.5 rounded-lg bg-blue-600 hover:bg-blue-700 active:scale-95 text-white font-bold text-[11px] transition-all shadow-2xs cursor-pointer"
+                            className="w-full flex items-center justify-between px-2.5 py-1.5 rounded-lg bg-blue-600 hover:bg-blue-700 active:scale-95 text-white font-bold text-[11px] transition-all shadow-2xs cursor-pointer disabled:opacity-45 disabled:cursor-not-allowed disabled:active:scale-100"
                           >
-                            <span>+ Adicionar</span>
+                            <span>{semEstoque ? 'Indisponível' : '+ Adicionar'}</span>
                             <span className="font-mono font-black">{formatarMoeda(prod.precoRecarga)}</span>
                           </button>
                         )}

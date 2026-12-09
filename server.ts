@@ -2494,7 +2494,7 @@ async function dispararNotificacaoPush(
     pedidoId: notificacao.pedidoId,
     pedidoCodigo: notificacao.pedidoCodigo,
     prioridade: notificacao.prioridade,
-    url: `/entregador?pedido=${notificacao.pedidoId || ''}`,
+    url: `/entregador${notificacao.pedidoId ? `?pedido=${notificacao.pedidoId}` : ''}`,
     timestamp: notificacao.timestamp,
   });
 
@@ -3732,6 +3732,9 @@ Se algum campo não for identificado no documento, retorne null para ele.`;
               : {}),
             ...(cfg.bloquearDespachoAcimaCapacidade !== undefined
               ? { bloquearDespachoAcimaCapacidade: Boolean(cfg.bloquearDespachoAcimaCapacidade) }
+              : {}),
+            ...(cfg.exibirProdutosSemEstoque !== undefined
+              ? { exibirProdutosSemEstoque: Boolean(cfg.exibirProdutosSemEstoque) }
               : {}),
           };
       emp.configuracoes = { ...emp.configuracoes, ...cfgSegura };

@@ -152,6 +152,7 @@ export const CadastrosHub: React.FC<Props> = ({
     diasBloqueioFiado: empresa?.configuracoes?.diasBloqueioFiado ?? 30,
     minutosAntecedenciaAgenda: empresa?.configuracoes?.minutosAntecedenciaAgenda ?? 40,
     bloquearDespachoAcimaCapacidade: Boolean(empresa?.configuracoes?.bloquearDespachoAcimaCapacidade),
+    exibirProdutosSemEstoque: empresa?.configuracoes?.exibirProdutosSemEstoque !== false,
   });
   const [salvandoRegras, setSalvandoRegras] = useState(false);
   const [abaAtiva, setAbaAtiva] = useState<AbaCadastro>('PRODUTOS');
@@ -695,6 +696,7 @@ export const CadastrosHub: React.FC<Props> = ({
       diasBloqueioFiado: empresa?.configuracoes?.diasBloqueioFiado ?? 30,
       minutosAntecedenciaAgenda: empresa?.configuracoes?.minutosAntecedenciaAgenda ?? 40,
       bloquearDespachoAcimaCapacidade: Boolean(empresa?.configuracoes?.bloquearDespachoAcimaCapacidade),
+      exibirProdutosSemEstoque: empresa?.configuracoes?.exibirProdutosSemEstoque !== false,
     });
   }, [empresa?.id, empresa?.configuracoes]);
 
@@ -725,54 +727,70 @@ export const CadastrosHub: React.FC<Props> = ({
   return (
     <div className="space-y-4 animate-fade-in">
       {podeEditarRegras && empresa && (
-        <div className="p-3 rounded-2xl border border-slate-300 dark:border-slate-800 bg-[#eaecf0] dark:bg-slate-900/90 grid grid-cols-2 lg:grid-cols-5 gap-2 items-end text-xs">
-          <label className="font-bold text-slate-600 dark:text-slate-300">
-            Cashback (%)
-            <input
-              type="number"
-              min={0}
-              step="0.5"
-              value={regrasOperacao.percentualCashback}
-              onChange={(e) => setRegrasOperacao({ ...regrasOperacao, percentualCashback: Number(e.target.value) })}
-              className="mt-1 w-full p-2 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800"
-            />
-          </label>
-          <label className="font-bold text-slate-600 dark:text-slate-300">
-            Bloqueio do fiado (dias)
-            <input
-              type="number"
-              min={0}
-              value={regrasOperacao.diasBloqueioFiado}
-              onChange={(e) => setRegrasOperacao({ ...regrasOperacao, diasBloqueioFiado: Number(e.target.value) })}
-              className="mt-1 w-full p-2 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800"
-            />
-          </label>
-          <label className="font-bold text-slate-600 dark:text-slate-300">
-            Antecedência da agenda (min)
-            <input
-              type="number"
-              min={0}
-              value={regrasOperacao.minutosAntecedenciaAgenda}
-              onChange={(e) => setRegrasOperacao({ ...regrasOperacao, minutosAntecedenciaAgenda: Number(e.target.value) })}
-              className="mt-1 w-full p-2 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800"
-            />
-          </label>
-          <label className="font-bold text-slate-600 dark:text-slate-300 flex items-center gap-2 pb-2">
+        <div className="p-3 rounded-2xl border border-slate-300 dark:border-slate-800 bg-[#eaecf0] dark:bg-slate-900/90 space-y-2 text-xs">
+          <div className="grid grid-cols-2 lg:grid-cols-5 gap-2 items-end">
+            <label className="font-bold text-slate-600 dark:text-slate-300">
+              Cashback (%)
+              <input
+                type="number"
+                min={0}
+                step="0.5"
+                value={regrasOperacao.percentualCashback}
+                onChange={(e) => setRegrasOperacao({ ...regrasOperacao, percentualCashback: Number(e.target.value) })}
+                className="mt-1 w-full p-2 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800"
+              />
+            </label>
+            <label className="font-bold text-slate-600 dark:text-slate-300">
+              Bloqueio do fiado (dias)
+              <input
+                type="number"
+                min={0}
+                value={regrasOperacao.diasBloqueioFiado}
+                onChange={(e) => setRegrasOperacao({ ...regrasOperacao, diasBloqueioFiado: Number(e.target.value) })}
+                className="mt-1 w-full p-2 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800"
+              />
+            </label>
+            <label className="font-bold text-slate-600 dark:text-slate-300">
+              Antecedência da agenda (min)
+              <input
+                type="number"
+                min={0}
+                value={regrasOperacao.minutosAntecedenciaAgenda}
+                onChange={(e) => setRegrasOperacao({ ...regrasOperacao, minutosAntecedenciaAgenda: Number(e.target.value) })}
+                className="mt-1 w-full p-2 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800"
+              />
+            </label>
+            <label className="font-bold text-slate-600 dark:text-slate-300 flex items-center gap-2 pb-2">
+              <input
+                type="checkbox"
+                checked={regrasOperacao.bloquearDespachoAcimaCapacidade}
+                onChange={(e) => setRegrasOperacao({ ...regrasOperacao, bloquearDespachoAcimaCapacidade: e.target.checked })}
+              />
+              Bloquear carga acima da capacidade
+            </label>
+            <button
+              type="button"
+              onClick={salvarRegrasOperacao}
+              disabled={salvandoRegras}
+              className="px-3 py-2 rounded-xl bg-blue-600 text-white font-black"
+            >
+              {salvandoRegras ? 'Salvando...' : 'Salvar regras'}
+            </button>
+          </div>
+          <label className="font-bold text-slate-700 dark:text-slate-200 flex items-start gap-2 p-2.5 rounded-xl bg-white/70 dark:bg-slate-800/80 border border-slate-200 dark:border-slate-700">
             <input
               type="checkbox"
-              checked={regrasOperacao.bloquearDespachoAcimaCapacidade}
-              onChange={(e) => setRegrasOperacao({ ...regrasOperacao, bloquearDespachoAcimaCapacidade: e.target.checked })}
+              className="mt-0.5"
+              checked={regrasOperacao.exibirProdutosSemEstoque}
+              onChange={(e) => setRegrasOperacao({ ...regrasOperacao, exibirProdutosSemEstoque: e.target.checked })}
             />
-            Bloquear carga acima da capacidade
+            <span>
+              Exibir na loja produtos sem estoque
+              <span className="block font-medium text-slate-500 dark:text-slate-400 mt-0.5">
+                Se desmarcado, o PDV oculta itens com saldo cheio zerado. Itens sem estoque continuam bloqueados para venda.
+              </span>
+            </span>
           </label>
-          <button
-            type="button"
-            onClick={salvarRegrasOperacao}
-            disabled={salvandoRegras}
-            className="px-3 py-2 rounded-xl bg-blue-600 text-white font-black"
-          >
-            {salvandoRegras ? 'Salvando...' : 'Salvar regras'}
-          </button>
         </div>
       )}
       {/* Ações e Pesquisa Contextuais Montadas Diretamente na Barra Superior */}

@@ -1,23 +1,31 @@
 // ============================================================================
-// SERVICE WORKER PWA - DISK ENTREGA OFFLINE-FIRST
-// Estratégia de Cache e Sincronização em Segundo Plano para Entregadores
+// SERVICE WORKER PWA - MOVEDELIVERY (todas as telas)
+// Shell SPA + cache de assets + sync/push do entregador
 // ============================================================================
 
-const CACHE_NAME = 'movedelivery-v2';
+const CACHE_NAME = 'movedelivery-v3';
 const STATIC_ASSETS = [
   '/',
   '/manifest.json',
-  '/favicon.svg'
+  '/pdv',
+  '/entregador',
+  '/despacho',
+  '/estoque',
+  '/cadastros',
 ];
 
 // 1. INSTALAÇÃO: Armazena o Shell da Aplicação no Cache do Navegador
 self.addEventListener('install', (event) => {
   event.waitUntil(
     caches.open(CACHE_NAME).then((cache) => {
-      console.log('[Service Worker] Pré-carregando arquivos estáticos para uso Offline');
-      return cache.addAll(STATIC_ASSETS).catch((err) => {
-        console.warn('[Service Worker] Falha ao pré-carregar alguns assets:', err);
-      });
+      console.log('[Service Worker] Pré-carregando shell PWA para todas as telas');
+      return Promise.all(
+        STATIC_ASSETS.map((asset) =>
+          cache.add(asset).catch((err) => {
+            console.warn('[Service Worker] Falha ao pré-carregar', asset, err);
+          })
+        )
+      );
     })
   );
   self.skipWaiting();
@@ -39,6 +47,15 @@ self.addEventListener('activate', (event) => {
   );
   self.clients.claim();
 });
+
+async function respostaShellOffline() {
+  const cachedPath = await caches.match('/');
+  if (cachedPath) return cachedPath;
+  return new Response(
+    '<!doctype html><html lang="pt-BR"><head><meta charset="utf-8"/><meta name="viewport" content="width=device-width,initial-scale=1"/><title>MoveDelivery Offline</title></head><body style="font-family:sans-serif;padding:2rem;background:#0f172a;color:#f8fafc"><h1>Sem conexão</h1><p>O MoveDelivery está offline. Reconecte-se para continuar.</p></body></html>',
+    { headers: { 'Content-Type': 'text/html; charset=utf-8' } }
+  );
+}
 
 // 3. FETCH INTERCEPTION: Network-First para navegação/carga e Cache-First para assets buildados
 self.addEventListener('fetch', (event) => {
@@ -75,24 +92,32 @@ self.addEventListener('fetch', (event) => {
     return;
   }
 
-  // Navegação HTML (SPA): Network-First para garantir bundle atualizado após deploys
+  // Navegação HTML (SPA em qualquer rota: /pdv, /estoque, /entregador...): Network-First
   if (event.request.mode === 'navigate') {
     event.respondWith(
       fetch(event.request)
         .then((networkResponse) => {
           if (networkResponse.ok) {
             const clone = networkResponse.clone();
-            caches.open(CACHE_NAME).then((cache) => cache.put('/', clone));
+            caches.open(CACHE_NAME).then((cache) => {
+              cache.put('/', clone);
+              // Também guarda a rota específica para reopen offline
+              cache.put(url.pathname, clone.clone()).catch(() => {});
+            });
           }
           return networkResponse;
         })
-        .catch(() => caches.match('/'))
+        .catch(async () => {
+          const rota = await caches.match(url.pathname);
+          if (rota) return rota;
+          return respostaShellOffline();
+        })
     );
     return;
   }
 
   // Assets estáticos (/assets/ com hash): Cache-First / Stale-While-Revalidate
-  if (url.pathname.startsWith('/assets/')) {
+  if (url.pathname.startsWith('/assets/') || url.pathname === '/manifest.json' || url.pathname.endsWith('.js') || url.pathname.endsWith('.css')) {
     event.respondWith(
       caches.match(event.request).then((cachedResponse) => {
         if (cachedResponse) {
@@ -157,12 +182,12 @@ self.addEventListener('push', (event) => {
 
   const options = {
     body: data.body || data.corpo,
-    icon: '/favicon.svg',
-    badge: '/favicon.svg',
+    icon: 'https://phofwpyxbeulodrzfdjq.supabase.co/storage/v1/object/public/imagens_app/movedelivery_favicom.png',
+    badge: 'https://phofwpyxbeulodrzfdjq.supabase.co/storage/v1/object/public/imagens_app/movedelivery_favicom.png',
     tag: `pedido-${data.pedidoId || Date.now()}`,
     vibrate: [300, 100, 300, 100, 400],
     data: {
-      url: data.url || '/?tab=entregador',
+      url: data.url || '/entregador',
       pedidoId: data.pedidoId,
       timestamp: new Date().toISOString()
     },
@@ -176,7 +201,6 @@ self.addEventListener('push', (event) => {
 
   event.waitUntil(
     self.registration.showNotification(data.title || data.titulo || '🔔 MoveDelivery: Novo Pedido', options).then(() => {
-      // Notifica todas as janelas abertas do PWA
       return self.clients.matchAll({ type: 'window', includeUncontrolled: true }).then((clientList) => {
         clientList.forEach((client) => {
           client.postMessage({
@@ -189,7 +213,7 @@ self.addEventListener('push', (event) => {
   );
 });
 
-// 6. NOTIFICATION CLICK: Ao clicar na notificação, abre o app na tela do entregador
+// 6. NOTIFICATION CLICK: Ao clicar na notificação, abre a tela alvo (padrão: entregador)
 self.addEventListener('notificationclick', (event) => {
   event.notification.close();
 
@@ -197,21 +221,20 @@ self.addEventListener('notificationclick', (event) => {
     return;
   }
 
-  const targetUrl = (event.notification.data && event.notification.data.url) || '/';
+  const targetUrl = (event.notification.data && event.notification.data.url) || '/entregador';
 
   event.waitUntil(
     self.clients.matchAll({ type: 'window', includeUncontrolled: true }).then((clientList) => {
-      // Se já houver uma aba aberta, foca nela
       for (const client of clientList) {
         if ('focus' in client) {
           client.postMessage({
             type: 'NAVIGATE_TO_PEDIDO',
-            pedidoId: event.notification.data?.pedidoId
+            pedidoId: event.notification.data?.pedidoId,
+            url: targetUrl
           });
           return client.focus();
         }
       }
-      // Se nenhuma aba estiver aberta, abre uma nova
       if (self.clients.openWindow) {
         return self.clients.openWindow(targetUrl);
       }

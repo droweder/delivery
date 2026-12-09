@@ -27,6 +27,7 @@ import { LoginScreen } from './components/LoginScreen';
 import { registerServiceWorker } from './lib/registerSw';
 import { imprimirComanda } from './lib/thermalPrinter';
 import { useFeedback } from './components/FeedbackSystem';
+import { PwaInstallBanner } from './components/PwaInstallBanner';
 import { DIAS_TRIAL_PADRAO, empresaPossuiModulo, obterModuloCatalogo } from './config/modulesCatalog';
 import {
   MODULE_TABS_BY_ID,
@@ -845,24 +846,32 @@ export default function App() {
 
   // Se o usuário não está autenticado, renderiza a tela de login
   if (!usuarioLogado) {
-    return <LoginScreen onLoginSucesso={handleLoginSucesso} />;
+    return (
+      <>
+        <PwaInstallBanner />
+        <LoginScreen onLoginSucesso={handleLoginSucesso} />
+      </>
+    );
   }
 
   // Se o usuário é Super Admin e está no modo Painel Geral de Empresas
   if (usuarioLogado.perfil === 'SUPER_ADMIN' && modoSuperAdminHub) {
     return (
-      <Suspense fallback={<ModuleLoadingFallback />}>
-        <SuperAdminHub
-          usuarioSuperAdmin={usuarioLogado}
-          empresas={empresas}
-          carregando={carregando}
-          onSelecionarEmpresa={handleSelecionarEmpresaSuperAdmin}
-          onSalvarEmpresa={handleSalvarEmpresa}
-          onExcluirEmpresa={handleExcluirEmpresa}
-          onLogout={handleLogout}
-          onRecarregar={carregarDadosServidor}
-        />
-      </Suspense>
+      <>
+        <PwaInstallBanner />
+        <Suspense fallback={<ModuleLoadingFallback />}>
+          <SuperAdminHub
+            usuarioSuperAdmin={usuarioLogado}
+            empresas={empresas}
+            carregando={carregando}
+            onSelecionarEmpresa={handleSelecionarEmpresaSuperAdmin}
+            onSalvarEmpresa={handleSalvarEmpresa}
+            onExcluirEmpresa={handleExcluirEmpresa}
+            onLogout={handleLogout}
+            onRecarregar={carregarDadosServidor}
+          />
+        </Suspense>
+      </>
     );
   }
 
@@ -915,7 +924,8 @@ export default function App() {
       trialsAtivos={trialsAtivosEmpresa}
       refreshTenantContext={() => carregarDadosServidor(false)}
     >
-      <div className="min-h-screen bg-slate-100 dark:bg-slate-950 text-slate-900 dark:text-slate-100 flex flex-col lg:flex-row font-sans selection:bg-blue-600 selection:text-white">
+      <div className="min-h-dvh min-h-screen bg-slate-100 dark:bg-slate-950 text-slate-900 dark:text-slate-100 flex flex-col lg:flex-row font-sans selection:bg-blue-600 selection:text-white">
+        <PwaInstallBanner />
         {/* Sidebar Navigation */}
         <Sidebar
           activeTab={activeTab}
@@ -939,7 +949,7 @@ export default function App() {
         />
 
         {/* Main Content Workspace Container */}
-        <div className="flex-1 min-w-0 flex flex-col min-h-screen">
+        <div className="flex-1 min-w-0 flex flex-col min-h-dvh min-h-screen">
           {/* Fixed Contextual TopBar aligned with Sidebar */}
           <TopBar
             activeTab={activeTab}

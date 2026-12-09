@@ -212,6 +212,8 @@ export interface Empresa {
     diasBloqueioFiado?: number;
     minutosAntecedenciaAgenda?: number;
     bloquearDespachoAcimaCapacidade?: boolean;
+    /** Quando false, a loja/PDV oculta produtos com estoque cheio zerado. */
+    exibirProdutosSemEstoque?: boolean;
   };
 }
 

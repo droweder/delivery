@@ -392,3 +392,12 @@ export function sugerirEntregador(
 export function empresaPodeVender(status?: string | null): boolean {
   return !status || status === 'ATIVO';
 }
+
+/** Regra da loja: por padrão exibe itens sem estoque; a empresa pode ocultá-los. */
+export function empresaExibeProdutosSemEstoque(empresa?: Pick<Empresa, 'configuracoes'> | null): boolean {
+  return empresa?.configuracoes?.exibirProdutosSemEstoque !== false;
+}
+
+export function produtoTemEstoqueCheio(produto?: { estoqueCheio?: number | null } | null): boolean {
+  return Number(produto?.estoqueCheio || 0) > 0;
+}
