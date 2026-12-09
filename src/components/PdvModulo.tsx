@@ -104,6 +104,7 @@ import {
   diaSemanaNoFuso,
   diasBloqueioFiado,
   diasDividaFiado,
+  empresaExibeProdutosSemEstoque,
   empresaPodeVender,
   excessoDeCapacidade,
   faixaFiado,
@@ -111,6 +112,7 @@ import {
   horaNoFuso,
   regrasOperacaoDaEmpresa,
   isoNoFuso,
+  quantidadeComprometidaProduto,
   quantidadeVendidaNoDia,
   quantidadesTotaisPorProduto,
   recorrenciaDisponivelHoje,
@@ -124,10 +126,22 @@ import {
   PERCENTUAL_AVISO_COTA,
   somarCarga,
   textoSaldoCasco,
+  TTL_RESERVA_CARRINHO_MS,
   unificarSaldoCasco,
   valorFiadoDePagamentos,
 } from '../lib/operacaoRegras';
 import { gerarUrlQrCodePix } from '../lib/pixPayload';
+
+const PDV_SESSION_KEY = 'movedelivery_pdv_session_id';
+
+function obterOuCriarSessaoPdv(): string {
+  if (typeof window === 'undefined') return `pdv_${Date.now()}`;
+  const existente = localStorage.getItem(PDV_SESSION_KEY);
+  if (existente) return existente;
+  const nova = `pdv_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
+  localStorage.setItem(PDV_SESSION_KEY, nova);
+  return nova;
+}
 
 interface Props {
   clientes: Cliente[];
@@ -186,9 +200,11 @@ export const PdvModulo: React.FC<Props> = ({
   const temDelivery = hasModule('delivery_rotas');
   const temVasilhames = hasModule('vasilhames');
   const temFrota = hasModule('frota_jornadas');
+  const temProducao = hasModule('producao');
   const temImportadorErp = hasModule('importador_erp');
   const temFinanceiro = hasModule('acerto_financeiro');
   const regrasOp = useMemo(() => regrasOperacaoDaEmpresa(empresa), [empresa]);
+  const exibirSemEstoque = empresaExibeProdutosSemEstoque(empresa);
   const [caixaBalcaoAberto, setCaixaBalcaoAberto] = useState<boolean | null>(null);
   const [modalCaixaBalcaoAberto, setModalCaixaBalcaoAberto] = useState(false);
   const podeOperarCaixaBalcao =
@@ -261,9 +277,20 @@ export const PdvModulo: React.FC<Props> = ({
   const [abaClientePdv, setAbaClientePdv] = useState<'cadastro' | 'endereco'>('cadastro');
   const [abaRecorrencia, setAbaRecorrencia] = useState<'hoje' | 'recompra'>('hoje');
   const [categoriaAtiva, setCategoriaAtiva] = useState<CategoriaProduto | 'TODOS' | 'MAIS_UTILIZADOS'>('TODOS');
+  const [filtroEstoqueLoja, setFiltroEstoqueLoja] = useState<'TODOS' | 'COM_ESTOQUE' | 'SEM_ESTOQUE' | 'BAIXO'>('TODOS');
+  const [filtroTipoLoja, setFiltroTipoLoja] = useState<'TODOS' | 'REVENDA' | 'PRODUTO_FINAL' | 'INSUMO'>('TODOS');
+  const [ordenacaoLoja, setOrdenacaoLoja] = useState<'NOME' | 'PRECO_ASC' | 'PRECO_DESC' | 'ESTOQUE'>('NOME');
   const [modalImportarErp, setModalImportarErp] = useState(false);
   const [carrinho, setCarrinho] = useState<ItemCarrinho[]>([]);
-  
+  const [pdvSessionId] = useState(() => obterOuCriarSessaoPdv());
+  const [comprometidoExterno, setComprometidoExterno] = useState<
+    Record<string, { comprometido: number; fisico: number; disponivel: number }>
+  >({});
+  const [reservasOutrasCaixas, setReservasOutrasCaixas] = useState(0);
+  const [reservaExpiraEm, setReservaExpiraEm] = useState<string | null>(null);
+  const reservaSyncTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const reservaHeartbeatRef = useRef<ReturnType<typeof setInterval> | null>(null);
+
   // Pagamentos (Único ou Múltiplo)
   const [modoMultiploPagamento, setModoMultiploPagamento] = useState(false);
   const [formaPagamento, setFormaPagamento] = useState<FormaPagamento>('DINHEIRO');
@@ -868,21 +895,172 @@ export const PdvModulo: React.FC<Props> = ({
     }
   };
 
-  // List of top frequently used products for the quick-access bar
-  const produtosMaisUtilizados = useMemo(() => produtos.filter((p) => p.maisUtilizado), [produtos]);
+  const carregarComprometimentos = async () => {
+    try {
+      const res = await fetch(
+        `/api/estoque/comprometimentos?sessionId=${encodeURIComponent(pdvSessionId)}`
+      );
+      if (!res.ok) return null;
+      const data = await res.json();
+      const mapa: Record<string, { comprometido: number; fisico: number; disponivel: number }> = {};
+      for (const [id, info] of Object.entries(data.porProduto || {})) {
+        const row = info as { comprometido: number; fisico: number; disponivel: number };
+        mapa[id] = {
+          comprometido: Number(row.comprometido) || 0,
+          fisico: Number(row.fisico) || 0,
+          disponivel: Number(row.disponivel) || 0,
+        };
+      }
+      setComprometidoExterno(mapa);
+      setReservasOutrasCaixas(Number(data.reservasAtivas) || 0);
+      return mapa;
+    } catch {
+      // silencioso — cai no cálculo local por pedidos
+      return null;
+    }
+  };
 
-  // Products filtered by category and search
+  const sincronizarReservaCarrinho = async (itensCarrinho: ItemCarrinho[]) => {
+    try {
+      const res = await fetch('/api/pdv/reservas-carrinho', {
+        method: 'PUT',
+        headers: {
+          'Content-Type': 'application/json',
+          'x-pdv-session': pdvSessionId,
+        },
+        body: JSON.stringify({
+          sessionId: pdvSessionId,
+          itens: itensCarrinho.map((it) => ({
+            produtoId: it.produto.id,
+            quantidade: it.quantidade,
+            nomeProduto: it.produto.nome,
+          })),
+        }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        if (data.codigo === 'ESTOQUE_INSUFICIENTE') {
+          toast.aviso(data.error || 'Não foi possível reservar o estoque do carrinho.');
+          await carregarComprometimentos();
+        }
+        return;
+      }
+      setReservaExpiraEm(data.reserva?.expiresAt || null);
+      await carregarComprometimentos();
+    } catch {
+      // rede — a validação final no POST ainda protege
+    }
+  };
+
+  const liberarReservaCarrinho = async () => {
+    try {
+      await fetch(`/api/pdv/reservas-carrinho?sessionId=${encodeURIComponent(pdvSessionId)}`, {
+        method: 'DELETE',
+        headers: { 'x-pdv-session': pdvSessionId },
+      });
+      setReservaExpiraEm(null);
+    } catch {
+      // ignore
+    }
+  };
+
+  useEffect(() => {
+    void carregarComprometimentos();
+    const poll = window.setInterval(() => void carregarComprometimentos(), 20_000);
+    return () => window.clearInterval(poll);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [pdvSessionId, empresa?.id]);
+
+  useEffect(() => {
+    if (reservaSyncTimer.current) clearTimeout(reservaSyncTimer.current);
+    reservaSyncTimer.current = setTimeout(() => {
+      void sincronizarReservaCarrinho(carrinho);
+    }, 400);
+
+    if (reservaHeartbeatRef.current) {
+      clearInterval(reservaHeartbeatRef.current);
+      reservaHeartbeatRef.current = null;
+    }
+    if (carrinho.length > 0) {
+      reservaHeartbeatRef.current = setInterval(() => {
+        void sincronizarReservaCarrinho(carrinho);
+      }, Math.max(30_000, Math.floor(TTL_RESERVA_CARRINHO_MS / 2)));
+    }
+
+    return () => {
+      if (reservaSyncTimer.current) clearTimeout(reservaSyncTimer.current);
+      if (reservaHeartbeatRef.current) clearInterval(reservaHeartbeatRef.current);
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [carrinho, pdvSessionId]);
+
+  useEffect(() => {
+    return () => {
+      void liberarReservaCarrinho();
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [pdvSessionId]);
+
+  const estoqueDisponivelMap = useMemo(() => {
+    const mapa = new Map<string, { disponivel: number; comprometido: number; fisico: number }>();
+    for (const p of produtos) {
+      const fisico = Math.max(0, Number(p.estoqueCheio) || 0);
+      const externo = comprometidoExterno[p.id];
+      const comprometido =
+        externo?.comprometido ??
+        quantidadeComprometidaProduto(p.id, {
+          pedidos,
+          empresaId: empresa?.id || p.empresaId || null,
+        });
+      mapa.set(p.id, {
+        fisico: externo?.fisico ?? fisico,
+        comprometido,
+        disponivel: Math.max(0, (externo?.fisico ?? fisico) - comprometido),
+      });
+    }
+    return mapa;
+  }, [produtos, pedidos, empresa?.id, comprometidoExterno]);
+
+  const obterDisponivel = (produtoId: string) =>
+    estoqueDisponivelMap.get(produtoId)?.disponivel ?? 0;
+
+  const produtosLojaBase = useMemo(() => {
+    return produtos.filter((p) => {
+      if (p.tipoItem === 'INSUMO_MATERIA_PRIMA') return false;
+      if (!exibirSemEstoque && obterDisponivel(p.id) <= 0) return false;
+      return true;
+    });
+  }, [produtos, exibirSemEstoque, estoqueDisponivelMap]);
+
+  // List of top frequently used products for the quick-access bar
+  const produtosMaisUtilizados = useMemo(
+    () => produtosLojaBase.filter((p) => p.maisUtilizado),
+    [produtosLojaBase]
+  );
+
+  // Products filtered by category, stock, type and search
   const produtosFiltrados = useMemo(() => {
     const q = buscaProduto.toLowerCase().trim();
-    return produtos.filter((p) => {
-      // 1. Categoria ou Mais Utilizados filter
+    const filtrados = produtosLojaBase.filter((p) => {
       if (categoriaAtiva === 'MAIS_UTILIZADOS') {
         if (!p.maisUtilizado) return false;
       } else if (categoriaAtiva !== 'TODOS') {
         if (p.categoria !== categoriaAtiva) return false;
       }
 
-      // 2. Campo de busca de produtos (inclui código de barras)
+      const saldo = obterDisponivel(p.id);
+      const minimo = Number(p.estoqueMinimo || 5);
+      if (filtroEstoqueLoja === 'COM_ESTOQUE' && saldo <= 0) return false;
+      if (filtroEstoqueLoja === 'SEM_ESTOQUE' && saldo > 0) return false;
+      if (filtroEstoqueLoja === 'BAIXO' && !(saldo > 0 && saldo <= minimo)) return false;
+
+      if (filtroTipoLoja !== 'TODOS') {
+        const tipo = p.tipoItem || 'REVENDA';
+        if (filtroTipoLoja === 'REVENDA' && tipo !== 'REVENDA') return false;
+        if (filtroTipoLoja === 'PRODUTO_FINAL' && tipo !== 'PRODUTO_FINAL') return false;
+        if (filtroTipoLoja === 'INSUMO' && tipo !== 'INSUMO_MATERIA_PRIMA') return false;
+      }
+
       if (q) {
         const matchNome = p.nome.toLowerCase().includes(q);
         const matchCodigo = p.codigo.toLowerCase().includes(q);
@@ -895,7 +1073,24 @@ export const PdvModulo: React.FC<Props> = ({
 
       return true;
     });
-  }, [produtos, categoriaAtiva, buscaProduto]);
+
+    const ordenados = [...filtrados];
+    ordenados.sort((a, b) => {
+      if (ordenacaoLoja === 'PRECO_ASC') return a.precoRecarga - b.precoRecarga;
+      if (ordenacaoLoja === 'PRECO_DESC') return b.precoRecarga - a.precoRecarga;
+      if (ordenacaoLoja === 'ESTOQUE') return obterDisponivel(b.id) - obterDisponivel(a.id);
+      return a.nome.localeCompare(b.nome, 'pt-BR');
+    });
+    return ordenados;
+  }, [
+    produtosLojaBase,
+    categoriaAtiva,
+    buscaProduto,
+    filtroEstoqueLoja,
+    filtroTipoLoja,
+    ordenacaoLoja,
+    estoqueDisponivelMap,
+  ]);
 
   const hojeComercial = dataNoFuso(new Date(), fusoDaEmpresa(empresa));
   const promocoesEmpresa = empresa?.configuracoes?.promocoes;
@@ -1117,9 +1312,17 @@ export const PdvModulo: React.FC<Props> = ({
     const qtdAtual = carrinho
       .filter((it) => it.produto.id === produto.id)
       .reduce((acc, it) => acc + it.quantidade, 0);
-    if (bloquearSemEstoque && !produto.geraOpAutomatica && (produto.estoqueCheio ?? 0) < qtdAtual + qtdAdd) {
-      toast.aviso(`Estoque insuficiente para ${rotuloProduto(produto)} (disponível: ${produto.estoqueCheio ?? 0}).`);
-      return false;
+    if (bloquearSemEstoque && !produto.geraOpAutomatica) {
+      const disponivel = obterDisponivel(produto.id);
+      if (disponivel < qtdAtual + qtdAdd) {
+        const info = estoqueDisponivelMap.get(produto.id);
+        toast.aviso(
+          info && info.comprometido > 0
+            ? `Estoque insuficiente para ${rotuloProduto(produto)} (disponível ${disponivel}; ${info.comprometido} em emissão/reserva/OP).`
+            : `Estoque insuficiente para ${rotuloProduto(produto)} (disponível: ${disponivel}).`
+        );
+        return false;
+      }
     }
     const motivo = bloqueioDeLimite(produto, qtdAtual + qtdAdd);
     if (motivo) {
@@ -1149,9 +1352,17 @@ export const PdvModulo: React.FC<Props> = ({
       const qtdOutros = carrinho
         .filter((it, i) => i !== index && it.produto.id === produto.id)
         .reduce((acc, it) => acc + it.quantidade, 0);
-      if (bloquearSemEstoque && !produto.geraOpAutomatica && (produto.estoqueCheio ?? 0) < qtdOutros + novaQtdAlvo) {
-        toast.aviso(`Estoque insuficiente para ${rotuloProduto(produto)} (disponível: ${produto.estoqueCheio ?? 0}).`);
-        return;
+      if (bloquearSemEstoque && !produto.geraOpAutomatica) {
+        const disponivel = obterDisponivel(produto.id);
+        if (disponivel < qtdOutros + novaQtdAlvo) {
+          const info = estoqueDisponivelMap.get(produto.id);
+          toast.aviso(
+            info && info.comprometido > 0
+              ? `Estoque insuficiente para ${rotuloProduto(produto)} (disponível ${disponivel}; ${info.comprometido} em emissão/reserva/OP).`
+              : `Estoque insuficiente para ${rotuloProduto(produto)} (disponível: ${disponivel}).`
+          );
+          return;
+        }
       }
       const motivo = bloqueioDeLimite(produto, qtdOutros + novaQtdAlvo);
       if (motivo) {
@@ -1543,10 +1754,16 @@ export const PdvModulo: React.FC<Props> = ({
     }
 
     if (bloquearSemEstoque) {
+      const mapaFresh = await carregarComprometimentos();
       for (const [prodId, qtdTotal] of qtdsNoCarrinho) {
         const prod = produtos.find((p) => p.id === prodId);
-        if (prod && !prod.geraOpAutomatica && (prod.estoqueCheio ?? 0) < qtdTotal) {
-          toast.aviso(`Estoque insuficiente para ${rotuloProduto(prod)} (disponível: ${prod.estoqueCheio ?? 0}).`);
+        if (!prod || prod.geraOpAutomatica) continue;
+        const info = mapaFresh?.[prodId];
+        const disponivel = info?.disponivel ?? obterDisponivel(prodId);
+        if (disponivel < qtdTotal) {
+          toast.aviso(
+            `"${rotuloProduto(prod)}" não tem saldo disponível (emissão, reserva de outro caixa ou OP). Disponível: ${disponivel}.`
+          );
           return;
         }
       }
@@ -1703,11 +1920,15 @@ export const PdvModulo: React.FC<Props> = ({
         emitidoPorId: usuarioLogado?.id || 'u_pdv1',
         emitidoPorNome: usuarioLogado?.nome || 'Operador PDV',
         emitidoPorPerfil: usuarioLogado?.perfil || 'ATENDENTE_PDV',
+        reservaSessionId: pdvSessionId,
       };
 
       const res = await fetch('/api/pdv/pedidos', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: {
+          'Content-Type': 'application/json',
+          'x-pdv-session': pdvSessionId,
+        },
         body: JSON.stringify(payload),
       });
 
@@ -1733,8 +1954,9 @@ export const PdvModulo: React.FC<Props> = ({
         void handleAbrirPixModal(novoPedido);
       }
 
-      // Limpar formulário de pedido
+      // Limpar formulário de pedido (reserva é liberada no backend ao gravar)
       setCarrinho([]);
+      setReservaExpiraEm(null);
       setTrocoPara('');
       setDesconto('0');
       setCupomCodigoInput('');
@@ -1742,6 +1964,7 @@ export const PdvModulo: React.FC<Props> = ({
       setUsarCashback(false);
       setObservacoes('');
       setModoMultiploPagamento(false);
+      void carregarComprometimentos();
       setPagamentosMultiplos([{ id: 'pg_1', forma: 'DINHEIRO', valor: 0 }]);
       setTipoEntrega(temDelivery ? 'IMEDIATA' : 'RETIRADA_BALCAO');
       setTimeout(() => {
@@ -3118,7 +3341,22 @@ export const PdvModulo: React.FC<Props> = ({
                 <h3 className="font-black text-sm">Produtos do pedido</h3>
                 <p className="text-[11px] text-slate-300">↑↓ escolhe · Tab quantidade · Enter inclui · Esc fecha</p>
               </div>
-              <div className="flex items-center gap-2">
+              <div className="flex items-center gap-2 flex-wrap justify-end">
+                {!exibirSemEstoque && (
+                  <span className="px-2 py-0.5 rounded-full text-[10px] font-bold bg-amber-500/20 text-amber-200 border border-amber-400/30">
+                    Ocultando sem estoque
+                  </span>
+                )}
+                {reservasOutrasCaixas > 0 && (
+                  <span className="px-2 py-0.5 rounded-full text-[10px] font-bold bg-violet-500/20 text-violet-200 border border-violet-400/30">
+                    {reservasOutrasCaixas} reserva(s) em outros caixas
+                  </span>
+                )}
+                {reservaExpiraEm && carrinho.length > 0 && (
+                  <span className="px-2 py-0.5 rounded-full text-[10px] font-bold bg-sky-500/20 text-sky-200 border border-sky-400/30">
+                    Carrinho reservado
+                  </span>
+                )}
                 <span className="px-2 py-0.5 rounded-full text-[10px] font-black bg-blue-500/20 text-blue-200 border border-blue-400/30">
                   {produtosFiltrados.length} disp.
                 </span>
@@ -3199,6 +3437,58 @@ export const PdvModulo: React.FC<Props> = ({
               />
             </div>
 
+            {/* Filtros adicionais da loja */}
+            <div className="flex flex-wrap items-center gap-1.5">
+              {(
+                [
+                  { id: 'TODOS', label: 'Estoque: todos' },
+                  { id: 'COM_ESTOQUE', label: 'Com estoque' },
+                  { id: 'SEM_ESTOQUE', label: 'Sem estoque' },
+                  { id: 'BAIXO', label: 'Estoque baixo' },
+                ] as const
+              )
+                .filter((opt) => exibirSemEstoque || opt.id !== 'SEM_ESTOQUE')
+                .map((opt) => (
+                  <button
+                    key={opt.id}
+                    type="button"
+                    onClick={() => setFiltroEstoqueLoja(opt.id)}
+                    className={`px-2 py-1 rounded-lg text-[10px] font-bold border transition-all cursor-pointer ${
+                      filtroEstoqueLoja === opt.id
+                        ? 'bg-slate-900 text-white border-slate-900'
+                        : 'bg-white text-slate-600 border-slate-300 hover:bg-slate-50'
+                    }`}
+                  >
+                    {opt.label}
+                  </button>
+                ))}
+
+              {temProducao && (
+                <select
+                  value={filtroTipoLoja}
+                  onChange={(e) => setFiltroTipoLoja(e.target.value as typeof filtroTipoLoja)}
+                  className="px-2 py-1 rounded-lg text-[10px] font-bold border border-slate-300 bg-white text-slate-700"
+                  title="Filtrar por tipo de item"
+                >
+                  <option value="TODOS">Tipo: todos</option>
+                  <option value="REVENDA">Revenda</option>
+                  <option value="PRODUTO_FINAL">Produto final</option>
+                </select>
+              )}
+
+              <select
+                value={ordenacaoLoja}
+                onChange={(e) => setOrdenacaoLoja(e.target.value as typeof ordenacaoLoja)}
+                className="px-2 py-1 rounded-lg text-[10px] font-bold border border-slate-300 bg-white text-slate-700"
+                title="Ordenar catálogo"
+              >
+                <option value="NOME">Ordenar: nome</option>
+                <option value="PRECO_ASC">Preço ↑</option>
+                <option value="PRECO_DESC">Preço ↓</option>
+                <option value="ESTOQUE">Estoque disponível</option>
+              </select>
+            </div>
+
             {/* Products Vertical List */}
             {produtosFiltrados.length === 0 ? (
               produtos.length === 0 ? (
@@ -3232,6 +3522,11 @@ export const PdvModulo: React.FC<Props> = ({
                   const temCasco = temVasilhames && prod.tipoVasilhame !== 'NENHUM';
                   const precoLista = precoDaLinha(prod, 'RECARGA', 1).preco;
                   const destacado = produtoDestacadoId === prod.id;
+                  const infoEstoque = estoqueDisponivelMap.get(prod.id);
+                  const disponivel = infoEstoque?.disponivel ?? (Number(prod.estoqueCheio) || 0);
+                  const comprometido = infoEstoque?.comprometido ?? 0;
+                  const semEstoque = disponivel <= 0;
+                  const estoqueBaixo = !semEstoque && disponivel <= Number(prod.estoqueMinimo || 5);
 
                   return (
                     <div
@@ -3243,6 +3538,8 @@ export const PdvModulo: React.FC<Props> = ({
                       className={`p-2.5 rounded-xl border transition-all flex flex-col justify-between gap-1.5 shadow-2xs cursor-pointer ${
                         destacado
                           ? 'border-blue-500 bg-blue-50 ring-2 ring-blue-400/50'
+                          : semEstoque
+                          ? 'border-rose-200 bg-rose-50/50 opacity-80'
                           : prod.maisUtilizado
                           ? 'border-amber-300 bg-amber-50/40 hover:border-amber-400 hover:bg-amber-50/60'
                           : 'border-slate-300/80 bg-slate-100/90 hover:border-blue-400 hover:bg-slate-200/60'
@@ -3274,6 +3571,21 @@ export const PdvModulo: React.FC<Props> = ({
                               {prod.ehCombo && (
                                 <span className="px-1 py-0.2 rounded bg-purple-100 text-purple-800 border border-purple-200 font-black inline-flex items-center gap-0.5">
                                   <Layers className="w-2.5 h-2.5" /> COMBO
+                                </span>
+                              )}
+                              {semEstoque && (
+                                <span className="px-1 py-0.2 rounded bg-rose-100 text-rose-700 border border-rose-200 font-bold">
+                                  Sem disponível
+                                </span>
+                              )}
+                              {estoqueBaixo && (
+                                <span className="px-1 py-0.2 rounded bg-amber-100 text-amber-800 border border-amber-200 font-bold">
+                                  Estoque baixo
+                                </span>
+                              )}
+                              {comprometido > 0 && (
+                                <span className="px-1 py-0.2 rounded bg-violet-100 text-violet-800 border border-violet-200 font-bold">
+                                  {comprometido} comprometido
                                 </span>
                               )}
                             </div>
@@ -3309,10 +3621,11 @@ export const PdvModulo: React.FC<Props> = ({
                         {/* Stock details */}
                         <div className="text-[10px] text-slate-600 mt-1 flex items-center justify-between">
                           <span>
-                            Cheio:{' '}
-                            <strong className={`font-bold ${prod.estoqueCheio <= (prod.estoqueMinimo || 5) ? 'text-rose-600' : 'text-emerald-700'}`}>
-                              {prod.estoqueCheio}
+                            Disponível:{' '}
+                            <strong className={`font-bold ${estoqueBaixo || semEstoque ? 'text-rose-600' : 'text-emerald-700'}`}>
+                              {disponivel}
                             </strong>
+                            <span className="text-slate-400 font-medium"> / físico {prod.estoqueCheio}</span>
                           </span>
                           {temCasco && (
                             <span>
@@ -3350,7 +3663,8 @@ export const PdvModulo: React.FC<Props> = ({
                         <p className="text-[10px] font-black uppercase tracking-wider text-slate-500">Incluir no pedido</p>
                         <h4 className="font-black text-slate-900 text-sm leading-tight">{rotuloProduto(produtoEmDestaque)}</h4>
                         <p className="text-[11px] text-slate-600 mt-1">
-                          Estoque {produtoEmDestaque.estoqueCheio} · {produtoEmDestaque.unidadeMedida || 'UN'}
+                          Disponível {obterDisponivel(produtoEmDestaque.id)} (físico {produtoEmDestaque.estoqueCheio}) ·{' '}
+                          {produtoEmDestaque.unidadeMedida || 'UN'}
                         </p>
                       </div>
                       {comCasco && (

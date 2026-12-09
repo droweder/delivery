@@ -427,6 +427,7 @@ CREATE TABLE IF NOT EXISTS delivery.turnos_entregador (
     total_pix_vendas NUMERIC(10,2) DEFAULT 0.00,
     total_cartao_vendas NUMERIC(10,2) DEFAULT 0.00,
     total_prazo_vendas NUMERIC(10,2) DEFAULT 0.00,
+    total_dinheiro_sangrado NUMERIC(10,2) DEFAULT 0.00,
     total_dinheiro_esperado_com_troco NUMERIC(10,2) DEFAULT 0.00,
     total_dinheiro_informado NUMERIC(10,2) DEFAULT 0.00,
     diferenca_dinheiro NUMERIC(10,2) DEFAULT 0.00,
@@ -567,6 +568,23 @@ CREATE TABLE IF NOT EXISTS delivery.billing_eventos (
 );
 ALTER TABLE delivery.billing_eventos ADD COLUMN IF NOT EXISTS empresa_id VARCHAR(36) REFERENCES delivery.empresas(id) ON DELETE SET NULL;
 CREATE INDEX IF NOT EXISTS idx_billing_eventos_empresa ON delivery.billing_eventos(empresa_id);
+
+-- 2.x RESERVAS TEMPORÁRIAS DE CARRINHO PDV (TTL)
+CREATE TABLE IF NOT EXISTS delivery.reservas_carrinho (
+    id VARCHAR(50) PRIMARY KEY,
+    empresa_id VARCHAR(36) NOT NULL REFERENCES delivery.empresas(id) ON DELETE CASCADE,
+    usuario_id VARCHAR(36),
+    usuario_nome VARCHAR(150),
+    session_id VARCHAR(80) NOT NULL,
+    itens JSONB NOT NULL DEFAULT '[]'::jsonb,
+    criado_em TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    atualizado_em TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    expires_at TIMESTAMPTZ NOT NULL
+);
+CREATE UNIQUE INDEX IF NOT EXISTS uq_reservas_carrinho_empresa_session
+  ON delivery.reservas_carrinho(empresa_id, session_id);
+CREATE INDEX IF NOT EXISTS idx_reservas_carrinho_expires
+  ON delivery.reservas_carrinho(expires_at);
 
 -- 3. REAPLICAÇÃO DE GRANTS APÓS CRIAÇÃO DAS TABELAS
 GRANT ALL ON ALL TABLES IN SCHEMA delivery TO anon, authenticated, service_role;
