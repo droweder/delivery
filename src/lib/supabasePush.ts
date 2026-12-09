@@ -1,18 +1,20 @@
-import { createClient, SupabaseClient } from '@supabase/supabase-js';
-import { NotificacaoPush, PrioridadeNotificacao, TipoNotificacaoPush } from '../types';
+import { createClient } from '@supabase/supabase-js';
+import { NotificacaoPush, PrioridadeNotificacao } from '../types';
 
 // ============================================================================
 // SUPABASE CLIENT & PUSH NOTIFICATION SYSTEM
-// Integração de Notificações Push com Supabase Realtime, Web Push & Audio Chime
+// Integração de Notificações Push com Web Push (VAPID) & Audio Chime
 // ============================================================================
 
-// Configuração Supabase (Fallback gracioso para ambiente local/demo)
-const SUPABASE_URL = (import.meta as any).env?.VITE_SUPABASE_URL || 'https://xyzcompany.supabase.co';
-const SUPABASE_ANON_KEY = (import.meta as any).env?.VITE_SUPABASE_ANON_KEY || 'eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.dummy_anon_key';
+const SUPABASE_URL = (import.meta as any).env?.VITE_SUPABASE_URL || '';
+const SUPABASE_ANON_KEY = (import.meta as any).env?.VITE_SUPABASE_ANON_KEY || '';
 
 let supabaseClientInstance: any = null;
 
 export function getSupabaseClient(): any {
+  if (!SUPABASE_URL || !SUPABASE_ANON_KEY) {
+    return null;
+  }
   if (!supabaseClientInstance) {
     supabaseClientInstance = createClient(SUPABASE_URL, SUPABASE_ANON_KEY, {
       db: { schema: 'delivery' },
@@ -28,7 +30,6 @@ export function getSupabaseClient(): any {
 
 // ----------------------------------------------------------------------------
 // SINTETIZADOR DE ÁUDIO (Web Audio API) - Alerta Sonoro de Novo Pedido
-// Toca um chime cristalino sem necessidade de carregar arquivos .mp3 externos
 // ----------------------------------------------------------------------------
 export function playPushChime(prioridade: PrioridadeNotificacao = 'NORMAL') {
   try {
@@ -40,8 +41,8 @@ export function playPushChime(prioridade: PrioridadeNotificacao = 'NORMAL') {
 
     const frequencies =
       prioridade === 'URGENTE'
-        ? [659.25, 880.0, 1174.66, 1760.0] // E5 -> A5 -> D6 -> A6 (Fanfarra urgente)
-        : [587.33, 880.0, 1174.66]; // D5 -> A5 -> D6 (Chime agradável de pedido)
+        ? [659.25, 880.0, 1174.66, 1760.0]
+        : [587.33, 880.0, 1174.66];
 
     frequencies.forEach((freq, index) => {
       const osc = ctx.createOscillator();
@@ -105,23 +106,28 @@ export async function requestPushPermission(): Promise<NotificationPermission> {
 // ----------------------------------------------------------------------------
 export async function showNativePushNotification(notificacao: NotificacaoPush) {
   playPushChime(notificacao.prioridade);
-  triggerPushVibration(notificacao.prioridade === 'URGENTE' ? [300, 100, 300, 100, 500] : [200, 100, 200]);
+  triggerPushVibration(
+    notificacao.prioridade === 'URGENTE' ? [300, 100, 300, 100, 500] : [200, 100, 200]
+  );
 
-  // Se tiver Service Worker registrado, usa a notificação com ações do SW
+  const targetUrl = notificacao.pedidoId
+    ? `/?tab=entregador&pedido=${encodeURIComponent(notificacao.pedidoId)}`
+    : '/?tab=entregador';
+
   if ('serviceWorker' in navigator) {
     try {
       const reg = await navigator.serviceWorker.ready;
       if (reg && reg.showNotification) {
         await (reg.showNotification as any)(notificacao.titulo, {
           body: notificacao.corpo,
-          icon: '/favicon.ico',
-          badge: '/favicon.ico',
+          icon: '/favicon.svg',
+          badge: '/favicon.svg',
           tag: `pedido-${notificacao.pedidoId || Date.now()}`,
           renotify: true,
           requireInteraction: notificacao.prioridade === 'URGENTE',
           data: {
             pedidoId: notificacao.pedidoId,
-            url: `/entregador?pedido=${notificacao.pedidoId}`,
+            url: targetUrl,
           },
           actions: [
             { action: 'abrir', title: '👀 Ver Rota' },
@@ -135,11 +141,10 @@ export async function showNativePushNotification(notificacao: NotificacaoPush) {
     }
   }
 
-  // Fallback para Notification API padrão
   if ('Notification' in window && Notification.permission === 'granted') {
     new Notification(notificacao.titulo, {
       body: notificacao.corpo,
-      icon: '/favicon.ico',
+      icon: '/favicon.svg',
       tag: `pedido-${notificacao.pedidoId || Date.now()}`,
     });
   }
@@ -160,65 +165,68 @@ function urlBase64ToUint8Array(base64String: string): Uint8Array {
 }
 
 // ----------------------------------------------------------------------------
-// INSCREVER DISPOSITIVO NO SERVIÇO DE PUSH DO BACKEND (Supabase + VAPID)
+// INSCREVER DISPOSITIVO NO SERVIÇO DE PUSH DO BACKEND (VAPID Real)
 // ----------------------------------------------------------------------------
 export async function registerPushDeviceOnServer(entregadorId: string) {
+  if (!entregadorId) return null;
+  if (
+    typeof window === 'undefined' ||
+    !('serviceWorker' in navigator) ||
+    !('PushManager' in window)
+  ) {
+    return null;
+  }
+
   try {
-    let endpoint = `https://supabase.push.gateway/${entregadorId}-${Date.now()}`;
+    let vapidPublicKey = '';
+    const keyRes = await fetch('/api/push/vapid-public-key');
+    if (keyRes.ok) {
+      const keyData = await keyRes.json();
+      vapidPublicKey = keyData.publicKey || '';
+    }
+    if (!vapidPublicKey) {
+      console.warn('[Push] Chave pública VAPID indisponível no servidor.');
+      return null;
+    }
+
+    const reg = await navigator.serviceWorker.ready;
+    if (!reg || !reg.pushManager) {
+      return null;
+    }
+
+    let sub = await reg.pushManager.getSubscription();
+    if (!sub) {
+      if ('Notification' in window && Notification.permission !== 'granted') {
+        return null;
+      }
+      const applicationServerKey = urlBase64ToUint8Array(vapidPublicKey);
+      sub = await reg.pushManager.subscribe({
+        userVisibleOnly: true,
+        applicationServerKey: applicationServerKey as any,
+      });
+    }
+
+    if (!sub || !sub.endpoint) {
+      return null;
+    }
+
     let p256dh = '';
     let authKey = '';
-
-    // 1. Tenta obter a chave pública VAPID do servidor
-    let vapidPublicKey = '';
-    try {
-      const keyRes = await fetch('/api/push/vapid-public-key');
-      if (keyRes.ok) {
-        const keyData = await keyRes.json();
-        vapidPublicKey = keyData.publicKey;
-      }
-    } catch (e) {
-      console.warn('[Push] Não foi possível obter chave pública VAPID:', e);
+    const rawKey = sub.getKey ? sub.getKey('p256dh') : null;
+    const rawAuth = sub.getKey ? sub.getKey('auth') : null;
+    if (rawKey) {
+      p256dh = btoa(String.fromCharCode.apply(null, Array.from(new Uint8Array(rawKey))));
+    }
+    if (rawAuth) {
+      authKey = btoa(String.fromCharCode.apply(null, Array.from(new Uint8Array(rawAuth))));
     }
 
-    // 2. Registra a PushSubscription nativa no navegador se houver suporte
-    if ('serviceWorker' in navigator && 'PushManager' in window && vapidPublicKey) {
-      try {
-        const reg = await navigator.serviceWorker.ready;
-        if (reg && reg.pushManager) {
-          let sub = await reg.pushManager.getSubscription();
-          if (!sub) {
-            const applicationServerKey = urlBase64ToUint8Array(vapidPublicKey);
-            sub = await reg.pushManager.subscribe({
-              userVisibleOnly: true,
-              applicationServerKey: applicationServerKey as any,
-            });
-          }
-
-          if (sub) {
-            endpoint = sub.endpoint;
-            const rawKey = sub.getKey ? sub.getKey('p256dh') : null;
-            const rawAuth = sub.getKey ? sub.getKey('auth') : null;
-            if (rawKey) {
-              p256dh = btoa(String.fromCharCode.apply(null, Array.from(new Uint8Array(rawKey))));
-            }
-            if (rawAuth) {
-              authKey = btoa(String.fromCharCode.apply(null, Array.from(new Uint8Array(rawAuth))));
-            }
-            console.log('[Push] Subscription nativa Web Push criada com sucesso:', endpoint);
-          }
-        }
-      } catch (swErr) {
-        console.warn('[Push] PushManager nativo não disponível neste contexto:', swErr);
-      }
-    }
-
-    // 3. Envia os dados da subscrição para o backend e persiste no Supabase
     const res = await fetch('/api/push/inscrever', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
         entregadorId,
-        endpoint,
+        endpoint: sub.endpoint,
         p256dh,
         authKey,
         plataforma: 'WEB',
@@ -227,11 +235,10 @@ export async function registerPushDeviceOnServer(entregadorId: string) {
     });
 
     if (res.ok) {
-      const data = await res.json();
-      return data;
+      return await res.json();
     }
   } catch (err) {
-    console.warn('Erro ao registrar token de push no servidor:', err);
+    console.warn('[Push] Não foi possível registrar PushSubscription real:', err);
   }
   return null;
 }

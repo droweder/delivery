@@ -8,6 +8,10 @@
     font-feature-settings: "cv02", "cv03", "cv04", "cv11";
     -webkit-font-smoothing: antialiased;
   }
+  .dark body {
+    background-color: #020617;
+    color: #f8fafc;
+  }
 }
 
 /* Custom compact scrollbar for dense data tables and sidebars */
@@ -91,6 +95,31 @@ input:-webkit-autofill:active {
   -webkit-backdrop-filter: blur(22px) saturate(160%);
   border-right: 1px solid rgba(255, 255, 255, 0.08);
   box-shadow: 0 8px 32px 0 rgba(0, 0, 0, 0.4);
+}
+
+.acoes-da-tela {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: flex-start;
+  gap: 0.5rem;
+}
+
+@media (min-width: 640px) {
+  .acoes-da-tela {
+    justify-content: flex-end;
+  }
+}
+
+.acoes-da-tela input:not([type='checkbox']):not([type='radio']),
+.acoes-da-tela select {
+  background-color: #fff !important;
+  color: #0f172a !important;
+  border-color: #cbd5e1 !important;
+}
+
+.acoes-da-tela input::placeholder {
+  color: #94a3b8 !important;
 }
 
 .glass-topbar {

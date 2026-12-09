@@ -150,8 +150,10 @@ CREATE TABLE IF NOT EXISTS delivery.clientes (
     pontos_fidelidade INT NOT NULL DEFAULT 0,
     vasilhames_pendentes JSONB DEFAULT '{"P13": 0, "P20L": 0}'::jsonb,
     vasilhames_com_cliente JSONB DEFAULT '{"P13": 0, "P20L": 0, "P45": 0}'::jsonb,
+    senha_hash VARCHAR(255),
     status VARCHAR(20) NOT NULL DEFAULT 'ATIVO'
 );
+ALTER TABLE delivery.clientes ADD COLUMN IF NOT EXISTS senha_hash VARCHAR(255);
 
 -- 2.6 ENTREGADORES
 CREATE TABLE IF NOT EXISTS delivery.entregadores (
@@ -163,6 +165,7 @@ CREATE TABLE IF NOT EXISTS delivery.entregadores (
     placa VARCHAR(20) NOT NULL,
     capacidade_p13 INT NOT NULL DEFAULT 10,
     capacidade_p20l INT NOT NULL DEFAULT 10,
+    capacidade_p45 INT DEFAULT 4,
     ativo BOOLEAN NOT NULL DEFAULT TRUE,
     lat NUMERIC(10,7),
     lng NUMERIC(10,7),
@@ -441,12 +444,25 @@ CREATE TABLE IF NOT EXISTS delivery.produtos_estruturas (
     produto_pai_id VARCHAR(36) NOT NULL,
     insumo_id VARCHAR(36) NOT NULL,
     quantidade_necessaria NUMERIC(12,4) NOT NULL DEFAULT 1,
+    quantidade_bruta_lote NUMERIC(12,4),
+    rendimento_lote NUMERIC(12,4) DEFAULT 1,
+    perda_percentual NUMERIC(6,2) DEFAULT 0,
     unidade_medida VARCHAR(20) NOT NULL DEFAULT 'UN',
     custo_estimado NUMERIC(10,2) DEFAULT 0.00,
     criado_em TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP
 );
 ALTER TABLE delivery.produtos_estruturas ADD COLUMN IF NOT EXISTS empresa_id VARCHAR(36) REFERENCES delivery.empresas(id) ON DELETE CASCADE;
 ALTER TABLE delivery.produtos_estruturas ADD COLUMN IF NOT EXISTS produto_pai_id VARCHAR(36);
+ALTER TABLE delivery.produtos_estruturas ADD COLUMN IF NOT EXISTS quantidade_bruta_lote NUMERIC(12,4);
+ALTER TABLE delivery.produtos_estruturas ADD COLUMN IF NOT EXISTS rendimento_lote NUMERIC(12,4) DEFAULT 1;
+ALTER TABLE delivery.produtos_estruturas ADD COLUMN IF NOT EXISTS perda_percentual NUMERIC(6,2) DEFAULT 0;
+ALTER TABLE delivery.produtos ADD COLUMN IF NOT EXISTS rendimento_receita NUMERIC(12,4) DEFAULT 1;
+ALTER TABLE delivery.produtos ADD COLUMN IF NOT EXISTS lote_minimo_producao NUMERIC(12,4);
+ALTER TABLE delivery.produtos ADD COLUMN IF NOT EXISTS role_id_producao_padrao VARCHAR(50);
+ALTER TABLE delivery.produtos ADD COLUMN IF NOT EXISTS instrucoes_producao TEXT;
+ALTER TABLE delivery.produtos ADD COLUMN IF NOT EXISTS descricao TEXT;
+ALTER TABLE delivery.produtos ADD COLUMN IF NOT EXISTS exibir_no_catalogo BOOLEAN DEFAULT TRUE;
+ALTER TABLE delivery.produtos ADD COLUMN IF NOT EXISTS imagem_url TEXT;
 CREATE INDEX IF NOT EXISTS idx_prod_estruturas_empresa ON delivery.produtos_estruturas(empresa_id);
 CREATE INDEX IF NOT EXISTS idx_prod_estruturas_pai ON delivery.produtos_estruturas(produto_pai_id);
 

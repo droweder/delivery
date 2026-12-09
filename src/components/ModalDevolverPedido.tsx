@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useState, useEffect } from 'react';
 import { Pedido } from '../types';
 import { RotateCcw, AlertTriangle, X, Check, ArrowLeft, MessageSquare, AlertCircle } from 'lucide-react';
 import { formatarMoeda } from '../lib/thermalPrinter';
@@ -28,12 +28,20 @@ export const ModalDevolverPedido: React.FC<Props> = ({
   onConfirmarDevolucao,
   nomeEntregador,
 }) => {
-  if (!isOpen || !pedido) return null;
-
   const [motivoSelecionado, setMotivoSelecionado] = useState(MOTIVOS_PADRAO[0]);
   const [observacaoDetalhada, setObservacaoDetalhada] = useState('');
   const [enviando, setEnviando] = useState(false);
   const [erro, setErro] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (isOpen && pedido) {
+      setMotivoSelecionado(MOTIVOS_PADRAO[0]);
+      setObservacaoDetalhada('');
+      setErro(null);
+    }
+  }, [isOpen, pedido?.id]);
+
+  if (!isOpen || !pedido) return null;
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();

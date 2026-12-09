@@ -1,5 +1,8 @@
 import React, { useState } from 'react';
 import { Colaborador, Entregador, PerfilUsuario, PermissoesUsuario, Usuario } from '../types';
+import { ExcelFilterBadgeBar, ExcelTh } from './ExcelColumnFilter';
+import { DataTableFooter, RowActionItem, RowActionMenu, TABLE_TD_CLASS, TABLE_TH_CLASS, TABLE_THEAD_CLASS, TABLE_TR_CLASS, TableEmptyRow } from './DataTable';
+import { useExcelGrid } from '../lib/excelGrid';
 import {
   Users,
   Shield,
@@ -32,6 +35,7 @@ import {
   EyeOff,
   Briefcase,
 } from 'lucide-react';
+import { formatarDataHora } from '../lib/thermalPrinter';
 import { GestaoCargos } from './GestaoCargos';
 import { ModuloHeader } from './ModuloHeader';
 import { MainTab } from './Navbar';
@@ -132,9 +136,39 @@ export const LISTA_PERMISSOES_DETALHADAS: Array<{
     categoria: 'Operação & Frota',
   },
   {
+    chave: 'gerenciarJornadas',
+    titulo: 'Jornadas de Frota & Turnos',
+    descricao: 'Permite abrir, acompanhar e encerrar jornadas de entregadores e veículos.',
+    categoria: 'Operação & Frota',
+  },
+  {
+    chave: 'operarCaixaBalcao',
+    titulo: 'Caixa Central de Balcão',
+    descricao: 'Permite abrir, movimentar e fechar o caixa central de balcão.',
+    categoria: 'Operação & Frota',
+  },
+  {
     chave: 'realizarAcertoCaixa',
     titulo: 'Acerto de Caixa de Entregadores',
     descricao: 'Permite conferir valores recebidos, maquininhas PIX e fechar caixa de motoristas.',
+    categoria: 'Operação & Frota',
+  },
+  {
+    chave: 'gerenciarContasPagar',
+    titulo: 'Contas a Pagar',
+    descricao: 'Permite lançar, baixar e excluir títulos e despesas em Contas a Pagar.',
+    categoria: 'Financeiro & Estoque',
+  },
+  {
+    chave: 'gerenciarContasReceber',
+    titulo: 'Contas a Receber & Fiado',
+    descricao: 'Permite acompanhar a régua de cobrança e registrar recebimentos de fiado.',
+    categoria: 'Financeiro & Estoque',
+  },
+  {
+    chave: 'verDreFinanceiro',
+    titulo: 'DRE & Fechamento Financeiro',
+    descricao: 'Permite visualizar o Demonstrativo de Resultados (DRE) e conciliação financeira.',
     categoria: 'Financeiro & Estoque',
   },
   {
@@ -162,6 +196,12 @@ export const LISTA_PERMISSOES_DETALHADAS: Array<{
     categoria: 'Sistema & Cadastros',
   },
   {
+    chave: 'configurarRegrasNegocio',
+    titulo: 'Configurar Regras de Negócio',
+    descricao: 'Permite configurar regras operacionais, canais de venda, promoções e cupons.',
+    categoria: 'Sistema & Cadastros',
+  },
+  {
     chave: 'importarErp',
     titulo: 'Importação de Catálogo ERP',
     descricao: 'Importar planilhas e arquivos JSON de produtos do ERP da conveniência.',
@@ -178,11 +218,17 @@ export const PERMISSOES_PADRAO_PERFIL: Record<PerfilUsuario, Partial<Record<keyo
     cancelarPedidos: true,
     editarPedidos: true,
     devolverPedidos: true,
+    operarCaixaBalcao: true,
     realizarAcertoCaixa: true,
+    gerenciarJornadas: true,
+    gerenciarContasPagar: true,
+    gerenciarContasReceber: true,
+    verDreFinanceiro: true,
     ajustarEstoque: true,
     verDashboardGerencial: true,
     acessarCadastros: true,
     gerenciarUsuarios: true,
+    configurarRegrasNegocio: true,
     importarErp: true,
   },
   ADMIN: {
@@ -191,11 +237,17 @@ export const PERMISSOES_PADRAO_PERFIL: Record<PerfilUsuario, Partial<Record<keyo
     cancelarPedidos: true,
     editarPedidos: true,
     devolverPedidos: true,
+    operarCaixaBalcao: true,
     realizarAcertoCaixa: true,
+    gerenciarJornadas: true,
+    gerenciarContasPagar: true,
+    gerenciarContasReceber: true,
+    verDreFinanceiro: true,
     ajustarEstoque: true,
     verDashboardGerencial: true,
     acessarCadastros: true,
     gerenciarUsuarios: true,
+    configurarRegrasNegocio: true,
     importarErp: true,
   },
   GERENTE: {
@@ -204,11 +256,17 @@ export const PERMISSOES_PADRAO_PERFIL: Record<PerfilUsuario, Partial<Record<keyo
     cancelarPedidos: true,
     editarPedidos: true,
     devolverPedidos: true,
+    operarCaixaBalcao: true,
     realizarAcertoCaixa: true,
+    gerenciarJornadas: true,
+    gerenciarContasPagar: false,
+    gerenciarContasReceber: true,
+    verDreFinanceiro: false,
     ajustarEstoque: true,
     verDashboardGerencial: true,
     acessarCadastros: true,
     gerenciarUsuarios: false,
+    configurarRegrasNegocio: false,
     importarErp: true,
   },
   ATENDENTE_PDV: {
@@ -217,24 +275,36 @@ export const PERMISSOES_PADRAO_PERFIL: Record<PerfilUsuario, Partial<Record<keyo
     cancelarPedidos: false,
     editarPedidos: true,
     devolverPedidos: false,
+    operarCaixaBalcao: false,
     realizarAcertoCaixa: false,
+    gerenciarJornadas: false,
+    gerenciarContasPagar: false,
+    gerenciarContasReceber: false,
+    verDreFinanceiro: false,
     ajustarEstoque: false,
     verDashboardGerencial: false,
     acessarCadastros: true,
     gerenciarUsuarios: false,
+    configurarRegrasNegocio: false,
     importarErp: false,
   },
   ENTREGADOR: {
     emitirPedidos: false,
-    despacharPedidos: true,
+    despacharPedidos: false,
     cancelarPedidos: false,
     editarPedidos: false,
     devolverPedidos: true,
+    operarCaixaBalcao: false,
     realizarAcertoCaixa: false,
+    gerenciarJornadas: false,
+    gerenciarContasPagar: false,
+    gerenciarContasReceber: false,
+    verDreFinanceiro: false,
     ajustarEstoque: false,
     verDashboardGerencial: false,
     acessarCadastros: false,
     gerenciarUsuarios: false,
+    configurarRegrasNegocio: false,
     importarErp: false,
   },
 };
@@ -244,7 +314,7 @@ export const GestaoUsuarios: React.FC<Props> = ({
   colaboradores = [],
   entregadores,
   usuarioLogado,
-  activeTab = 'usuarios',
+  activeTab = 'cad_usuarios',
   setActiveTab = () => {},
   isSuperAdmin = false,
   pedidosPendentesCount = 0,
@@ -276,6 +346,50 @@ export const GestaoUsuarios: React.FC<Props> = ({
   const [trocandoSenha, setTrocandoSenha] = useState(false);
   const [mensagemSucesso, setMensagemSucesso] = useState<string | null>(null);
   const [mensagemErro, setMensagemErro] = useState<string | null>(null);
+  const [templatesCustom, setTemplatesCustom] = useState<Partial<Record<PerfilUsuario, Partial<PermissoesUsuario>>>>({});
+  const [assumindoId, setAssumindoId] = useState<string | null>(null);
+
+  React.useEffect(() => {
+    fetch('/api/permissoes/perfil-templates')
+      .then((r) => (r.ok ? r.json() : null))
+      .then((data) => {
+        if (data?.efetivos) {
+          setTemplatesCustom(data.efetivos);
+        }
+      })
+      .catch(() => {});
+  }, []);
+
+  const handleAssumirSessao = async (u: Usuario) => {
+    try {
+      setAssumindoId(u.id);
+      const res = await fetch(`/api/usuarios/${u.id}/assumir-sessao`, { method: 'POST' });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        throw new Error(data.error || 'Não foi possível assumir a sessão deste usuário.');
+      }
+      if (data.token) {
+        localStorage.setItem('delivery_auth_token', data.token);
+      }
+      if (data.usuario) {
+        localStorage.setItem('delivery_auth_user', JSON.stringify(data.usuario));
+      }
+      toast.sucesso(`Sessão alternada para ${u.nome}.`);
+      if (onTrocarUsuarioAtivo) {
+        onTrocarUsuarioAtivo(data.usuario || u);
+      } else {
+        window.setTimeout(() => window.location.reload(), 300);
+      }
+    } catch (err: any) {
+      await priorityAlert({
+        titulo: 'Erro ao Assumir Sessão',
+        mensagem: err?.message || 'Falha ao assumir sessão do usuário.',
+        nivel: 'alerta',
+      });
+    } finally {
+      setAssumindoId(null);
+    }
+  };
 
   const funcaoDe = (u: Usuario) => {
     const vinculo = colaboradores.find((c) => c.usuarioIdVinculado === u.id);
@@ -313,11 +427,17 @@ export const GestaoUsuarios: React.FC<Props> = ({
         cancelarPedidos: false,
         editarPedidos: true,
         devolverPedidos: false,
+        operarCaixaBalcao: false,
         realizarAcertoCaixa: false,
+        gerenciarJornadas: false,
+        gerenciarContasPagar: false,
+        gerenciarContasReceber: false,
+        verDreFinanceiro: false,
         ajustarEstoque: false,
         verDashboardGerencial: false,
         acessarCadastros: true,
         gerenciarUsuarios: false,
+        configurarRegrasNegocio: false,
         importarErp: false,
       },
     });
@@ -338,8 +458,8 @@ export const GestaoUsuarios: React.FC<Props> = ({
   const handleConfirmarTrocaSenhaDireta = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!modalTrocarSenhaUser) return;
-    if (novaSenhaDireta.trim().length < 4) {
-      toast.aviso('A nova senha deve conter pelo menos 4 caracteres.');
+    if (novaSenhaDireta.trim().length < 6) {
+      toast.aviso('A nova senha deve conter pelo menos 6 caracteres.');
       return;
     }
     if (novaSenhaDireta.trim() !== confirmarSenhaDireta.trim()) {
@@ -382,77 +502,27 @@ export const GestaoUsuarios: React.FC<Props> = ({
   const handlePerfilChange = (novoPerfil: PerfilUsuario) => {
     if (!usuarioModal) return;
 
-    let novasPermissoes: PermissoesUsuario = {
-      emitirPedidos: false,
-      despacharPedidos: false,
-      cancelarPedidos: false,
-      editarPedidos: false,
-      devolverPedidos: false,
-      realizarAcertoCaixa: false,
-      ajustarEstoque: false,
-      verDashboardGerencial: false,
-      acessarCadastros: false,
-      gerenciarUsuarios: false,
-      importarErp: false,
+    const basePadrao = PERMISSOES_PADRAO_PERFIL[novoPerfil] || PERMISSOES_PADRAO_PERFIL.ATENDENTE_PDV;
+    const customPerfil = templatesCustom[novoPerfil] || {};
+    const novasPermissoes: PermissoesUsuario = {
+      emitirPedidos: Boolean(customPerfil.emitirPedidos ?? basePadrao.emitirPedidos),
+      despacharPedidos: Boolean(customPerfil.despacharPedidos ?? basePadrao.despacharPedidos),
+      cancelarPedidos: Boolean(customPerfil.cancelarPedidos ?? basePadrao.cancelarPedidos),
+      editarPedidos: Boolean(customPerfil.editarPedidos ?? basePadrao.editarPedidos),
+      devolverPedidos: Boolean(customPerfil.devolverPedidos ?? basePadrao.devolverPedidos),
+      operarCaixaBalcao: Boolean(customPerfil.operarCaixaBalcao ?? basePadrao.operarCaixaBalcao),
+      realizarAcertoCaixa: Boolean(customPerfil.realizarAcertoCaixa ?? basePadrao.realizarAcertoCaixa),
+      gerenciarJornadas: Boolean(customPerfil.gerenciarJornadas ?? basePadrao.gerenciarJornadas),
+      gerenciarContasPagar: Boolean(customPerfil.gerenciarContasPagar ?? basePadrao.gerenciarContasPagar),
+      gerenciarContasReceber: Boolean(customPerfil.gerenciarContasReceber ?? basePadrao.gerenciarContasReceber),
+      verDreFinanceiro: Boolean(customPerfil.verDreFinanceiro ?? basePadrao.verDreFinanceiro),
+      ajustarEstoque: Boolean(customPerfil.ajustarEstoque ?? basePadrao.ajustarEstoque),
+      verDashboardGerencial: Boolean(customPerfil.verDashboardGerencial ?? basePadrao.verDashboardGerencial),
+      acessarCadastros: Boolean(customPerfil.acessarCadastros ?? basePadrao.acessarCadastros),
+      gerenciarUsuarios: Boolean(customPerfil.gerenciarUsuarios ?? basePadrao.gerenciarUsuarios),
+      configurarRegrasNegocio: Boolean(customPerfil.configurarRegrasNegocio ?? basePadrao.configurarRegrasNegocio),
+      importarErp: Boolean(customPerfil.importarErp ?? basePadrao.importarErp),
     };
-
-    if (novoPerfil === 'ADMIN') {
-      novasPermissoes = {
-        emitirPedidos: true,
-        despacharPedidos: true,
-        cancelarPedidos: true,
-        editarPedidos: true,
-        devolverPedidos: true,
-        realizarAcertoCaixa: true,
-        ajustarEstoque: true,
-        verDashboardGerencial: true,
-        acessarCadastros: true,
-        gerenciarUsuarios: true,
-        importarErp: true,
-      };
-    } else if (novoPerfil === 'GERENTE') {
-      novasPermissoes = {
-        emitirPedidos: true,
-        despacharPedidos: true,
-        cancelarPedidos: true,
-        editarPedidos: true,
-        devolverPedidos: true,
-        realizarAcertoCaixa: true,
-        ajustarEstoque: true,
-        verDashboardGerencial: true,
-        acessarCadastros: true,
-        gerenciarUsuarios: false,
-        importarErp: true,
-      };
-    } else if (novoPerfil === 'ATENDENTE_PDV') {
-      novasPermissoes = {
-        emitirPedidos: true,
-        despacharPedidos: false,
-        cancelarPedidos: false,
-        editarPedidos: true,
-        devolverPedidos: false,
-        realizarAcertoCaixa: false,
-        ajustarEstoque: false,
-        verDashboardGerencial: false,
-        acessarCadastros: true,
-        gerenciarUsuarios: false,
-        importarErp: false,
-      };
-    } else if (novoPerfil === 'ENTREGADOR') {
-      novasPermissoes = {
-        emitirPedidos: false,
-        despacharPedidos: false,
-        cancelarPedidos: false,
-        editarPedidos: false,
-        devolverPedidos: true,
-        realizarAcertoCaixa: false,
-        ajustarEstoque: false,
-        verDashboardGerencial: false,
-        acessarCadastros: false,
-        gerenciarUsuarios: false,
-        importarErp: false,
-      };
-    }
 
     setUsuarioModal({
       ...usuarioModal,
@@ -490,12 +560,12 @@ export const GestaoUsuarios: React.FC<Props> = ({
       return;
     }
     const senhaInformada = String(usuarioModal.senha || '').trim();
-    if (!isEditando && senhaInformada.length < 4) {
-      setMensagemErro('Informe uma senha de acesso com pelo menos 4 caracteres para o novo usuário.');
+    if (!isEditando && senhaInformada.length < 6) {
+      setMensagemErro('Informe uma senha de acesso com pelo menos 6 caracteres para o novo usuário.');
       return;
     }
-    if (isEditando && senhaInformada.length > 0 && senhaInformada.length < 4) {
-      setMensagemErro('Se desejar alterar a senha, informe pelo menos 4 caracteres.');
+    if (isEditando && senhaInformada.length > 0 && senhaInformada.length < 6) {
+      setMensagemErro('Se desejar alterar a senha, informe pelo menos 6 caracteres.');
       return;
     }
 
@@ -528,8 +598,34 @@ export const GestaoUsuarios: React.FC<Props> = ({
       : []),
   ];
 
+  const excelUsuarios = useExcelGrid(
+    usuariosFiltrados,
+    {
+      nome: (u) => u.nome,
+      login: (u) => u.login,
+      perfil: (u) => (PERFIS_INFO[u.perfil] || PERFIS_INFO.ATENDENTE_PDV).label,
+      funcao: (u) => funcaoDe(u) || 'Não especificado',
+      telefone: (u) => u.telefone || '',
+      permissoes: (u) => Object.values(u.permissoes || {}).filter(Boolean).length,
+      status: (u) => (u.ativo ? 'Ativo' : 'Inativo'),
+    },
+    { columnTypes: { permissoes: 'number' }, defaultPageSize: 25 }
+  );
+
   return (
     <div className="space-y-4 animate-fade-in">
+      {embeddedInCadastros && (
+        <TopBarActions>
+          <button
+            onClick={abrirModalNovo}
+            className="px-3 py-1.5 bg-blue-600 hover:bg-blue-500 text-white text-xs font-bold rounded-xl shadow-xs transition-all flex items-center gap-1.5 active:scale-95 shrink-0 cursor-pointer"
+          >
+            <Plus className="w-3.5 h-3.5" />
+            <span>Novo Usuário</span>
+          </button>
+        </TopBarActions>
+      )}
+
       {!embeddedInCadastros && (
         <>
           {/* Ações e Pesquisa Contextuais Montadas Diretamente na Barra Superior */}
@@ -626,77 +722,117 @@ export const GestaoUsuarios: React.FC<Props> = ({
           </div>
         ) : (
           <div className="bg-[#eaecf0] dark:bg-slate-900/90 border border-slate-300 dark:border-slate-800 rounded-2xl shadow-xs overflow-hidden">
+            <div className="p-2 empty:hidden">
+              <ExcelFilterBadgeBar grid={excelUsuarios} />
+            </div>
             <div className="overflow-x-auto">
               <table className="w-full text-left border-collapse text-xs">
-                <thead>
-                  <tr className="border-b border-slate-200 dark:border-slate-800 bg-slate-50/80 dark:bg-slate-800/60 text-[11px] font-bold uppercase tracking-wider text-slate-500 dark:text-slate-400 select-none">
-                    <th className="py-2 px-3">Colaborador / Acesso</th>
-                    <th className="py-2 px-3">Perfil / Nível</th>
-                    <th className="py-2 px-3">Cargo / Função</th>
-                    <th className="py-2 px-3">Contato</th>
-                    <th className="py-2 px-3 text-center">Senha</th>
-                    <th className="py-2 px-3 text-center">Permissões</th>
-                    <th className="py-2 px-3 text-center">Status</th>
-                    <th className="py-2 px-3 text-right">Ações</th>
+                <thead className={TABLE_THEAD_CLASS}>
+                  <tr>
+                    <ExcelTh label="Colaborador" colKey="nome" grid={excelUsuarios} />
+                    <ExcelTh label="Login" colKey="login" grid={excelUsuarios} />
+                    <ExcelTh label="Perfil" colKey="perfil" grid={excelUsuarios} />
+                    <ExcelTh label="Cargo" colKey="funcao" grid={excelUsuarios} />
+                    <ExcelTh label="Telefone" colKey="telefone" grid={excelUsuarios} />
+                    <ExcelTh label="Permissões" colKey="permissoes" grid={excelUsuarios} align="center" />
+                    <ExcelTh label="Status" colKey="status" grid={excelUsuarios} align="center" />
+                    <th scope="col" className={`${TABLE_TH_CLASS} text-right`}>Ações</th>
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-slate-100 dark:divide-slate-800/80 font-medium">
-                  {usuariosFiltrados.map((u) => {
+                  {excelUsuarios.pagedRows.length === 0 ? (
+                    <TableEmptyRow
+                      colSpan={8}
+                      hasActiveFilters={excelUsuarios.hasActiveFilters}
+                      onClearFilters={excelUsuarios.clearAllFilters}
+                      emptyMessage="Nenhum usuário encontrado."
+                    />
+                  ) : excelUsuarios.pagedRows.map((u) => {
                     const perfilInfo = PERFIS_INFO[u.perfil] || PERFIS_INFO.ATENDENTE_PDV;
                     const PerfilIcon = perfilInfo.icon;
                     const isCurrentUser = usuarioLogado?.id === u.id;
                     const totalPermissoesAtivas = Object.values(u.permissoes || {}).filter(Boolean).length;
+                    const podeGerenciarLinha =
+                      usuarioLogado.perfil === 'ADMIN' ||
+                      usuarioLogado.perfil === 'SUPER_ADMIN' ||
+                      usuarioLogado.permissoes?.gerenciarUsuarios;
+                    const podeOperarAlvo =
+                      !isCurrentUser &&
+                      (usuarioLogado.perfil === 'ADMIN' ||
+                        usuarioLogado.perfil === 'SUPER_ADMIN' ||
+                        (usuarioLogado.permissoes?.gerenciarUsuarios && u.perfil !== 'ADMIN' && u.perfil !== 'SUPER_ADMIN'));
+
+                    const acoesSecundarias: RowActionItem[] = [
+                      {
+                        label: 'Trocar Senha',
+                        icon: <KeyRound className="w-3.5 h-3.5" />,
+                        onClick: () => {
+                          setModalTrocarSenhaUser(u);
+                          setNovaSenhaDireta('');
+                          setConfirmarSenhaDireta('');
+                          setMostrarSenhaDireta(false);
+                        },
+                      },
+                    ];
+                    if (podeOperarAlvo && u.ativo) {
+                      acoesSecundarias.push({
+                        label: assumindoId === u.id ? 'Assumindo...' : 'Assumir Sessão',
+                        icon: <Shield className="w-3.5 h-3.5" />,
+                        disabled: assumindoId === u.id,
+                        onClick: () => handleAssumirSessao(u),
+                      });
+                    }
+                    if (usuarios.length > 1 && podeOperarAlvo) {
+                      acoesSecundarias.push({
+                        label: 'Excluir Usuário',
+                        icon: <Trash2 className="w-3.5 h-3.5" />,
+                        variant: 'danger',
+                        onClick: async () => {
+                          const ok = await confirmDialog({
+                            titulo: 'Excluir Usuário?',
+                            mensagem: `Deseja realmente excluir o colaborador "${u.nome}"?`,
+                            textoConfirmar: 'Excluir',
+                            variante: 'perigo',
+                          });
+                          if (ok) {
+                            try {
+                              await onExcluirUsuario(u.id);
+                            } catch (err: any) {
+                              await priorityAlert({
+                                titulo: 'Erro ao Excluir',
+                                mensagem: err?.message || 'Não foi possível excluir este usuário.',
+                                nivel: 'alerta',
+                              });
+                            }
+                          }
+                        },
+                      });
+                    }
 
                     return (
                       <tr
                         key={u.id}
-                        className={`hover:bg-blue-50/40 dark:hover:bg-slate-800/40 transition-colors group ${
+                        className={`${TABLE_TR_CLASS} group ${
                           isCurrentUser ? 'bg-blue-50/20 dark:bg-blue-950/20' : ''
                         }`}
                       >
-                        {/* Colaborador / Acesso */}
-                        <td className="py-1.5 px-3">
-                          <div className="flex items-center gap-2.5">
-                            <div
-                              className={`w-7 h-7 rounded-lg flex items-center justify-center font-black text-[11px] text-white shadow-xs shrink-0 ${
-                                u.perfil === 'SUPER_ADMIN'
-                                  ? 'bg-gradient-to-br from-amber-500 to-amber-600 text-slate-950'
-                                  : u.perfil === 'ADMIN'
-                                  ? 'bg-gradient-to-br from-purple-600 to-indigo-700'
-                                  : u.perfil === 'GERENTE'
-                                  ? 'bg-gradient-to-br from-blue-600 to-cyan-700'
-                                  : u.perfil === 'ENTREGADOR'
-                                  ? 'bg-gradient-to-br from-amber-500 to-orange-600'
-                                  : 'bg-gradient-to-br from-emerald-500 to-teal-700'
-                              }`}
-                            >
-                              {u.nome
-                                .split(' ')
-                                .map((n) => n[0])
-                                .slice(0, 2)
-                                .join('')
-                                .toUpperCase()}
-                            </div>
-                            <div className="min-w-0">
-                              <div className="flex items-center gap-1.5 flex-wrap">
-                                <span className="font-bold text-slate-900 dark:text-white truncate">
-                                  {u.nome}
-                                </span>
-                                {isCurrentUser && (
-                                  <span className="px-1.5 py-0.2 rounded bg-blue-100 text-blue-700 dark:bg-blue-950 dark:text-blue-300 text-[9px] font-black shrink-0">
-                                    VOCÊ
-                                  </span>
-                                )}
-                              </div>
-                              <div className="text-[10px] text-slate-500 dark:text-slate-400 font-mono">
-                                @{u.login}
-                              </div>
-                            </div>
+                        <td className={TABLE_TD_CLASS}>
+                          <div className="flex items-center gap-1.5">
+                            <span className="font-bold text-slate-900 dark:text-white truncate max-w-[160px]" title={u.nome}>
+                              {u.nome}
+                            </span>
+                            {isCurrentUser && (
+                              <span className="px-1.5 py-0.2 rounded bg-blue-100 text-blue-700 dark:bg-blue-950 dark:text-blue-300 text-[9px] font-black shrink-0">
+                                VOCÊ
+                              </span>
+                            )}
                           </div>
                         </td>
+                        <td className={`${TABLE_TD_CLASS} font-mono text-[11px] text-slate-500 dark:text-slate-400`}>
+                          @{u.login}
+                        </td>
 
-                        {/* Perfil / Nível */}
-                        <td className="py-1.5 px-3 whitespace-nowrap">
+                        <td className={TABLE_TD_CLASS}>
                           <span
                             className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-[10px] font-extrabold border ${perfilInfo.badgeClass}`}
                           >
@@ -705,53 +841,16 @@ export const GestaoUsuarios: React.FC<Props> = ({
                           </span>
                         </td>
 
-                        {/* Cargo / Função */}
-                        <td className="py-1.5 px-3 text-slate-700 dark:text-slate-300">
+                        <td className={`${TABLE_TD_CLASS} text-slate-700 dark:text-slate-300 max-w-[140px] truncate`}>
                           <span className="font-semibold text-xs">{funcaoDe(u) || 'Não especificado'}</span>
                         </td>
 
-                        {/* Contato */}
-                        <td className="py-1.5 px-3 whitespace-nowrap">
-                          {u.telefone || u.email ? (
-                            <div className="space-y-0.5 text-[11px]">
-                              {u.telefone && (
-                                <div className="flex items-center gap-1 text-slate-700 dark:text-slate-300">
-                                  <Phone className="w-3 h-3 text-slate-400" />
-                                  <span>{u.telefone}</span>
-                                </div>
-                              )}
-                              {u.email && (
-                                <div className="flex items-center gap-1 text-slate-500 dark:text-slate-400">
-                                  <Mail className="w-3 h-3 text-slate-400" />
-                                  <span className="truncate max-w-[150px]">{u.email}</span>
-                                </div>
-                              )}
-                            </div>
-                          ) : (
-                            <span className="text-slate-400 text-xs">—</span>
-                          )}
-                        </td>
-
-                        {/* Senha */}
-                        <td className="py-1.5 px-3 text-center whitespace-nowrap">
-                          <button
-                            type="button"
-                            onClick={() => {
-                              setModalTrocarSenhaUser(u);
-                              setNovaSenhaDireta('');
-                              setConfirmarSenhaDireta('');
-                              setMostrarSenhaDireta(false);
-                            }}
-                            className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-slate-100 hover:bg-blue-50 dark:bg-slate-800 dark:hover:bg-blue-950/60 text-slate-700 hover:text-blue-700 dark:text-slate-300 border border-slate-200 dark:border-slate-700 text-[10px] font-bold cursor-pointer transition-colors"
-                            title="Definir ou alterar senha de acesso"
-                          >
-                            <KeyRound className="w-3 h-3 text-blue-500" />
-                            <span>Trocar Senha</span>
-                          </button>
+                        <td className={`${TABLE_TD_CLASS} text-slate-700 dark:text-slate-300`}>
+                          {u.telefone || '—'}
                         </td>
 
                         {/* Permissões */}
-                        <td className="py-1.5 px-3 text-center whitespace-nowrap">
+                        <td className={`${TABLE_TD_CLASS} text-center tabular-nums`}>
                           <span
                             className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-black ${
                               totalPermissoesAtivas >= 10
@@ -762,12 +861,12 @@ export const GestaoUsuarios: React.FC<Props> = ({
                             }`}
                           >
                             <Shield className="w-3 h-3 shrink-0" />
-                            <span>{totalPermissoesAtivas} de {LISTA_PERMISSOES_DETALHADAS.length}</span>
+                            <span>{totalPermissoesAtivas}/{LISTA_PERMISSOES_DETALHADAS.length}</span>
                           </span>
                         </td>
 
                         {/* Status */}
-                        <td className="py-1.5 px-3 text-center whitespace-nowrap">
+                        <td className={`${TABLE_TD_CLASS} text-center`}>
                           <button
                             type="button"
                             disabled={isCurrentUser}
@@ -805,55 +904,19 @@ export const GestaoUsuarios: React.FC<Props> = ({
                         </td>
 
                         {/* Ações */}
-                        <td className="py-1.5 px-3 text-right whitespace-nowrap">
-                          <div className="flex items-center justify-end gap-1">
-                            {onTrocarUsuarioAtivo && !isCurrentUser && u.ativo && (
-                              <button
-                                type="button"
-                                onClick={() => onTrocarUsuarioAtivo(u)}
-                                className="px-1.5 py-0.5 rounded-md bg-slate-100 hover:bg-slate-200 dark:bg-slate-800 dark:hover:bg-slate-700 text-slate-700 dark:text-slate-300 text-[10px] font-bold transition-colors cursor-pointer"
-                                title="Assumir sessão deste usuário para testes"
-                              >
-                                Assumir
-                              </button>
-                            )}
-                            <button
-                              type="button"
-                              onClick={() => abrirModalEditar(u)}
-                              className="p-1 rounded-lg text-slate-400 hover:text-blue-600 hover:bg-blue-50 dark:hover:bg-slate-800 transition-colors cursor-pointer"
-                              title="Editar usuário e permissões"
-                            >
-                              <Edit2 className="w-3.5 h-3.5" />
-                            </button>
-                            {usuarios.length > 1 && !isCurrentUser && (
-                              <button
-                                type="button"
-                                onClick={async () => {
-                                  const ok = await confirmDialog({
-                                    titulo: 'Excluir Usuário?',
-                                    mensagem: `Deseja realmente excluir o colaborador "${u.nome}"?`,
-                                    textoConfirmar: 'Excluir',
-                                    variante: 'perigo',
-                                  });
-                                  if (ok) {
-                                    try {
-                                      await onExcluirUsuario(u.id);
-                                    } catch (err: any) {
-                                      await priorityAlert({
-                                        titulo: 'Erro ao Excluir',
-                                        mensagem: err?.message || 'Não foi possível excluir este usuário.',
-                                        nivel: 'alerta',
-                                      });
-                                    }
+                        <td className={`${TABLE_TD_CLASS} text-right`}>
+                          <RowActionMenu
+                            primary={
+                              podeGerenciarLinha
+                                ? {
+                                    label: 'Editar',
+                                    icon: <Edit2 className="w-3 h-3" />,
+                                    onClick: () => abrirModalEditar(u),
                                   }
-                                }}
-                                className="p-1 rounded-lg text-slate-400 hover:text-rose-600 hover:bg-rose-50 dark:hover:bg-slate-800 transition-colors cursor-pointer"
-                                title="Excluir colaborador"
-                              >
-                                <Trash2 className="w-3.5 h-3.5" />
-                              </button>
-                            )}
-                          </div>
+                                : undefined
+                            }
+                            items={acoesSecundarias}
+                          />
                         </td>
                       </tr>
                     );
@@ -862,15 +925,19 @@ export const GestaoUsuarios: React.FC<Props> = ({
               </table>
             </div>
 
-            {/* Table Footer */}
-            <div className="py-3 px-4 border-t border-slate-200 dark:border-slate-800 bg-slate-50/50 dark:bg-slate-800/40 flex flex-col sm:flex-row items-center justify-between text-xs text-slate-500 dark:text-slate-400 gap-2">
-              <span>
-                Mostrando <strong>{usuariosFiltrados.length}</strong> de <strong>{usuarios.length}</strong> colaboradores cadastrados
-              </span>
-              <span className="text-[11px] text-slate-400">
-                Dica: Clique no Status do usuário para ativar ou bloquear o acesso imediatamente.
-              </span>
-            </div>
+            <DataTableFooter
+              grid={excelUsuarios}
+              exportFilename="usuarios"
+              exportColumns={[
+                { label: 'Colaborador', colKey: 'nome' },
+                { label: 'Login', colKey: 'login' },
+                { label: 'Perfil', colKey: 'perfil' },
+                { label: 'Cargo', colKey: 'funcao' },
+                { label: 'Telefone', colKey: 'telefone' },
+                { label: 'Permissões', colKey: 'permissoes' },
+                { label: 'Status', colKey: 'status' },
+              ]}
+            />
           </div>
         )
       )}
@@ -997,7 +1064,7 @@ export const GestaoUsuarios: React.FC<Props> = ({
                     <label className="block font-bold text-slate-700 dark:text-slate-300 mb-1 flex items-center justify-between">
                       <span>Senha de Acesso {isEditando ? '' : '*'}</span>
                       <span className="text-[10px] text-slate-400">
-                        {isEditando ? 'Em branco mantém a atual' : 'Mín. 4 caracteres'}
+                        {isEditando ? 'Em branco mantém a atual' : 'Mín. 6 caracteres'}
                       </span>
                     </label>
                     <div className="relative">
@@ -1225,7 +1292,7 @@ export const GestaoUsuarios: React.FC<Props> = ({
             <form onSubmit={handleConfirmarTrocaSenhaDireta} className="p-4 space-y-3 text-xs">
               <div>
                 <label className="block font-bold text-slate-700 dark:text-slate-300 mb-1 flex items-center justify-between">
-                  <span>Nova Senha (mín. 4 caracteres) *</span>
+                  <span>Nova Senha (mín. 6 caracteres) *</span>
                   <button
                     type="button"
                     onClick={() => setMostrarSenhaDireta(!mostrarSenhaDireta)}
@@ -1238,10 +1305,10 @@ export const GestaoUsuarios: React.FC<Props> = ({
                 <input
                   type={mostrarSenhaDireta ? 'text' : 'password'}
                   required
-                  minLength={4}
+                  minLength={6}
                   value={novaSenhaDireta}
                   onChange={(e) => setNovaSenhaDireta(e.target.value)}
-                  placeholder="Digite a nova senha"
+                  placeholder="Digite a nova senha (mín. 6 chars)"
                   className="w-full p-2.5 rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 text-slate-900 dark:text-white font-mono"
                 />
               </div>
@@ -1252,7 +1319,7 @@ export const GestaoUsuarios: React.FC<Props> = ({
                 <input
                   type={mostrarSenhaDireta ? 'text' : 'password'}
                   required
-                  minLength={4}
+                  minLength={6}
                   value={confirmarSenhaDireta}
                   onChange={(e) => setConfirmarSenhaDireta(e.target.value)}
                   placeholder="Repita a nova senha"

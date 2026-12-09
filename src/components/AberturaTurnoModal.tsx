@@ -133,6 +133,42 @@ export const AberturaTurnoModal: React.FC<Props> = ({
   const entregadorAssumindoSel = entregadores.find((e) => e.id === entregadorAssumindoId);
   const colabAssumindoSel = getColaboradorDeEntregador(entregadorAssumindoSel);
 
+  const isBicicletaVeiculo = (tipo?: string, modelo?: string, placa?: string): boolean => {
+    const t = String(tipo || '').toUpperCase();
+    const m = String(modelo || '').toLowerCase();
+    const p = String(placa || '').toUpperCase();
+    return (
+      t === 'BICICLETA' ||
+      m.includes('bicicleta') ||
+      m.includes('bike') ||
+      p.startsWith('BIKE')
+    );
+  };
+
+  const isMotoVeiculo = (tipo?: string, modelo?: string): boolean => {
+    const t = String(tipo || '').toUpperCase();
+    const m = String(modelo || '').toLowerCase();
+    return (
+      t === 'MOTO' ||
+      t === 'TRICICLO' ||
+      m.includes('moto') ||
+      m.includes('fan') ||
+      m.includes('titan') ||
+      m.includes('cg') ||
+      m.includes('fazer') ||
+      m.includes('bros') ||
+      m.includes('factor') ||
+      m.includes('pcx') ||
+      m.includes('biz')
+    );
+  };
+
+  const veiculoSelecionadoEhBicicleta = isBicicletaVeiculo(
+    veiculoSel?.tipo,
+    veiculoSel?.modelo,
+    veiculoSel?.placa
+  );
+
   // Validação do Colaborador para Abertura de Turno
   const checagemAptidaoAbertura = useMemo(() => {
     if (!entregadorSel) return { apto: false, motivo: 'Selecione um entregador.' };
@@ -164,7 +200,11 @@ export const AberturaTurnoModal: React.FC<Props> = ({
       }
     }
 
-    // CNH
+    if (veiculoSel && isBicicletaVeiculo(veiculoSel.tipo, veiculoSel.modelo, veiculoSel.placa)) {
+      return { apto: true };
+    }
+
+    // CNH obrigatória para veículos motorizados
     const cnhNum = (colabSel.cnh || entregadorSel.cnh || '').trim();
     if (!cnhNum) {
       return {
@@ -189,9 +229,7 @@ export const AberturaTurnoModal: React.FC<Props> = ({
 
     // Compatibilidade CNH com veículo
     if (veiculoSel) {
-      const modelo = (veiculoSel.modelo || '').toLowerCase();
-      const tipo = (veiculoSel.tipo || '').toUpperCase();
-      const isMoto = tipo === 'MOTO' || modelo.includes('moto') || modelo.includes('fan') || modelo.includes('titan') || modelo.includes('cg') || modelo.includes('fazer') || modelo.includes('bros') || modelo.includes('factor') || modelo.includes('pcx') || modelo.includes('biz');
+      const isMoto = isMotoVeiculo(veiculoSel.tipo, veiculoSel.modelo);
       const cat = (colabSel.categoriaCnh || entregadorSel.categoriaCnh || '').toUpperCase();
 
       if (isMoto && !cat.includes('A')) {
@@ -210,6 +248,11 @@ export const AberturaTurnoModal: React.FC<Props> = ({
 
     return { apto: true };
   }, [entregadorSel, colabSel, veiculoSel, entregadoresComTurnoIds]);
+
+  const veiculoAssumir = useMemo(
+    () => (turnoSelAssumir?.veiculoId ? veiculos.find((v) => v.id === turnoSelAssumir.veiculoId) : undefined),
+    [turnoSelAssumir, veiculos]
+  );
 
   // Validação do Colaborador para Assumir Turno
   const checagemAptidaoAssumir = useMemo(() => {
@@ -236,6 +279,32 @@ export const AberturaTurnoModal: React.FC<Props> = ({
         motivo: `O colaborador "${colabAssumindoSel.nome}" está com status "${colabAssumindoSel.status}". Somente colaboradores ATIVOS podem assumir turno.`,
       };
     }
+    if (colabAssumindoSel.dataDemissao) {
+      const hoje = new Date().toISOString().slice(0, 10);
+      if (colabAssumindoSel.dataDemissao <= hoje) {
+        return {
+          apto: false,
+          motivo: `Colaborador desligado/demitido em ${colabAssumindoSel.dataDemissao}.`,
+        };
+      }
+    }
+
+    const ehBike = isBicicletaVeiculo(
+      veiculoAssumir?.tipo,
+      veiculoAssumir?.modelo || turnoSelAssumir.veiculoModelo,
+      veiculoAssumir?.placa || turnoSelAssumir.veiculoPlaca
+    );
+    if (ehBike) {
+      return { apto: true };
+    }
+
+    const cnhNum = (colabAssumindoSel.cnh || entregadorAssumindoSel.cnh || '').trim();
+    if (!cnhNum) {
+      return {
+        apto: false,
+        motivo: `O colaborador "${colabAssumindoSel.nome}" não possui número de CNH cadastrado.`,
+      };
+    }
     const validade = colabAssumindoSel.validadeCnh || entregadorAssumindoSel.validadeCnh || '';
     const hojeStr = new Date().toISOString().slice(0, 10);
     if (!validade || validade < hojeStr) {
@@ -245,8 +314,26 @@ export const AberturaTurnoModal: React.FC<Props> = ({
       };
     }
 
+    const isMoto = isMotoVeiculo(
+      veiculoAssumir?.tipo,
+      veiculoAssumir?.modelo || turnoSelAssumir.veiculoModelo
+    );
+    const cat = (colabAssumindoSel.categoriaCnh || entregadorAssumindoSel.categoriaCnh || '').toUpperCase();
+    if (isMoto && !cat.includes('A')) {
+      return {
+        apto: false,
+        motivo: `A CNH do substituto "${colabAssumindoSel.nome}" (Cat. ${cat || 'N/A'}) não possui Categoria A exigida para este veículo.`,
+      };
+    }
+    if (!isMoto && !['B', 'C', 'D', 'E'].some((c) => cat.includes(c))) {
+      return {
+        apto: false,
+        motivo: `A CNH do substituto "${colabAssumindoSel.nome}" (Cat. ${cat || 'N/A'}) não possui Categoria B/C/D/E exigida para este veículo.`,
+      };
+    }
+
     return { apto: true };
-  }, [turnoSelAssumir, entregadorAssumindoSel, colabAssumindoSel, entregadoresComTurnoIds]);
+  }, [turnoSelAssumir, entregadorAssumindoSel, colabAssumindoSel, entregadoresComTurnoIds, veiculoAssumir]);
 
   // Iniciar Novo Turno
   const handleIniciarTurno = async (e: React.FormEvent) => {
@@ -470,24 +557,32 @@ export const AberturaTurnoModal: React.FC<Props> = ({
                       </strong>
                     </div>
                     <div className="col-span-2 flex items-center justify-between">
-                      <div>
-                        <span className="text-slate-500 dark:text-slate-400">Validade CNH: </span>
-                        <strong
-                          className={
-                            colabSel.validadeCnh && colabSel.validadeCnh >= new Date().toISOString().slice(0, 10)
-                              ? 'text-emerald-700 dark:text-emerald-400 font-mono font-bold'
-                              : 'text-rose-600 dark:text-rose-400 font-mono font-bold'
-                          }
-                        >
-                          {colabSel.validadeCnh
-                            ? colabSel.validadeCnh.split('-').reverse().join('/')
-                            : 'Não informada'}
-                        </strong>
-                      </div>
-                      {colabSel.validadeCnh && colabSel.validadeCnh < new Date().toISOString().slice(0, 10) && (
-                        <span className="text-[10px] font-black text-rose-600 bg-rose-50 px-1.5 py-0.5 rounded">
-                          CNH VENCIDA
+                      {veiculoSelecionadoEhBicicleta ? (
+                        <span className="text-[11px] font-bold text-emerald-700 dark:text-emerald-400">
+                          🚲 Veículo Bicicleta selecionado — CNH dispensada
                         </span>
+                      ) : (
+                        <>
+                          <div>
+                            <span className="text-slate-500 dark:text-slate-400">Validade CNH: </span>
+                            <strong
+                              className={
+                                colabSel.validadeCnh && colabSel.validadeCnh >= new Date().toISOString().slice(0, 10)
+                                  ? 'text-emerald-700 dark:text-emerald-400 font-mono font-bold'
+                                  : 'text-rose-600 dark:text-rose-400 font-mono font-bold'
+                              }
+                            >
+                              {colabSel.validadeCnh
+                                ? colabSel.validadeCnh.split('-').reverse().join('/')
+                                : 'Não informada'}
+                            </strong>
+                          </div>
+                          {colabSel.validadeCnh && colabSel.validadeCnh < new Date().toISOString().slice(0, 10) && (
+                            <span className="text-[10px] font-black text-rose-600 bg-rose-50 px-1.5 py-0.5 rounded">
+                              CNH VENCIDA
+                            </span>
+                          )}
+                        </>
                       )}
                     </div>
                   </div>
@@ -495,6 +590,12 @@ export const AberturaTurnoModal: React.FC<Props> = ({
                   <p className="text-[11px] text-rose-600 dark:text-rose-400">
                     Este entregador não possui cadastro correspondente na tela de Colaboradores. É obrigatório que o colaborador esteja ativo e cadastrado.
                   </p>
+                )}
+                {!checagemAptidaoAbertura.apto && checagemAptidaoAbertura.motivo && (
+                  <div className="p-2 rounded-lg bg-rose-50 dark:bg-rose-950/40 border border-rose-200 dark:border-rose-800 text-[11px] font-semibold text-rose-700 dark:text-rose-300 flex items-center gap-1.5">
+                    <ShieldAlert className="w-3.5 h-3.5 shrink-0" />
+                    <span>{checagemAptidaoAbertura.motivo}</span>
+                  </div>
                 )}
               </div>
             )}
@@ -710,6 +811,12 @@ export const AberturaTurnoModal: React.FC<Props> = ({
                             {colabAssumindoSel.validadeCnh ? colabAssumindoSel.validadeCnh.split('-').reverse().join('/') : 'N/A'}
                           </strong>
                         </div>
+                      </div>
+                    )}
+                    {!checagemAptidaoAssumir.apto && checagemAptidaoAssumir.motivo && (
+                      <div className="mt-1.5 p-2 rounded-lg bg-rose-50 dark:bg-rose-950/40 border border-rose-200 dark:border-rose-800 text-[11px] font-semibold text-rose-700 dark:text-rose-300 flex items-center gap-1.5">
+                        <ShieldAlert className="w-3.5 h-3.5 shrink-0" />
+                        <span>{checagemAptidaoAssumir.motivo}</span>
                       </div>
                     )}
                   </div>

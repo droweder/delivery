@@ -150,6 +150,34 @@ export function isCpf(doc: string = ''): boolean {
   return apenasDigitos(doc).length === 11;
 }
 
+export function validarCpf(doc: string = ''): boolean {
+  const cpf = apenasDigitos(doc);
+  if (cpf.length !== 11 || /^(\d)\1+$/.test(cpf)) return false;
+  let soma = 0;
+  for (let i = 0; i < 9; i++) soma += Number(cpf[i]) * (10 - i);
+  let resto = (soma * 10) % 11;
+  if (resto === 10) resto = 0;
+  if (resto !== Number(cpf[9])) return false;
+  soma = 0;
+  for (let i = 0; i < 10; i++) soma += Number(cpf[i]) * (11 - i);
+  resto = (soma * 10) % 11;
+  if (resto === 10) resto = 0;
+  return resto === Number(cpf[10]);
+}
+
+export function validarCnpj(doc: string = ''): boolean {
+  const cnpj = apenasDigitos(doc);
+  if (cnpj.length !== 14 || /^(\d)\1+$/.test(cnpj)) return false;
+  const calc = (base: string, pesos: number[]) => {
+    const soma = pesos.reduce((acc, p, idx) => acc + Number(base[idx]) * p, 0);
+    const resto = soma % 11;
+    return resto < 2 ? 0 : 11 - resto;
+  };
+  const d1 = calc(cnpj, [5, 4, 3, 2, 9, 8, 7, 6, 5, 4, 3, 2]);
+  const d2 = calc(cnpj, [6, 5, 4, 3, 2, 9, 8, 7, 6, 5, 4, 3, 2]);
+  return d1 === Number(cnpj[12]) && d2 === Number(cnpj[13]);
+}
+
 export function isCepValido(cep: string = ''): boolean {
   return apenasDigitos(cep).length === 8;
 }
@@ -206,17 +234,25 @@ export interface IbgeMunicipio {
 
 export async function buscarEnderecosPorRua(uf: string, cidade: string, rua: string): Promise<ViaCepEndereco[]> {
   if (!uf || uf.length !== 2 || !cidade || rua.length < 3) return [];
-  
+
   try {
-    const response = await fetch(`https://viacep.com.br/ws/${uf}/${encodeURIComponent(cidade)}/${encodeURIComponent(rua)}/json/`);
+    const params = new URLSearchParams({
+      uf: uf.toUpperCase(),
+      cidade,
+      logradouro: rua,
+    });
+    const response = await fetch(`/api/consulta/endereco?${params.toString()}`);
     if (!response.ok) return [];
     const data = await response.json();
+    if (Array.isArray(data?.resultados)) {
+      return data.resultados;
+    }
     if (Array.isArray(data)) {
       return data;
     }
     return [];
   } catch (error) {
-    console.warn("Erro ao buscar endereços viaCEP:", error);
+    console.warn('Erro ao buscar endereços no servidor:', error);
     return [];
   }
 }

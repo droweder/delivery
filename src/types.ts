@@ -8,7 +8,11 @@ export type TipoVendaItem = 'RECARGA' | 'COMPLETO'; // Recarga = só o líquido/
 
 export type StatusPedido = 'PENDENTE' | 'EM_ROTA' | 'ENTREGUE' | 'CONCLUIDO' | 'CANCELADO' | 'DEVOLVIDO_CORRECAO';
 
-export type FormaPagamento = 'DINHEIRO' | 'PIX' | 'CARTAO_DEBITO' | 'CARTAO_CREDITO' | 'A_PRAZO_FIADO';
+export type FormaPagamento = 'DINHEIRO' | 'PIX' | 'CARTAO_DEBITO' | 'CARTAO_CREDITO' | 'A_PRAZO_FIADO' | 'VALE_PRE_PAGO';
+
+export type EtapaRotaEntregador = 'AGUARDANDO_ACEITE' | 'EM_DESLOCAMENTO' | 'NO_CLIENTE' | 'ENTREGUE';
+
+export type OrigemCanalPedido = 'PDV' | 'CATALOGO_WEB' | 'RECORRENCIA';
 
 export type TipoEntrega = 'IMEDIATA' | 'AGENDADA' | 'RETIRADA_BALCAO';
 
@@ -23,6 +27,9 @@ export interface ItemEstruturaProduto {
   insumoId: string;
   insumoNome?: string;
   quantidadeNecessaria: number;
+  quantidadeBrutaLote?: number;
+  rendimentoLote?: number;
+  perdaPercentual?: number;
   unidadeMedida: string; // KG, G, UN, L, ML
   custoEstimado?: number;
   criadoEm?: string;
@@ -30,6 +37,7 @@ export interface ItemEstruturaProduto {
 
 export interface InsumoOrdemProducao {
   id: string;
+  empresaId?: string;
   ordemProducaoId: string;
   insumoId: string;
   insumoNome: string;
@@ -89,15 +97,26 @@ export type StatusEmpresa = 'ATIVO' | 'BLOQUEADO' | 'PENDENTE';
 
 export type MainTab =
   | 'pdv'
+  | 'pedidos'
   | 'producao'
   | 'despacho'
   | 'acerto'
+  | 'contas_pagar'
+  | 'contas_receber'
+  | 'ger_dre'
   | 'estoque'
   | 'vasilhames'
   | 'gerencia'
-  | 'jornadas'
-  | 'cadastros'
-  | 'usuarios'
+  | 'ger_produtividade'
+  | 'cad_produtos'
+  | 'cad_tabelas'
+  | 'cad_clientes'
+  | 'cad_colaboradores'
+  | 'cad_usuarios'
+  | 'cad_cargos'
+  | 'cad_veiculos'
+  | 'cad_bairros'
+  | 'config_regras'
   | 'plano'
   | 'entregador';
 
@@ -177,6 +196,35 @@ export interface BillingEvento {
   criadoEm: string;
 }
 
+export type TipoDescontoPromocao = 'PERCENTUAL' | 'VALOR';
+export type PeriodoLimiteVenda = 'PEDIDO' | 'DIA';
+
+export interface PromocaoComercial {
+  id: string;
+  nome: string;
+  produtoId: string;
+  tipo: TipoDescontoPromocao;
+  valor: number;
+  quantidadeMinima: number;
+  ativo: boolean;
+  inicio?: string;
+  fim?: string;
+}
+
+export interface LimiteVendaProduto {
+  id: string;
+  produtoId: string;
+  quantidadeMaxima: number;
+  periodo: PeriodoLimiteVenda;
+}
+
+export interface TabelaPrecoConfig {
+  id: string;
+  nome: string;
+  descricao?: string;
+  fixa?: boolean;
+}
+
 export interface Empresa {
   id: string;
   razaoSocial: string;
@@ -212,7 +260,47 @@ export interface Empresa {
     diasBloqueioFiado?: number;
     minutosAntecedenciaAgenda?: number;
     bloquearDespachoAcimaCapacidade?: boolean;
+    bloquearVendaSemEstoque?: boolean;
+    promocoes?: PromocaoComercial[];
+    limitesVenda?: LimiteVendaProduto[];
+    tabelasPreco?: TabelaPrecoConfig[];
+    // Regras de Operação, Caixa e Turnos
+    aberturaCaixaBalcaoNoPdv?: 'OPCIONAL' | 'AVISAR' | 'EXIGIR';
+    turnoEntregadorNoPdvDelivery?: 'LIVRE' | 'AVISAR_CONFIRMAR' | 'BLOQUEAR';
+    fechamentoTurnoComEmRota?: 'BLOQUEAR' | 'PERMITIR_COM_CONFIRMACAO';
+    alertarTurnosAbertosNoFechamentoBalcao?: boolean;
+    conferenciaCegaNoFechamento?: boolean;
+    exigirJustificativaDivergencia?: boolean;
+    // Regras de Entregas e Vasilhames
+    permitirBaixaEntregaNoHub?: boolean;
+    permitirDespachoDiretoNoPdv?: boolean;
+    exigirComprovanteEntrega?: boolean;
+    exigirCascoOuValeNaRecarga?: boolean;
+    // Regras de PDV, Cadastros e Produção
+    modalidadePadraoPdv?: 'ENTREGA' | 'BALCAO';
+    impressaoAutomaticaPdv?: boolean;
+    exigirTelefoneCliente?: boolean;
+    exigirEnderecoDelivery?: boolean;
+    gerarCodigoProdutoAutomatico?: boolean;
+    permitirIniciarOpSemInsumo?: 'PERMITIR_COM_AVISO' | 'BLOQUEAR';
+    baixarInsumosAoConcluirOp?: boolean;
+    gerarOpAutomaticaSemEstoque?: boolean;
+    modoQtdOpAutomatica?: 'FALTANTE_PEDIDO' | 'TOTAL_PEDIDO' | 'LOTE_MINIMO' | 'CONSUMO_MEDIO';
+    loteMinimoOpAutomatica?: number;
+    diasHistoricoConsumoOp?: number;
+    diasCoberturaConsumoOp?: number;
   };
+  slug?: string;
+  chavePix?: string;
+  nomeRecebedorPix?: string;
+  cidadePix?: string;
+  webhookWhatsappUrl?: string;
+  webhookWhatsappToken?: string;
+  assinaturaStatus?: 'ATIVA' | 'ATRASADA' | 'SUSPENSA' | 'TRIAL';
+  proximoVencimento?: string;
+  gatewayCustomerId?: string;
+  gatewaySubscriptionId?: string;
+  permissoesCustomPerfil?: Partial<Record<PerfilUsuario, Partial<PermissoesUsuario>>>;
 }
 
 export interface PermissoesUsuario {
@@ -221,11 +309,17 @@ export interface PermissoesUsuario {
   cancelarPedidos: boolean;
   editarPedidos: boolean;
   devolverPedidos: boolean;
+  operarCaixaBalcao: boolean;
   realizarAcertoCaixa: boolean;
+  gerenciarJornadas: boolean;
+  gerenciarContasPagar: boolean;
+  gerenciarContasReceber: boolean;
+  verDreFinanceiro: boolean;
   ajustarEstoque: boolean;
   verDashboardGerencial: boolean;
   acessarCadastros: boolean;
   gerenciarUsuarios: boolean;
+  configurarRegrasNegocio: boolean;
   importarErp: boolean;
 }
 
@@ -292,6 +386,7 @@ export interface Usuario {
   permissoes: PermissoesUsuario;
   activeRoles?: Role[];
   activeAssignments?: UserRoleAssignment[];
+  tokenVersion?: number;
   criadoEm: string;
   ultimoAcesso?: string;
 }
@@ -314,6 +409,9 @@ export interface ItemPedidoRecorrente {
 export interface PedidoRecorrente {
   ativo: boolean;
   diaSemana: number;
+  diasSemana?: number[];
+  intervaloDias?: number;
+  proximaData?: string;
   hora: string;
   itens: ItemPedidoRecorrente[];
   formaPagamento?: string;
@@ -327,6 +425,7 @@ export interface Cliente {
   telefone: string;
   cpfCnpj?: string;
   email?: string;
+  senhaHash?: string;
   cep?: string;
   endereco: string;
   numero: string;
@@ -374,16 +473,32 @@ export interface Produto {
   estoqueVazio: number;
   estoqueMinimo: number;
   imagemUrl?: string;
+  descricao?: string;
+  exibirNoCatalogo?: boolean;
   permiteVendaCasco: boolean;
   maisUtilizado?: boolean;
   vendasCount?: number;
+  atualizadoEm?: string;
   estrutura?: ItemEstruturaProduto[]; // Ficha Técnica / Ingredientes
+  codigoBarras?: string;
+  precoBalcao?: number;
+  precoAtacado?: number;
+  qtdMinimaAtacado?: number;
+  precosTabelas?: Record<string, number>;
+  ehCombo?: boolean;
+  itensCombo?: Array<{ produtoId: string; produtoNome?: string; quantidade: number }>;
+  geraOpAutomatica?: boolean;
+  rendimentoReceita?: number;
+  loteMinimoProducao?: number;
+  roleIdProducaoPadrao?: string;
+  instrucoesProducao?: string;
 }
 
 export interface ItemPedido {
   id: string;
   empresaId?: string;
   produtoId: string;
+  codigoProduto?: string;
   nomeProduto: string;
   categoria: CategoriaProduto;
   tipoVasilhame: TipoVasilhame;
@@ -431,6 +546,8 @@ export interface Pedido {
   formaPagamentoPrevista: FormaPagamento;
   pagamentosPrevistos?: PagamentoItem[];
   trocoPara?: number;
+  troco?: number;
+  totalAjustado?: number;
   formaPagamentoRealizada?: FormaPagamento;
   pagamentosRealizados?: PagamentoItem[];
   valorRecebido?: number;
@@ -466,6 +583,25 @@ export interface Pedido {
   cashbackGanho?: number;
   descontoCashbackUsado?: number;
   whatsappEnviado?: boolean;
+  cupomCodigo?: string;
+  descontoCupom?: number;
+
+  // Rastreio, Canal, Rota & POD
+  rastreioToken?: string;
+  origemCanal?: OrigemCanalPedido;
+  etapaRota?: EtapaRotaEntregador;
+  ordemRota?: number;
+  aceitoEntregadorEm?: string;
+  chegadaClienteEm?: string;
+  comprovanteEntrega?: ComprovanteEntrega;
+  valorCascoCobrado?: number;
+  pixTxid?: string;
+  pixCopiaCola?: string;
+  pixStatus?: 'PENDENTE' | 'PAGO' | 'EXPIRADO';
+  canceladoEm?: string;
+  motivoCancelamento?: string;
+  dataVencimentoFiado?: string;
+  caixaBalcaoId?: string;
 
   criadoEm: string;
   despachadoEm?: string;
@@ -605,6 +741,7 @@ export interface TurnoEntregador {
 export interface FechamentoCaixaEntregador {
   id: string;
   empresaId?: string;
+  turnoId?: string;
   entregadorId: string;
   entregadorNome: string;
   data: string;
@@ -619,10 +756,14 @@ export interface FechamentoCaixaEntregador {
   diferenca: number;
   cascosP13Recolhidos: number;
   cascosP20LRecolhidos: number;
+  cascosP45Recolhidos?: number;
   cascosP13Pendentes: number;
   cascosP20LPendentes: number;
+  cascosP45Pendentes?: number;
   status: 'ABERTO' | 'CONCLUIDO';
   observacoes?: string;
+  justificativaDivergencia?: string;
+  romaneioResumo?: Record<string, any>;
 }
 
 export interface SyncQueueItem {
@@ -655,6 +796,9 @@ export interface SyncQueueItem {
     lngConfirmacao?: number;
     motivoDevolucao?: string;
     observacaoDevolucao?: string;
+    comprovanteEntrega?: ComprovanteEntrega;
+    valorCascoCobrado?: number;
+    totalAjustado?: number;
   };
   tentativas: number;
   erro?: string;
@@ -689,6 +833,7 @@ export interface NotificacaoPush {
 
 export interface PushSubscriptionData {
   id: string;
+  empresaId?: string;
   entregadorId: string;
   endpoint: string;
   p256dh?: string;
@@ -745,4 +890,238 @@ export interface PontoLocalizacaoHistorico {
   pedidoCodigoEmAndamento?: string;
   statusEntregador?: StatusEntregador;
   timestamp: string;
+}
+
+
+export interface ComprovanteEntrega {
+  recebedorNome?: string;
+  recebedorDocumento?: string;
+  assinaturaBase64?: string;
+  fotoBase64?: string;
+  observacoes?: string;
+  registradoEm: string;
+}
+
+export interface PedidoEvento {
+  id: string;
+  empresaId: string;
+  pedidoId: string;
+  tipo: string;
+  descricao: string;
+  metadata?: Record<string, any>;
+  usuarioId?: string;
+  usuarioNome?: string;
+  criadoEm: string;
+}
+
+export interface AuditLogRegistro {
+  id: string;
+  empresaId?: string;
+  usuarioId?: string;
+  usuarioNome?: string;
+  acao: string;
+  entidade: string;
+  entidadeId?: string;
+  detalhes?: Record<string, any>;
+  ip?: string;
+  criadoEm: string;
+}
+
+export interface RecebimentoFiado {
+  id: string;
+  empresaId: string;
+  clienteId: string;
+  clienteNome: string;
+  pedidoId?: string;
+  valorAbatido: number;
+  saldoAnterior?: number;
+  saldoAtual?: number;
+  formaPagamento: FormaPagamento;
+  observacao?: string;
+  usuarioId?: string;
+  usuarioResponsavel: string;
+  caixaBalcaoId?: string;
+  criadoEm: string;
+}
+
+export interface MovimentacaoCaixaBalcao {
+  id: string;
+  tipo: 'SUPRIMENTO' | 'SANGRIA' | 'VENDA_BALCAO' | 'RECEBIMENTO_FIADO';
+  valor: number;
+  formaPagamento: FormaPagamento;
+  descricao: string;
+  pedidoId?: string;
+  usuarioNome?: string;
+  criadoEm: string;
+}
+
+export interface CaixaBalcao {
+  id: string;
+  empresaId: string;
+  operadorId?: string;
+  operadorNome: string;
+  status: 'ABERTO' | 'FECHADO';
+  saldoInicial: number;
+  totalSuprimentos: number;
+  totalSangrias: number;
+  totalDinheiroVendas: number;
+  totalPixVendas: number;
+  totalCartaoVendas: number;
+  totalFiadoRecebido: number;
+  saldoEsperadoDinheiro: number;
+  saldoInformadoDinheiro?: number;
+  diferencaDinheiro?: number;
+  justificativaDivergencia?: string;
+  movimentacoes: MovimentacaoCaixaBalcao[];
+  abertoEm: string;
+  fechadoEm?: string;
+  fechadoPorNome?: string;
+  observacoes?: string;
+}
+
+export interface ItemCompraEstoque {
+  produtoId: string;
+  produtoNome: string;
+  quantidadeCheio: number;
+  quantidadeVazioDevolvido?: number;
+  custoUnitario: number;
+  subtotal: number;
+}
+
+export interface CompraEstoque {
+  id: string;
+  empresaId: string;
+  fornecedorNome: string;
+  numeroReferencia?: string;
+  itens: ItemCompraEstoque[];
+  valorTotal: number;
+  formaPagamento: FormaPagamento;
+  gerarContaPagar: boolean;
+  dataVencimento?: string;
+  status: 'CONCLUIDA' | 'CANCELADA';
+  observacoes?: string;
+  usuarioNome?: string;
+  criadoEm: string;
+}
+
+export type CategoriaContaPagar = 'FORNECEDOR' | 'FROTA' | 'ALUGUEL' | 'ENERGIA_AGUA' | 'FOLHA' | 'MARKETING' | 'OUTROS';
+
+export interface ContaPagar {
+  id: string;
+  empresaId: string;
+  descricao: string;
+  categoria: CategoriaContaPagar;
+  fornecedorNome?: string;
+  valor: number;
+  dataVencimento: string;
+  dataPagamento?: string;
+  formaPagamento?: FormaPagamento;
+  status: 'PENDENTE' | 'PAGA' | 'ATRASADA' | 'CANCELADA';
+  compraId?: string;
+  veiculoId?: string;
+  recorrente?: boolean;
+  observacoes?: string;
+  criadoPorNome?: string;
+  criadoEm: string;
+}
+
+export interface CupomDesconto {
+  id: string;
+  empresaId: string;
+  codigo: string;
+  tipo: 'PERCENTUAL' | 'VALOR_FIXO';
+  valor: number;
+  pedidoMinimo: number;
+  limiteUsos?: number | null;
+  usosAtuais: number;
+  validoAte?: string | null;
+  ativo: boolean;
+  criadoEm: string;
+}
+
+export interface ComodatoVasilhame {
+  id: string;
+  empresaId: string;
+  clienteId: string;
+  clienteNome: string;
+  tipoRegistro: 'COMODATO' | 'VALE_GAS_PRE_PAGO';
+  tipoVasilhame: TipoVasilhame;
+  produtoId?: string;
+  quantidadeContratada: number;
+  quantidadeSaldo: number;
+  valorCaucaoOuPago: number;
+  status: 'ATIVO' | 'ENCERRADO';
+  observacoes?: string;
+  criadoEm: string;
+  atualizadoEm: string;
+}
+
+export interface FrotaAbastecimento {
+  id: string;
+  empresaId: string;
+  veiculoId: string;
+  veiculoPlaca: string;
+  entregadorId?: string;
+  entregadorNome?: string;
+  litros: number;
+  valorTotal: number;
+  kmOdometro: number;
+  consumoKml?: number;
+  posto?: string;
+  contaPagarId?: string;
+  dataAbastecimento: string;
+  criadoEm: string;
+}
+
+export interface FrotaManutencao {
+  id: string;
+  empresaId: string;
+  veiculoId: string;
+  veiculoPlaca: string;
+  tipo: 'PREVENTIVA' | 'CORRETIVA';
+  descricao: string;
+  oficina?: string;
+  valorTotal: number;
+  kmOdometro: number;
+  proximoKmRevisao?: number;
+  status: 'AGENDADA' | 'EM_ANDAMENTO' | 'CONCLUIDA';
+  contaPagarId?: string;
+  dataManutencao: string;
+  criadoEm: string;
+}
+
+export interface FaturaSaas {
+  id: string;
+  empresaId: string;
+  empresaNome: string;
+  competencia: string;
+  valor: number;
+  vencimento: string;
+  status: 'PENDENTE' | 'PAGA' | 'ATRASADA' | 'CANCELADA';
+  metodoPagamento: 'PIX' | 'CARTAO' | 'BOLETO';
+  pixCopiaCola?: string;
+  externalId?: string;
+  pagoEm?: string;
+  criadoEm: string;
+}
+
+export interface DreCompletoResumo {
+  periodoInicio: string;
+  periodoFim: string;
+  receitaBruta: number;
+  descontosECupons: number;
+  cashbackConcedido: number;
+  receitaLiquida: number;
+  cmvEstimado: number;
+  lucroBruto: number;
+  margemBrutaPercent: number;
+  despesasContasPagar: number;
+  despesasFrota: number;
+  despesasTotais: number;
+  lucroLiquido: number;
+  margemLiquidaPercent: number;
+  totalPedidosEntregues: number;
+  totalCancelados: number;
+  porFormaPagamento: Record<string, number>;
+  recebimentosFiadoPeriodo: number;
 }

@@ -1,6 +1,9 @@
 import React, { useState } from 'react';
 import { Entregador, Pedido, TurnoEntregador, Usuario } from '../types';
 import { formatarMoeda, formatarDataHora } from '../lib/thermalPrinter';
+import { TABLE_TH_CLASS, TABLE_THEAD_CLASS, TABLE_TR_CLASS } from './DataTable';
+import { nomeItemComCodigo } from '../lib/produto';
+import { regrasOperacaoDaEmpresa } from '../lib/operacaoRegras';
 import { abrirWhatsApp, gerarMensagemWhatsApp } from '../utils/whatsapp';
 import {
   Truck,
@@ -22,6 +25,9 @@ import {
   MessageCircle,
   Navigation,
   PlayCircle,
+  Route,
+  ClipboardList,
+  X,
 } from 'lucide-react';
 import { ModuloHeader } from './ModuloHeader';
 import { MainTab } from './Navbar';
@@ -75,6 +81,7 @@ export const DespachoKanban: React.FC<Props> = ({
 }) => {
   const { toast, confirmDialog, promptDialog, priorityAlert } = useFeedback();
   const { empresa } = useModules();
+  const regrasOp = React.useMemo(() => regrasOperacaoDaEmpresa(empresa), [empresa]);
   const [selecionados, setSelecionados] = useState<string[]>([]);
 
   // Regra: O atendente de caixa só pode escolher entregador que estiver com turno aberto!
@@ -102,8 +109,26 @@ export const DespachoKanban: React.FC<Props> = ({
       setEntregadorDestino('');
       return;
     }
+    const pedidosSelComCoords = pedidos.filter(
+      (p) =>
+        selecionados.includes(p.id) &&
+        typeof p.cliente?.lat === 'number' &&
+        typeof p.cliente?.lng === 'number' &&
+        Number.isFinite(p.cliente.lat) &&
+        Number.isFinite(p.cliente.lng) &&
+        (p.cliente.lat !== 0 || p.cliente.lng !== 0)
+    );
     const destino =
-      selecionados.length === 1 ? pedidos.find((p) => p.id === selecionados[0])?.cliente : null;
+      pedidosSelComCoords.length > 0
+        ? {
+            lat:
+              pedidosSelComCoords.reduce((acc, p) => acc + p.cliente.lat, 0) /
+              pedidosSelComCoords.length,
+            lng:
+              pedidosSelComCoords.reduce((acc, p) => acc + p.cliente.lng, 0) /
+              pedidosSelComCoords.length,
+          }
+        : null;
     const sugerido = sugerirEntregador(
       entregadoresComTurnoAberto,
       pedidos.filter((p) => p.status === 'EM_ROTA'),
@@ -112,12 +137,17 @@ export const DespachoKanban: React.FC<Props> = ({
     setEntregadorDestino((sugerido || entregadoresComTurnoAberto[0]).id);
   }, [chaveEntregadores, chaveSelecao]);
   const [despachando, setDespachando] = useState(false);
+  const [otimizandoRota, setOtimizandoRota] = useState(false);
   const [filtroEntregador, setFiltroEntregador] = useState<string>('TODOS');
   const [alertaPushEnviado, setAlertaPushEnviado] = useState<string | null>(null);
   const [modalRastreamentoAberto, setModalRastreamentoAberto] = useState(false);
   const [entregadorRastrearId, setEntregadorRastrearId] = useState<string | undefined>(undefined);
   const [pedidoParaBaixaHub, setPedidoParaBaixaHub] = useState<Pedido | null>(null);
   const [processandoAcaoId, setProcessandoAcaoId] = useState<string | null>(null);
+  const [romaneioAberto, setRomaneioAberto] = useState(false);
+  const [entregadorRomaneioId, setEntregadorRomaneioId] = useState<string>('');
+  const [romaneioDados, setRomaneioDados] = useState<any>(null);
+  const [carregandoRomaneio, setCarregandoRomaneio] = useState(false);
 
   const handleDevolverPedido = async (pedido: Pedido) => {
     const motivo = await promptDialog({
@@ -226,13 +256,21 @@ export const DespachoKanban: React.FC<Props> = ({
   const pedidosPendentes = pedidos
     .filter((p) => p.status === 'PENDENTE')
     .slice()
-    .sort((a, b) => (a.cliente?.bairroNome || '').localeCompare(b.cliente?.bairroNome || ''));
+    .sort((a, b) => {
+      if (a.ordemRota && b.ordemRota) return a.ordemRota - b.ordemRota;
+      if (a.ordemRota) return -1;
+      if (b.ordemRota) return 1;
+      return (a.cliente?.bairroNome || '').localeCompare(b.cliente?.bairroNome || '');
+    });
   const pedidosProntos = pedidosPendentes.filter((p) => pedidoDentroDaJanela(p, Date.now(), antecedenciaAgenda));
-  const pedidosEmRota = pedidos.filter((p) => {
-    if (p.status !== 'EM_ROTA') return false;
-    if (filtroEntregador !== 'TODOS' && p.entregadorId !== filtroEntregador) return false;
-    return true;
-  });
+  const pedidosEmRota = pedidos
+    .filter((p) => {
+      if (p.status !== 'EM_ROTA') return false;
+      if (filtroEntregador !== 'TODOS' && p.entregadorId !== filtroEntregador) return false;
+      return true;
+    })
+    .slice()
+    .sort((a, b) => (a.ordemRota ?? 9999) - (b.ordemRota ?? 9999));
   const pedidosEntregues = pedidos.filter((p) => {
     if (p.status !== 'ENTREGUE') return false;
     if (filtroEntregador !== 'TODOS' && p.entregadorId !== filtroEntregador) return false;
@@ -271,7 +309,7 @@ export const DespachoKanban: React.FC<Props> = ({
     const entregadorEscolhidoPre = entregadores.find((e) => e.id === entregadorDestino);
     if (entregadorEscolhidoPre) {
       const aberta = pedidos
-        .filter((p) => p.entregadorId === entregadorEscolhidoPre.id && (p.status === 'EM_ROTA' || p.status === 'ENTREGUE'))
+        .filter((p) => p.entregadorId === entregadorEscolhidoPre.id && p.status === 'EM_ROTA')
         .reduce((acc, p) => somarCarga(acc, cargaDeItens(p.itens)), { P13: 0, P20L: 0, P45: 0 });
       const aviso = excessoDeCapacidade(
         escolhidos.reduce((acc, p) => somarCarga(acc, cargaDeItens(p.itens)), aberta),
@@ -313,6 +351,114 @@ export const DespachoKanban: React.FC<Props> = ({
     }
   };
 
+  const handleOtimizarRota = async () => {
+    const idsAlvo =
+      selecionados.length > 0
+        ? selecionados
+        : filtroEntregador !== 'TODOS'
+        ? pedidosEmRota.map((p) => p.id)
+        : pedidosProntos.map((p) => p.id);
+
+    if (idsAlvo.length === 0) {
+      toast.aviso('Não há pedidos selecionados ou na rota para otimizar.');
+      return;
+    }
+
+    setOtimizandoRota(true);
+    try {
+      const res = await fetch('/api/despacho/roteirizar', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          pedidosIds: idsAlvo,
+          entregadorId: filtroEntregador !== 'TODOS' ? filtroEntregador : entregadorDestino || undefined,
+        }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        throw new Error(data.error || 'Falha ao otimizar rota');
+      }
+      toast.sucesso(
+        `Rota otimizada (${data.pedidosOrdenados?.length || idsAlvo.length} parada(s) • ~${data.distanciaTotalKm ?? 0} km • ${data.tempoTotalEstimadoMin ?? 0} min).`
+      );
+      onPedidoAtualizado();
+    } catch (err: any) {
+      toast.erro(err.message || 'Erro ao otimizar rota');
+    } finally {
+      setOtimizandoRota(false);
+    }
+  };
+
+  const carregarRomaneio = async (entId: string) => {
+    if (!entId) return;
+    setCarregandoRomaneio(true);
+    try {
+      const res = await fetch(`/api/despacho/romaneio/${entId}`);
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        throw new Error(data.error || 'Erro ao gerar romaneio');
+      }
+      setRomaneioDados(data);
+    } catch (err: any) {
+      toast.erro(err.message || 'Falha ao carregar romaneio de carga');
+    } finally {
+      setCarregandoRomaneio(false);
+    }
+  };
+
+  const handleAbrirRomaneio = () => {
+    const alvo =
+      (filtroEntregador !== 'TODOS' ? filtroEntregador : '') ||
+      entregadorDestino ||
+      entregadoresComTurnoAberto[0]?.id ||
+      entregadores[0]?.id ||
+      '';
+    if (!alvo) {
+      toast.aviso('Nenhum entregador disponível para emitir romaneio.');
+      return;
+    }
+    setEntregadorRomaneioId(alvo);
+    setRomaneioAberto(true);
+    void carregarRomaneio(alvo);
+  };
+
+  const handleImprimirRomaneio = () => {
+    if (!romaneioDados) return;
+    const win = window.open('', '_blank', 'width=820,height=900');
+    if (!win) {
+      toast.aviso('Permita pop-ups para imprimir o romaneio.');
+      return;
+    }
+    const prodRows = (romaneioDados.saidaPorProduto || [])
+      .map(
+        (p: any) =>
+          `<tr><td>${p.nomeProduto} (${p.tipoVasilhame})</td><td style="text-align:right">${p.quantidadeSaidaTotal}</td><td style="text-align:right">${p.quantidadeEmRota}</td><td style="text-align:right">${p.quantidadeEntregue}</td></tr>`
+      )
+      .join('');
+    const pedRows = [...(romaneioDados.pedidosEmRota || []), ...(romaneioDados.pedidosEntregues || [])]
+      .map(
+        (p: any, i: number) =>
+          `<tr><td>#${p.ordemRota || i + 1} ${p.codigo}</td><td>${p.cliente?.nome || ''}</td><td>${p.cliente?.endereco || ''}, ${p.cliente?.numero || ''} (${p.cliente?.bairroNome || ''})</td><td>${p.status}</td><td style="text-align:right">R$ ${Number(p.total || 0).toFixed(2)}</td></tr>`
+      )
+      .join('');
+    win.document.write(`<!doctype html><html><head><title>Romaneio de Carga</title><style>body{font-family:Arial,sans-serif;padding:20px;font-size:12px;color:#111}h1{font-size:18px;margin:0 0 6px}table{width:100%;border-collapse:collapse;margin:10px 0}th,td{border:1px solid #ccc;padding:6px;text-align:left}th{background:#f1f5f9}.grid{display:flex;gap:16px;margin:10px 0}.box{flex:1;border:1px solid #cbd5e1;padding:10px;border-radius:6px}@media print{button{display:none}}</style></head><body>
+      <button onclick="window.print()" style="padding:8px 14px;background:#0f172a;color:#fff;border:none;border-radius:6px;cursor:pointer;float:right">Imprimir</button>
+      <h1>Romaneio Físico de Carga</h1>
+      <div><strong>Empresa:</strong> ${romaneioDados.empresa?.nomeFantasia || 'MoveDelivery'} | <strong>Gerado em:</strong> ${new Date(romaneioDados.geradoEm).toLocaleString('pt-BR')}</div>
+      <div><strong>Entregador:</strong> ${romaneioDados.entregador?.nome || ''} | <strong>Veículo:</strong> ${romaneioDados.entregador?.veiculo || ''} (${romaneioDados.entregador?.placa || ''})</div>
+      <div class="grid">
+        <div class="box"><strong>Troco Inicial:</strong> R$ ${Number(romaneioDados.retornoPrevistoValores?.trocoInicial || 0).toFixed(2)}<br/><strong>Dinheiro Esperado (c/ Troco):</strong> R$ ${Number(romaneioDados.retornoPrevistoValores?.totalDinheiroEsperadoComTroco || 0).toFixed(2)}</div>
+        <div class="box"><strong>Retorno Previsto de Vazios:</strong> P13: ${romaneioDados.retornoPrevistoVazios?.P13 || 0} | P20L: ${romaneioDados.retornoPrevistoVazios?.P20L || 0} | P45: ${romaneioDados.retornoPrevistoVazios?.P45 || 0}</div>
+      </div>
+      <h3>Consolidação de Saída de Carga</h3>
+      <table><thead><tr><th>Produto</th><th style="text-align:right">Total Saída</th><th style="text-align:right">Em Rota</th><th style="text-align:right">Entregue</th></tr></thead><tbody>${prodRows || '<tr><td colspan="4">Sem itens</td></tr>'}</tbody></table>
+      <h3>Pedidos da Rota</h3>
+      <table><thead><tr><th>Pedido</th><th>Cliente</th><th>Endereço</th><th>Status</th><th style="text-align:right">Valor</th></tr></thead><tbody>${pedRows || '<tr><td colspan="5">Sem pedidos</td></tr>'}</tbody></table>
+      <p style="margin-top:30px">Assinatura Conferente Base: ___________________________ &nbsp;&nbsp; Assinatura Entregador: ___________________________</p>
+    </body></html>`);
+    win.document.close();
+  };
+
   return (
     <div className="space-y-4 animate-fade-in">
       {/* Ações e Filtros de Despacho Montados na Barra Superior */}
@@ -335,6 +481,29 @@ export const DespachoKanban: React.FC<Props> = ({
             <span>Turnos ({entregadoresComTurnoAberto.length} Ativos)</span>
           </button>
         )}
+
+        {/* Botão Otimizar Rota */}
+        <button
+          type="button"
+          disabled={otimizandoRota}
+          onClick={handleOtimizarRota}
+          className="flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-indigo-600 hover:bg-indigo-500 disabled:opacity-50 text-white text-xs font-bold shadow-xs transition-all cursor-pointer active:scale-95 shrink-0"
+          title="Ordenar paradas por menor distância (Nearest-Neighbor)"
+        >
+          <Route className="w-3.5 h-3.5" />
+          <span>{otimizandoRota ? 'Otimizando...' : 'Otimizar Rota'}</span>
+        </button>
+
+        {/* Botão Romaneio de Carga */}
+        <button
+          type="button"
+          onClick={handleAbrirRomaneio}
+          className="flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-amber-600 hover:bg-amber-500 text-white text-xs font-bold shadow-xs transition-all cursor-pointer active:scale-95 shrink-0"
+          title="Visualizar / imprimir romaneio físico de carga"
+        >
+          <ClipboardList className="w-3.5 h-3.5" />
+          <span>Romaneio de Carga</span>
+        </button>
 
         {/* Botão Rastreamento GPS */}
         <button
@@ -484,7 +653,115 @@ export const DespachoKanban: React.FC<Props> = ({
                 const naJanela = pedidoDentroDaJanela(pedido, Date.now(), antecedenciaAgenda);
                 const atrasado = pedidoAtrasado(pedido);
 
-                return (
+                const handleOtimizarRota = async () => {
+    const idsAlvo =
+      selecionados.length > 0
+        ? selecionados
+        : filtroEntregador !== 'TODOS'
+        ? pedidosEmRota.map((p) => p.id)
+        : pedidosProntos.map((p) => p.id);
+
+    if (idsAlvo.length === 0) {
+      toast.aviso('Não há pedidos selecionados ou na rota para otimizar.');
+      return;
+    }
+
+    setOtimizandoRota(true);
+    try {
+      const res = await fetch('/api/despacho/roteirizar', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          pedidosIds: idsAlvo,
+          entregadorId: filtroEntregador !== 'TODOS' ? filtroEntregador : entregadorDestino || undefined,
+        }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        throw new Error(data.error || 'Falha ao otimizar rota');
+      }
+      toast.sucesso(
+        `Rota otimizada (${data.pedidosOrdenados?.length || idsAlvo.length} parada(s) • ~${data.distanciaTotalKm ?? 0} km • ${data.tempoTotalEstimadoMin ?? 0} min).`
+      );
+      onPedidoAtualizado();
+    } catch (err: any) {
+      toast.erro(err.message || 'Erro ao otimizar rota');
+    } finally {
+      setOtimizandoRota(false);
+    }
+  };
+
+  const carregarRomaneio = async (entId: string) => {
+    if (!entId) return;
+    setCarregandoRomaneio(true);
+    try {
+      const res = await fetch(`/api/despacho/romaneio/${entId}`);
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        throw new Error(data.error || 'Erro ao gerar romaneio');
+      }
+      setRomaneioDados(data);
+    } catch (err: any) {
+      toast.erro(err.message || 'Falha ao carregar romaneio de carga');
+    } finally {
+      setCarregandoRomaneio(false);
+    }
+  };
+
+  const handleAbrirRomaneio = () => {
+    const alvo =
+      (filtroEntregador !== 'TODOS' ? filtroEntregador : '') ||
+      entregadorDestino ||
+      entregadoresComTurnoAberto[0]?.id ||
+      entregadores[0]?.id ||
+      '';
+    if (!alvo) {
+      toast.aviso('Nenhum entregador disponível para emitir romaneio.');
+      return;
+    }
+    setEntregadorRomaneioId(alvo);
+    setRomaneioAberto(true);
+    void carregarRomaneio(alvo);
+  };
+
+  const handleImprimirRomaneio = () => {
+    if (!romaneioDados) return;
+    const win = window.open('', '_blank', 'width=820,height=900');
+    if (!win) {
+      toast.aviso('Permita pop-ups para imprimir o romaneio.');
+      return;
+    }
+    const prodRows = (romaneioDados.saidaPorProduto || [])
+      .map(
+        (p: any) =>
+          `<tr><td>${p.nomeProduto} (${p.tipoVasilhame})</td><td style="text-align:right">${p.quantidadeSaidaTotal}</td><td style="text-align:right">${p.quantidadeEmRota}</td><td style="text-align:right">${p.quantidadeEntregue}</td></tr>`
+      )
+      .join('');
+    const pedRows = [...(romaneioDados.pedidosEmRota || []), ...(romaneioDados.pedidosEntregues || [])]
+      .map(
+        (p: any, i: number) =>
+          `<tr><td>#${p.ordemRota || i + 1} ${p.codigo}</td><td>${p.cliente?.nome || ''}</td><td>${p.cliente?.endereco || ''}, ${p.cliente?.numero || ''} (${p.cliente?.bairroNome || ''})</td><td>${p.status}</td><td style="text-align:right">R$ ${Number(p.total || 0).toFixed(2)}</td></tr>`
+      )
+      .join('');
+    win.document.write(`<!doctype html><html><head><title>Romaneio de Carga</title><style>body{font-family:Arial,sans-serif;padding:20px;font-size:12px;color:#111}h1{font-size:18px;margin:0 0 6px}table{width:100%;border-collapse:collapse;margin:10px 0}th,td{border:1px solid #ccc;padding:6px;text-align:left}th{background:#f1f5f9}.grid{display:flex;gap:16px;margin:10px 0}.box{flex:1;border:1px solid #cbd5e1;padding:10px;border-radius:6px}@media print{button{display:none}}</style></head><body>
+      <button onclick="window.print()" style="padding:8px 14px;background:#0f172a;color:#fff;border:none;border-radius:6px;cursor:pointer;float:right">Imprimir</button>
+      <h1>Romaneio Físico de Carga</h1>
+      <div><strong>Empresa:</strong> ${romaneioDados.empresa?.nomeFantasia || 'MoveDelivery'} | <strong>Gerado em:</strong> ${new Date(romaneioDados.geradoEm).toLocaleString('pt-BR')}</div>
+      <div><strong>Entregador:</strong> ${romaneioDados.entregador?.nome || ''} | <strong>Veículo:</strong> ${romaneioDados.entregador?.veiculo || ''} (${romaneioDados.entregador?.placa || ''})</div>
+      <div class="grid">
+        <div class="box"><strong>Troco Inicial:</strong> R$ ${Number(romaneioDados.retornoPrevistoValores?.trocoInicial || 0).toFixed(2)}<br/><strong>Dinheiro Esperado (c/ Troco):</strong> R$ ${Number(romaneioDados.retornoPrevistoValores?.totalDinheiroEsperadoComTroco || 0).toFixed(2)}</div>
+        <div class="box"><strong>Retorno Previsto de Vazios:</strong> P13: ${romaneioDados.retornoPrevistoVazios?.P13 || 0} | P20L: ${romaneioDados.retornoPrevistoVazios?.P20L || 0} | P45: ${romaneioDados.retornoPrevistoVazios?.P45 || 0}</div>
+      </div>
+      <h3>Consolidação de Saída de Carga</h3>
+      <table><thead><tr><th>Produto</th><th style="text-align:right">Total Saída</th><th style="text-align:right">Em Rota</th><th style="text-align:right">Entregue</th></tr></thead><tbody>${prodRows || '<tr><td colspan="4">Sem itens</td></tr>'}</tbody></table>
+      <h3>Pedidos da Rota</h3>
+      <table><thead><tr><th>Pedido</th><th>Cliente</th><th>Endereço</th><th>Status</th><th style="text-align:right">Valor</th></tr></thead><tbody>${pedRows || '<tr><td colspan="5">Sem pedidos</td></tr>'}</tbody></table>
+      <p style="margin-top:30px">Assinatura Conferente Base: ___________________________ &nbsp;&nbsp; Assinatura Entregador: ___________________________</p>
+    </body></html>`);
+    win.document.close();
+  };
+
+  return (
                   <div
                     key={pedido.id}
                     className={`p-3 rounded-lg bg-[#eaecf0] border transition-all shadow-xs space-y-2 text-xs ${
@@ -503,6 +780,11 @@ export const DespachoKanban: React.FC<Props> = ({
                           className="w-3.5 h-3.5 rounded text-blue-600 focus:ring-blue-500 cursor-pointer disabled:opacity-40"
                         />
                         <span className="font-black text-slate-900 text-xs">{pedido.codigo}</span>
+                        {pedido.ordemRota && (
+                          <span className="px-1.5 py-0.2 rounded bg-indigo-100 text-indigo-800 font-black text-[9px]">
+                            #{pedido.ordemRota}
+                          </span>
+                        )}
                         {!naJanela && <span className="text-[9px] font-bold text-amber-700">aguardando horário</span>}
                         {atrasado && <span className="text-[9px] font-bold text-rose-700">atrasado</span>}
                         <span className="text-[10px] text-slate-500 font-mono">
@@ -539,7 +821,7 @@ export const DespachoKanban: React.FC<Props> = ({
                       {pedido.itens.map((it, idx) => (
                         <div key={idx} className="flex justify-between text-[11px]">
                           <span className="text-slate-700 truncate pr-2">
-                            <strong>{it.quantidade}x</strong> {it.nomeProduto}{' '}
+                            <strong>{it.quantidade}x</strong> {nomeItemComCodigo(it)}{' '}
                             <span className="text-[10px] text-slate-500">
                               ({it.tipoVenda === 'RECARGA' ? 'Troca' : 'Completo'})
                             </span>
@@ -605,7 +887,14 @@ export const DespachoKanban: React.FC<Props> = ({
                 >
                   <div className="flex items-start justify-between">
                     <div>
-                      <span className="font-black text-slate-900 text-xs">{pedido.codigo}</span>
+                      <div className="flex items-center gap-1.5">
+                        {pedido.ordemRota && (
+                          <span className="px-1.5 py-0.2 rounded bg-indigo-100 text-indigo-800 font-black text-[9px]">
+                            Parada #{pedido.ordemRota}
+                          </span>
+                        )}
+                        <span className="font-black text-slate-900 text-xs">{pedido.codigo}</span>
+                      </div>
                       <div className="text-[10px] text-blue-600 font-bold mt-0.5">
                         🛵 {pedido.entregadorNome || 'Entregador atribuído'}
                       </div>
@@ -676,14 +965,23 @@ export const DespachoKanban: React.FC<Props> = ({
                         >
                           <Printer className="w-3 h-3" /> Comanda
                         </button>
-                        <button
-                          onClick={() => setPedidoParaBaixaHub(pedido)}
-                          className="flex items-center gap-1 px-2 py-1 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white font-black text-[11px] shadow-xs transition-all active:scale-95 cursor-pointer"
-                          title="Dar baixa no pedido e registrar recolhimento de cascos"
-                        >
-                          <CheckCircle2 className="w-3.5 h-3.5" />
-                          <span>Dar Baixa</span>
-                        </button>
+                        {regrasOp.permitirBaixaEntregaNoHub ? (
+                          <button
+                            onClick={() => setPedidoParaBaixaHub(pedido)}
+                            className="flex items-center gap-1 px-2 py-1 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white font-black text-[11px] shadow-xs transition-all active:scale-95 cursor-pointer"
+                            title="Dar baixa no pedido e registrar recolhimento de cascos"
+                          >
+                            <CheckCircle2 className="w-3.5 h-3.5" />
+                            <span>Dar Baixa</span>
+                          </button>
+                        ) : (
+                          <span
+                            className="px-2 py-0.5 rounded bg-slate-100 text-slate-500 font-bold text-[10px]"
+                            title="Baixa configurada para ser feita exclusivamente pelo App do Entregador"
+                          >
+                            Baixa via App
+                          </span>
+                        )}
                       </div>
                     </div>
 
@@ -856,8 +1154,178 @@ export const DespachoKanban: React.FC<Props> = ({
         aberto={modalRastreamentoAberto}
         onFechar={() => setModalRastreamentoAberto(false)}
         entregadores={entregadores}
+        pedidos={pedidos}
         entregadorInicialId={entregadorRastrearId}
       />
+
+      {/* Modal Romaneio Físico de Carga */}
+      {romaneioAberto && (
+        <div className="fixed inset-0 z-50 bg-slate-950/75 backdrop-blur-xs flex items-center justify-center p-3 sm:p-4 overflow-y-auto">
+          <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl w-full max-w-3xl max-h-[90vh] flex flex-col shadow-2xl overflow-hidden">
+            <div className="px-4 py-3 bg-slate-900 text-white flex items-center justify-between border-b border-slate-800">
+              <div className="flex items-center gap-2">
+                <ClipboardList className="w-5 h-5 text-amber-400" />
+                <div>
+                  <h3 className="text-sm font-black">Romaneio Físico de Carga</h3>
+                  <p className="text-[11px] text-slate-400">
+                    Conferência de saída de cheios, troco inicial e retorno previsto
+                  </p>
+                </div>
+              </div>
+              <div className="flex items-center gap-2">
+                <select
+                  value={entregadorRomaneioId}
+                  onChange={(e) => {
+                    setEntregadorRomaneioId(e.target.value);
+                    void carregarRomaneio(e.target.value);
+                  }}
+                  className="px-2.5 py-1 rounded-lg bg-slate-800 border border-slate-700 text-xs font-bold text-white"
+                >
+                  {entregadores.map((ent) => (
+                    <option key={ent.id} value={ent.id}>
+                      {ent.nome}
+                    </option>
+                  ))}
+                </select>
+                {romaneioDados && (
+                  <button
+                    type="button"
+                    onClick={handleImprimirRomaneio}
+                    className="px-3 py-1 rounded-lg bg-amber-600 hover:bg-amber-500 text-white text-xs font-bold flex items-center gap-1 cursor-pointer"
+                  >
+                    <Printer className="w-3.5 h-3.5" />
+                    <span>Imprimir</span>
+                  </button>
+                )}
+                <button
+                  type="button"
+                  onClick={() => setRomaneioAberto(false)}
+                  className="p-1 text-slate-400 hover:text-white rounded-lg"
+                >
+                  <X className="w-5 h-5" />
+                </button>
+              </div>
+            </div>
+
+            <div className="p-4 overflow-y-auto space-y-4 text-xs">
+              {carregandoRomaneio ? (
+                <div className="py-12 text-center text-slate-500">Carregando romaneio...</div>
+              ) : !romaneioDados ? (
+                <div className="py-12 text-center text-slate-500">
+                  Selecione um entregador para visualizar o romaneio.
+                </div>
+              ) : (
+                <>
+                  <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
+                    <div className="p-3 rounded-xl bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700">
+                      <span className="text-[10px] font-bold text-slate-500 uppercase">Entregador / Veículo</span>
+                      <p className="font-black text-slate-900 dark:text-white mt-0.5">
+                        {romaneioDados.entregador?.nome}
+                      </p>
+                      <p className="text-[11px] text-slate-500">{romaneioDados.entregador?.veiculo}</p>
+                    </div>
+                    <div className="p-3 rounded-xl bg-emerald-50 dark:bg-emerald-950/30 border border-emerald-200 dark:border-emerald-800">
+                      <span className="text-[10px] font-bold text-emerald-700 uppercase">Troco & Dinheiro Esperado</span>
+                      <p className="font-black text-emerald-800 dark:text-emerald-300 mt-0.5 font-mono">
+                        Troco: {formatarMoeda(romaneioDados.retornoPrevistoValores?.trocoInicial || 0)}
+                      </p>
+                      <p className="text-[11px] text-emerald-700 dark:text-emerald-400 font-mono">
+                        Espécie c/ Troco: {formatarMoeda(romaneioDados.retornoPrevistoValores?.totalDinheiroEsperadoComTroco || 0)}
+                      </p>
+                    </div>
+                    <div className="p-3 rounded-xl bg-amber-50 dark:bg-amber-950/30 border border-amber-200 dark:border-amber-800">
+                      <span className="text-[10px] font-bold text-amber-700 uppercase">Retorno Previsto Vazios</span>
+                      <p className="font-black text-amber-900 dark:text-amber-300 mt-0.5">
+                        P13: {romaneioDados.retornoPrevistoVazios?.P13 || 0} • P20L: {romaneioDados.retornoPrevistoVazios?.P20L || 0} • P45: {romaneioDados.retornoPrevistoVazios?.P45 || 0}
+                      </p>
+                    </div>
+                  </div>
+
+                  <div>
+                    <h4 className="font-black text-slate-900 dark:text-white mb-2">
+                      Saída de Carga Consolidada por Produto
+                    </h4>
+                    <div className="border border-slate-200 dark:border-slate-700 rounded-xl overflow-x-auto">
+                      <table className="w-full text-left border-collapse text-xs">
+                        <thead className={TABLE_THEAD_CLASS}>
+                          <tr>
+                            <th scope="col" className={TABLE_TH_CLASS}>Produto</th>
+                            <th scope="col" className={TABLE_TH_CLASS}>Vasilhame</th>
+                            <th scope="col" className={`${TABLE_TH_CLASS} text-right`}>Saída Total</th>
+                            <th scope="col" className={`${TABLE_TH_CLASS} text-right`}>Em Rota</th>
+                            <th scope="col" className={`${TABLE_TH_CLASS} text-right`}>Entregues</th>
+                          </tr>
+                        </thead>
+                        <tbody className="divide-y divide-slate-200 dark:divide-slate-700">
+                          {(romaneioDados.saidaPorProduto || []).length === 0 ? (
+                            <tr>
+                              <td colSpan={5} className="py-4 text-center text-slate-400">
+                                Nenhum item carregado no turno atual.
+                              </td>
+                            </tr>
+                          ) : (
+                            (romaneioDados.saidaPorProduto || []).map((item: any) => (
+                              <tr key={item.produtoId} className={TABLE_TR_CLASS}>
+                                <td className="py-2 px-3 font-bold text-slate-900 dark:text-white">
+                                  {item.nomeProduto}
+                                </td>
+                                <td className="py-2 px-3 text-slate-500 dark:text-slate-400">{item.tipoVasilhame}</td>
+                                <td className="py-2 px-3 text-right font-black font-mono tabular-nums">
+                                  {item.quantidadeSaidaTotal}
+                                </td>
+                                <td className="py-2 px-3 text-right font-mono tabular-nums text-blue-600 dark:text-blue-400">
+                                  {item.quantidadeEmRota}
+                                </td>
+                                <td className="py-2 px-3 text-right font-mono tabular-nums text-emerald-600 dark:text-emerald-400">
+                                  {item.quantidadeEntregue}
+                                </td>
+                              </tr>
+                            ))
+                          )}
+                        </tbody>
+                      </table>
+                    </div>
+                  </div>
+
+                  <div>
+                    <h4 className="font-black text-slate-900 dark:text-white mb-2">
+                      Pedidos em Rota ({(romaneioDados.pedidosEmRota || []).length}) & Entregues ({(romaneioDados.pedidosEntregues || []).length})
+                    </h4>
+                    <div className="space-y-1.5">
+                      {[...(romaneioDados.pedidosEmRota || []), ...(romaneioDados.pedidosEntregues || [])].map(
+                        (p: Pedido, idx: number) => (
+                          <div
+                            key={p.id}
+                            className="p-2 rounded-lg bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 flex items-center justify-between gap-2"
+                          >
+                            <div className="min-w-0">
+                              <span className="font-black text-slate-900 dark:text-white">
+                                #{p.ordemRota || idx + 1} {p.codigo}
+                              </span>{' '}
+                              <span className="font-semibold text-slate-700 dark:text-slate-300">
+                                — {p.cliente?.nome}
+                              </span>
+                              <div className="text-[10px] text-slate-500 truncate">
+                                {p.cliente?.endereco}, {p.cliente?.numero} ({p.cliente?.bairroNome})
+                              </div>
+                            </div>
+                            <div className="text-right shrink-0">
+                              <span className="font-black font-mono text-slate-900 dark:text-white block">
+                                {formatarMoeda(p.total)}
+                              </span>
+                              <span className="text-[10px] font-bold text-slate-500">{p.status}</span>
+                            </div>
+                          </div>
+                        )
+                      )}
+                    </div>
+                  </div>
+                </>
+              )}
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 };

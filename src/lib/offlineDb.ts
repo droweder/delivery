@@ -1,11 +1,32 @@
-import { FormaPagamento, ItemPedido, Pedido, SyncQueueItem, PagamentoItem, CascoItemRecolhimento } from '../types';
+import {
+  FormaPagamento,
+  ItemPedido,
+  Pedido,
+  SyncQueueItem,
+  PagamentoItem,
+  CascoItemRecolhimento,
+  ComprovanteEntrega,
+} from '../types';
+import { registrarBackgroundSync } from './registerSw';
 
 const DB_NAME = 'DiskEntregaOfflineDB';
-const DB_VERSION = 1;
+const DB_VERSION = 2;
 
 let dbInstance: IDBDatabase | null = null;
 
-// Simulated Network Status for demo/testing purposes
+export interface GpsPingOffline {
+  id: string;
+  entregadorId: string;
+  lat: number;
+  lng: number;
+  velocidadeKmh: number;
+  bateriaNivel: number;
+  precisaoMetros: number;
+  pedidoIdEmAndamento?: string;
+  pedidoCodigoEmAndamento?: string;
+  timestampOffline: string;
+}
+
 let isSimulatedOffline = false;
 
 export function setSimulatedOffline(offline: boolean) {
@@ -33,22 +54,24 @@ export function initIndexedDB(): Promise<IDBDatabase> {
     request.onupgradeneeded = (event) => {
       const db = (event.target as IDBOpenDBRequest).result;
 
-      // Store para Pedidos do Entregador
       if (!db.objectStoreNames.contains('pedidos_entregador')) {
         const pedidosStore = db.createObjectStore('pedidos_entregador', { keyPath: 'id' });
         pedidosStore.createIndex('by_entregador', 'entregadorId', { unique: false });
         pedidosStore.createIndex('by_status', 'status', { unique: false });
       }
 
-      // Store para Fila de Sincronização (Ações Offline)
       if (!db.objectStoreNames.contains('fila_sincronizacao')) {
         const syncStore = db.createObjectStore('fila_sincronizacao', { keyPath: 'id' });
         syncStore.createIndex('by_entregador', 'entregadorId', { unique: false });
       }
 
-      // Store para Catálogo e Metadados
       if (!db.objectStoreNames.contains('meta_cache')) {
         db.createObjectStore('meta_cache', { keyPath: 'key' });
+      }
+
+      if (!db.objectStoreNames.contains('fila_gps')) {
+        const gpsStore = db.createObjectStore('fila_gps', { keyPath: 'id' });
+        gpsStore.createIndex('by_entregador', 'entregadorId', { unique: false });
       }
     };
 
@@ -128,19 +151,28 @@ export async function darBaixaOffline(
     pagamentosRealizados?: PagamentoItem[];
     valorRecebido: number;
     trocoDevolvido: number;
-    vasilhamesRecolhidos: { P13: number; P20L: number; [key: string]: number };
-    vasilhamesPendentes: { P13: number; P20L: number; [key: string]: number };
+    vasilhamesRecolhidos: { P13: number; P20L: number; P45?: number; [key: string]: number };
+    vasilhamesPendentes: { P13: number; P20L: number; P45?: number; [key: string]: number };
     cascosDetalhados?: CascoItemRecolhimento[];
     itensEntregues?: ItemPedido[];
     observacaoEntrega?: string;
     atualizarGpsCliente?: boolean;
     latConfirmacao?: number;
     lngConfirmacao?: number;
+    valorCascoCobrado?: number;
+    totalAjustado?: number;
+    comprovanteEntrega?: ComprovanteEntrega;
   }
 ): Promise<{ sincronizadoImediato: boolean; syncItem: SyncQueueItem }> {
   const db = await initIndexedDB();
   const timestampOffline = new Date().toISOString();
   const idempotencyKey = `sync_${entregadorId}_${pedidoId}_${Date.now()}`;
+
+  const valorCascoCobradoTotal =
+    dados.valorCascoCobrado ??
+    (dados.cascosDetalhados
+      ? dados.cascosDetalhados.reduce((acc, c) => acc + (Number(c.valorCascoCobrado) || 0), 0)
+      : 0);
 
   const syncItem: SyncQueueItem = {
     id: idempotencyKey,
@@ -149,11 +181,13 @@ export async function darBaixaOffline(
     pedidoId,
     entregadorId,
     timestampOffline,
-    payload: dados,
+    payload: {
+      ...dados,
+      valorCascoCobrado: valorCascoCobradoTotal,
+    },
     tentativas: 0,
   };
 
-  // 1. Atualizar o pedido no IndexedDB
   await new Promise<void>((resolve, reject) => {
     const tx = db.transaction(['pedidos_entregador', 'fila_sincronizacao'], 'readwrite');
     const pedidosStore = tx.objectStore('pedidos_entregador');
@@ -164,6 +198,7 @@ export async function darBaixaOffline(
       const pedidoExistente = getReq.result as Pedido | undefined;
       if (pedidoExistente) {
         pedidoExistente.status = 'ENTREGUE';
+        pedidoExistente.etapaRota = 'ENTREGUE';
         pedidoExistente.formaPagamentoRealizada = dados.formaPagamentoRealizada;
         if (dados.pagamentosRealizados && dados.pagamentosRealizados.length > 0) {
           pedidoExistente.pagamentosRealizados = dados.pagamentosRealizados;
@@ -172,6 +207,10 @@ export async function darBaixaOffline(
         pedidoExistente.entregueEm = timestampOffline;
         pedidoExistente.origemOffline = true;
         pedidoExistente.sincronizado = false;
+        pedidoExistente.valorCascoCobrado = valorCascoCobradoTotal;
+        if (dados.comprovanteEntrega) {
+          pedidoExistente.comprovanteEntrega = dados.comprovanteEntrega;
+        }
 
         if (dados.itensEntregues && dados.itensEntregues.length > 0) {
           const itensFiltrados = dados.itensEntregues
@@ -186,9 +225,21 @@ export async function darBaixaOffline(
           const novoSubtotal = itensFiltrados.reduce((acc, it) => acc + it.subtotal, 0);
           pedidoExistente.itens = itensFiltrados;
           pedidoExistente.subtotal = novoSubtotal;
-          pedidoExistente.total = Math.max(
-            0,
-            novoSubtotal + (pedidoExistente.taxaEntrega || 0) - (pedidoExistente.desconto || 0)
+          pedidoExistente.total =
+            typeof dados.totalAjustado === 'number' && Number.isFinite(dados.totalAjustado)
+              ? dados.totalAjustado
+              : Math.max(
+                  0,
+                  novoSubtotal +
+                    (pedidoExistente.taxaEntrega || 0) -
+                    (pedidoExistente.desconto || 0) +
+                    valorCascoCobradoTotal
+                );
+        } else if (typeof dados.totalAjustado === 'number' && Number.isFinite(dados.totalAjustado)) {
+          pedidoExistente.total = dados.totalAjustado;
+        } else if (valorCascoCobradoTotal > 0) {
+          pedidoExistente.total = Number(
+            ((pedidoExistente.total || 0) + valorCascoCobradoTotal).toFixed(2)
           );
         }
 
@@ -204,32 +255,42 @@ export async function darBaixaOffline(
 
         if (dados.cascosDetalhados) {
           pedidoExistente.cascosRecolhidos = dados.cascosDetalhados;
-          pedidoExistente.totalCascosRecolhidos = dados.cascosDetalhados.reduce((acc, c) => acc + (c.quantidadeRecolhida || 0), 0);
-          pedidoExistente.totalCascosPendentes = dados.cascosDetalhados.reduce((acc, c) => acc + (c.quantidadePendente || 0), 0);
+          pedidoExistente.totalCascosRecolhidos = dados.cascosDetalhados.reduce(
+            (acc, c) => acc + (c.quantidadeRecolhida || 0),
+            0
+          );
+          pedidoExistente.totalCascosPendentes = dados.cascosDetalhados.reduce(
+            (acc, c) => acc + (c.quantidadePendente || 0),
+            0
+          );
           pedidoExistente.valeCascoGerado = pedidoExistente.totalCascosPendentes > 0;
         }
 
-        // Atualizar vasilhames recolhidos nos itens
+        // Atualizar vasilhames recolhidos nos itens (P13, P20L e P45)
         pedidoExistente.itens.forEach((item) => {
           if (dados.cascosDetalhados && dados.cascosDetalhados.length > 0) {
-            const matchCasco = dados.cascosDetalhados.find((c) => c.produtoId === item.produtoId || c.itemId === item.id);
+            const matchCasco = dados.cascosDetalhados.find(
+              (c) => c.produtoId === item.produtoId || c.itemId === item.id
+            );
             if (matchCasco) {
               item.vasilhamesRecolhidosReais = matchCasco.quantidadeRecolhida;
               item.vasilhamesPendentes = matchCasco.quantidadePendente;
             }
           } else if (item.tipoVasilhame === 'P13') {
-            item.vasilhamesRecolhidosReais = dados.vasilhamesRecolhidos.P13;
-            item.vasilhamesPendentes = dados.vasilhamesPendentes.P13;
+            item.vasilhamesRecolhidosReais = dados.vasilhamesRecolhidos.P13 || 0;
+            item.vasilhamesPendentes = dados.vasilhamesPendentes.P13 || 0;
           } else if (item.tipoVasilhame === 'P20L') {
-            item.vasilhamesRecolhidosReais = dados.vasilhamesRecolhidos.P20L;
-            item.vasilhamesPendentes = dados.vasilhamesPendentes.P20L;
+            item.vasilhamesRecolhidosReais = dados.vasilhamesRecolhidos.P20L || 0;
+            item.vasilhamesPendentes = dados.vasilhamesPendentes.P20L || 0;
+          } else if (item.tipoVasilhame === 'P45') {
+            item.vasilhamesRecolhidosReais = dados.vasilhamesRecolhidos.P45 || 0;
+            item.vasilhamesPendentes = dados.vasilhamesPendentes.P45 || 0;
           }
         });
 
         pedidosStore.put(pedidoExistente);
       }
 
-      // Adicionar à fila de sincronização
       syncStore.put(syncItem);
     };
 
@@ -241,7 +302,8 @@ export async function darBaixaOffline(
     tx.onerror = () => reject(tx.error);
   });
 
-  // 2. Se houver conexão agora, tenta sincronizar imediatamente no backend
+  void registrarBackgroundSync('sync-baixas-entregador');
+
   if (!isDeviceOffline()) {
     try {
       const syncResult = await sincronizarFilaComServidor(entregadorId);
@@ -308,6 +370,8 @@ export async function devolverPedidoOffline(
 
     tx.onerror = () => reject(tx.error);
   });
+
+  void registrarBackgroundSync('sync-baixas-entregador');
 
   if (!isDeviceOffline()) {
     try {
@@ -378,7 +442,6 @@ export async function sincronizarFilaComServidor(entregadorId: string): Promise<
 
     const resultado = await response.json();
 
-    // Remover itens sincronizados com sucesso da fila do IndexedDB
     if (resultado.processados && Array.isArray(resultado.processados)) {
       await new Promise<void>((resolve, reject) => {
         const tx = db.transaction(['fila_sincronizacao', 'pedidos_entregador'], 'readwrite');
@@ -391,7 +454,6 @@ export async function sincronizarFilaComServidor(entregadorId: string): Promise<
             sincronizados++;
             detalhes.push(`Pedido #${itemProcessado.pedidoId} sincronizado com sucesso no servidor.`);
 
-            // Atualiza status no pedido local como sincronizado
             const req = pedidosStore.get(itemProcessado.pedidoId);
             req.onsuccess = () => {
               const p = req.result as Pedido | undefined;
@@ -424,6 +486,96 @@ export async function sincronizarFilaComServidor(entregadorId: string): Promise<
   return { sincronizados, erros, detalhes };
 }
 
+// ============================================================================
+// FILA OFFLINE DE TELEMETRIA GPS
+// ============================================================================
+
+export async function enfileirarGpsOffline(
+  entregadorId: string,
+  ping: Omit<GpsPingOffline, 'id' | 'entregadorId' | 'timestampOffline'>
+): Promise<GpsPingOffline> {
+  const db = await initIndexedDB();
+  const item: GpsPingOffline = {
+    id: `gps_${entregadorId}_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+    entregadorId,
+    ...ping,
+    timestampOffline: new Date().toISOString(),
+  };
+
+  await new Promise<void>((resolve, reject) => {
+    const tx = db.transaction('fila_gps', 'readwrite');
+    const store = tx.objectStore('fila_gps');
+    store.put(item);
+    tx.oncomplete = () => resolve();
+    tx.onerror = () => reject(tx.error);
+  });
+
+  void registrarBackgroundSync('sync-baixas-entregador');
+  return item;
+}
+
+export async function obterFilaGpsOffline(entregadorId?: string): Promise<GpsPingOffline[]> {
+  const db = await initIndexedDB();
+  return new Promise((resolve, reject) => {
+    const tx = db.transaction('fila_gps', 'readonly');
+    const store = tx.objectStore('fila_gps');
+    const req = store.getAll();
+    req.onsuccess = () => {
+      const lista = (req.result || []) as GpsPingOffline[];
+      resolve(
+        entregadorId ? lista.filter((g) => g.entregadorId === entregadorId) : lista
+      );
+    };
+    req.onerror = () => reject(req.error);
+  });
+}
+
+export async function sincronizarGpsOffline(entregadorId: string): Promise<number> {
+  if (isDeviceOffline()) return 0;
+  const pings = await obterFilaGpsOffline(entregadorId);
+  if (pings.length === 0) return 0;
+
+  const ordenados = pings
+    .slice()
+    .sort((a, b) => a.timestampOffline.localeCompare(b.timestampOffline));
+
+  const db = await initIndexedDB();
+  let enviados = 0;
+
+  for (const ping of ordenados) {
+    try {
+      const res = await fetch(`/api/entregadores/${entregadorId}/localizacao`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          lat: ping.lat,
+          lng: ping.lng,
+          velocidadeKmh: ping.velocidadeKmh,
+          bateriaNivel: ping.bateriaNivel,
+          precisaoMetros: ping.precisaoMetros,
+          pedidoIdEmAndamento: ping.pedidoIdEmAndamento,
+          pedidoCodigoEmAndamento: ping.pedidoCodigoEmAndamento,
+        }),
+      });
+      if (res.ok) {
+        await new Promise<void>((resolve) => {
+          const tx = db.transaction('fila_gps', 'readwrite');
+          tx.objectStore('fila_gps').delete(ping.id);
+          tx.oncomplete = () => resolve();
+          tx.onerror = () => resolve();
+        });
+        enviados++;
+      } else {
+        break;
+      }
+    } catch {
+      break;
+    }
+  }
+
+  return enviados;
+}
+
 /**
  * Limpa todas as stores do IndexedDB local no logout para evitar vazamento entre tenants/usuários.
  */
@@ -435,8 +587,8 @@ export async function limparCacheOffline(): Promise<void> {
   try {
     const db = await initIndexedDB();
     await new Promise<void>((resolve) => {
-      const storeNames = ['pedidos_entregador', 'fila_sincronizacao', 'meta_cache'].filter((s) =>
-        db.objectStoreNames.contains(s)
+      const storeNames = ['pedidos_entregador', 'fila_sincronizacao', 'meta_cache', 'fila_gps'].filter(
+        (s) => db.objectStoreNames.contains(s)
       );
       if (storeNames.length === 0) {
         resolve();

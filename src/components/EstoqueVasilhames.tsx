@@ -1,6 +1,16 @@
-import React, { useState, useEffect } from 'react';
-import { MovimentacaoEstoque, Produto, TipoMovimentacaoEstoque, Usuario } from '../types';
+import React, { useState, useEffect, useMemo } from 'react';
+import {
+  Cliente,
+  ComodatoVasilhame,
+  MovimentacaoEstoque,
+  Produto,
+  TipoMovimentacaoEstoque,
+  TipoVasilhame,
+  Usuario,
+} from '../types';
 import { formatarMoeda, formatarDataHora, imprimirReciboDevolucaoCasco } from '../lib/thermalPrinter';
+import { nomeItemComCodigo, rotuloProduto } from '../lib/produto';
+import { DataTable, DataTableColumn, RowActionMenu } from './DataTable';
 import {
   Layers,
   Flame,
@@ -13,23 +23,21 @@ import {
   RefreshCw,
   CheckCircle2,
   AlertCircle,
-  HelpCircle,
-  FileSpreadsheet,
   Search,
-  Star,
-  Package,
-  Beer,
   X,
   History,
-  ArrowDownRight,
-  ArrowUpRight,
   ShieldCheck,
   ClipboardList,
+  Printer,
+  Ticket,
+  Cylinder,
 } from 'lucide-react';
 import { ModuloHeader } from './ModuloHeader';
 import { MainTab } from './Navbar';
 import { TopBarActions, TopBarTabs } from './TopBarPortal';
 import { SegmentedTabs, TabItem } from './SegmentedTabs';
+import { useFeedback } from './FeedbackSystem';
+import { useModules } from '../contexts/TenantContext';
 
 interface Props {
   produtos: Produto[];
@@ -43,25 +51,103 @@ interface Props {
   onEstoqueAtualizado: () => void;
 }
 
+function imprimirTermoComodatoTermico(
+  registro: ComodatoVasilhame,
+  cliente?: Cliente | null,
+  empresaNome?: string,
+  empresaTel?: string,
+  onPopupBlocked?: () => void
+) {
+  const esc = (v: unknown) =>
+    String(v ?? '')
+      .replace(/&/g, '&amp;')
+      .replace(/</g, '&lt;')
+      .replace(/>/g, '&gt;')
+      .replace(/"/g, '&quot;');
+
+  const isVale = registro.tipoRegistro === 'VALE_GAS_PRE_PAGO';
+  const titulo = isVale ? 'COMPROVANTE VALE-GAS / AGUA PRE-PAGO' : 'TERMO DE COMODATO DE VASILHAME';
+  const nomeVasilhame =
+    registro.tipoVasilhame === 'P13'
+      ? 'Botijao GLP P13 (13kg)'
+      : registro.tipoVasilhame === 'P45'
+      ? 'Cilindro GLP P45 (45kg)'
+      : registro.tipoVasilhame === 'P20L'
+      ? 'Galao Agua 20L'
+      : registro.tipoVasilhame;
+
+  const html = `<!DOCTYPE html>
+<html>
+  <head>
+    <title>${esc(titulo)} - ${esc(registro.clienteNome)}</title>
+    <style>
+      @page { size: 80mm auto; margin: 0mm; }
+      body { font-family: 'Courier New', monospace; font-size: 12px; line-height: 1.3; margin: 0; padding: 8px; width: 76mm; color: #000; }
+      .center { text-align: center; }
+      .bold { font-weight: bold; }
+      .divider { border-bottom: 1px dashed #000; margin: 5px 0; }
+      .double { border-bottom: 2px solid #000; margin: 6px 0; }
+      .row { display: flex; justify-content: space-between; margin: 2px 0; }
+      .box { border: 1px solid #000; padding: 5px; margin: 6px 0; font-size: 11px; }
+    </style>
+  </head>
+  <body>
+    <div class="center bold" style="font-size:14px;">${esc((empresaNome || 'DISTRIBUIDORA').toUpperCase())}</div>
+    ${empresaTel ? `<div class="center">Tel: ${esc(empresaTel)}</div>` : ''}
+    <div class="double"></div>
+    <div class="center bold">${esc(titulo)}</div>
+    <div class="center" style="font-size:10px;">Contrato: ${esc(registro.id)} • ${esc(formatarDataHora(registro.criadoEm))}</div>
+    <div class="divider"></div>
+    <div><strong>CLIENTE:</strong> ${esc(registro.clienteNome)}</div>
+    ${cliente?.cpfCnpj ? `<div><strong>CPF/CNPJ:</strong> ${esc(cliente.cpfCnpj)}</div>` : ''}
+    ${cliente?.telefone ? `<div><strong>TEL:</strong> ${esc(cliente.telefone)}</div>` : ''}
+    ${cliente?.endereco ? `<div><strong>END:</strong> ${esc(cliente.endereco)}, ${esc(cliente.numero)}</div>` : ''}
+    <div class="divider"></div>
+    <div class="row"><span>Vasilhame:</span><span class="bold">${esc(nomeVasilhame)}</span></div>
+    <div class="row"><span>Qtd. Contratada:</span><span class="bold">${esc(registro.quantidadeContratada)} un</span></div>
+    <div class="row"><span>Saldo Atual:</span><span class="bold">${esc(registro.quantidadeSaldo)} un</span></div>
+    <div class="row"><span>${isVale ? 'Valor Pago:' : 'Caucao/Garantia:'}</span><span class="bold">${esc(formatarMoeda(registro.valorCaucaoOuPago || 0))}</span></div>
+    <div class="row"><span>Status:</span><span class="bold">${esc(registro.status)}</span></div>
+    ${registro.observacoes ? `<div style="font-size:10px;margin-top:4px;"><strong>OBS:</strong> ${esc(registro.observacoes)}</div>` : ''}
+    <div class="box">
+      ${
+        isVale
+          ? 'O cliente possui credito pre-pago referente aos itens acima para retirada/entrega mediante apresentacao deste saldo.'
+          : 'O(A) cliente acima identificado(a) recebe em regime de COMODATO os vasilhames descritos, comprometendo-se a devolve-los em perfeito estado quando encerrado o fornecimento.'
+      }
+    </div>
+    <div class="double"></div>
+    <div class="center" style="margin-top:22px;">_______________________________</div>
+    <div class="center" style="font-size:10px;">Assinatura do Cliente</div>
+    <div class="center" style="margin-top:16px;">_______________________________</div>
+    <div class="center" style="font-size:10px;">Responsavel pela Base</div>
+  </body>
+</html>`;
+
+  const w = window.open('', '_blank', 'width=400,height=600');
+  if (!w) {
+    onPopupBlocked?.();
+    return;
+  }
+  w.document.write(html);
+  w.document.close();
+  w.focus();
+  setTimeout(() => w.print(), 250);
+}
+
 export const EstoqueVasilhames: React.FC<Props> = ({
   produtos,
   usuarioLogado,
-  activeTab = 'vasilhames',
-  setActiveTab = () => {},
-  isSuperAdmin = false,
-  pedidosPendentesCount = 0,
-  pedidosEmRotaCount = 0,
-  pedidosEntreguesCount = 0,
+  isSuperAdmin: _isSuperAdmin = false,
   onEstoqueAtualizado,
 }) => {
+  const { toast } = useFeedback();
+  const { empresa } = useModules();
   const [balanco, setBalanco] = useState<any>(null);
   const [carregando, setCarregando] = useState(false);
-  const [ajustandoId, setAjustandoId] = useState<string | null>(null);
-  const [modalImportar, setModalImportar] = useState(false);
+  const [erroTela, setErroTela] = useState<string | null>(null);
   const [modalAjusteAberto, setModalAjusteAberto] = useState(false);
-  const [subTab, setSubTab] = useState<'catalogo' | 'historico' | 'pendencias'>('catalogo');
-  const [buscaEstoque, setBuscaEstoque] = useState('');
-  const [categoriaFiltro, setCategoriaFiltro] = useState<'TODOS' | 'GAS' | 'AGUA' | 'BEBIDAS' | 'CONVENIENCIA'>('TODOS');
+  const [subTab, setSubTab] = useState<'historico' | 'pendencias' | 'comodatos'>('comodatos');
 
   // Ledger / Histórico State
   const [movimentacoes, setMovimentacoes] = useState<MovimentacaoEstoque[]>([]);
@@ -79,24 +165,50 @@ export const EstoqueVasilhames: React.FC<Props> = ({
   const [imprimirReciboCasco, setImprimirReciboCasco] = useState(true);
   const [salvandoLiquidacao, setSalvandoLiquidacao] = useState(false);
 
+  // Comodatos & Vales Pré-Pagos
+  const [comodatos, setComodatos] = useState<ComodatoVasilhame[]>([]);
+  const [clientesLista, setClientesLista] = useState<Cliente[]>([]);
+  const [carregandoComodatos, setCarregandoComodatos] = useState(false);
+  const [buscaComodato, setBuscaComodato] = useState('');
+  const [modalComodatoAberto, setModalComodatoAberto] = useState(false);
+  const [salvandoComodato, setSalvandoComodato] = useState(false);
+  const [comClienteId, setComClienteId] = useState('');
+  const [comTipoRegistro, setComTipoRegistro] = useState<'COMODATO' | 'VALE_GAS_PRE_PAGO'>('COMODATO');
+  const [comTipoVasilhame, setComTipoVasilhame] = useState<TipoVasilhame>('P13');
+  const [comQuantidade, setComQuantidade] = useState<number>(1);
+  const [comValor, setComValor] = useState<number>(0);
+  const [comMovimentarBase, setComMovimentarBase] = useState(false);
+  const [comObservacoes, setComObservacoes] = useState('');
+
   // Form State para Novo Ajuste / Entrada
   const [formProdutoId, setFormProdutoId] = useState<string>(produtos[0]?.id || '');
   const [formTipoMov, setFormTipoMov] = useState<TipoMovimentacaoEstoque>('ENTRADA');
+  const [formOperacaoAjuste, setFormOperacaoAjuste] = useState<'SOMAR' | 'SUBTRAIR'>('SOMAR');
   const [formQtdCheio, setFormQtdCheio] = useState<number>(10);
   const [formQtdVazio, setFormQtdVazio] = useState<number>(0);
   const [formMotivo, setFormMotivo] = useState<string>('');
   const [salvandoAjuste, setSalvandoAjuste] = useState(false);
 
+  useEffect(() => {
+    if (!formProdutoId && produtos.length > 0) {
+      setFormProdutoId(produtos[0].id);
+    }
+  }, [produtos, formProdutoId]);
+
+  const reportarErro = (mensagem: string) => {
+    setErroTela(mensagem);
+    toast.erro(mensagem);
+  };
+
   const carregarBalanco = async () => {
     setCarregando(true);
     try {
       const res = await fetch('/api/vasilhames/balanco');
-      if (res.ok) {
-        const data = await res.json();
-        setBalanco(data);
-      }
-    } catch (e) {
-      console.error(e);
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) throw new Error(data.error || data.erro || 'Erro ao carregar balanço de vasilhames.');
+      setBalanco(data);
+    } catch (e: any) {
+      reportarErro(e.message || 'Falha ao carregar balanço de vasilhames.');
     } finally {
       setCarregando(false);
     }
@@ -106,12 +218,11 @@ export const EstoqueVasilhames: React.FC<Props> = ({
     setCarregandoMovs(true);
     try {
       const res = await fetch('/api/estoque/movimentacoes');
-      if (res.ok) {
-        const data = await res.json();
-        setMovimentacoes(data);
-      }
-    } catch (e) {
-      console.error(e);
+      const data = await res.json().catch(() => []);
+      if (!res.ok) throw new Error(data.error || data.erro || 'Erro ao carregar movimentações.');
+      setMovimentacoes(Array.isArray(data) ? data : []);
+    } catch (e: any) {
+      reportarErro(e.message || 'Falha ao carregar movimentações.');
     } finally {
       setCarregandoMovs(false);
     }
@@ -121,14 +232,38 @@ export const EstoqueVasilhames: React.FC<Props> = ({
     setCarregandoPendencias(true);
     try {
       const res = await fetch('/api/vasilhames/pendencias-clientes');
-      if (res.ok) {
-        const data = await res.json();
-        setPendenciasClientes(data);
-      }
-    } catch (e) {
-      console.error(e);
+      const data = await res.json().catch(() => []);
+      if (!res.ok) throw new Error(data.error || data.erro || 'Erro ao carregar pendências de cascos.');
+      setPendenciasClientes(Array.isArray(data) ? data : []);
+    } catch (e: any) {
+      reportarErro(e.message || 'Falha ao carregar pendências de clientes.');
     } finally {
       setCarregandoPendencias(false);
+    }
+  };
+
+  const carregarComodatos = async () => {
+    setCarregandoComodatos(true);
+    try {
+      const [resCom, resCli] = await Promise.all([
+        fetch('/api/vasilhames/comodatos'),
+        fetch('/api/clientes'),
+      ]);
+      const dataCom = await resCom.json().catch(() => []);
+      if (!resCom.ok) throw new Error(dataCom.error || 'Erro ao carregar comodatos e vales.');
+      setComodatos(Array.isArray(dataCom) ? dataCom : []);
+
+      if (resCli.ok) {
+        const dataCli = await resCli.json().catch(() => []);
+        if (Array.isArray(dataCli)) {
+          setClientesLista(dataCli);
+          if (!comClienteId && dataCli.length > 0) setComClienteId(dataCli[0].id);
+        }
+      }
+    } catch (e: any) {
+      reportarErro(e.message || 'Falha ao carregar comodatos.');
+    } finally {
+      setCarregandoComodatos(false);
     }
   };
 
@@ -136,13 +271,33 @@ export const EstoqueVasilhames: React.FC<Props> = ({
     carregarBalanco();
     carregarMovimentacoes();
     carregarPendencias();
+    carregarComodatos();
   }, [produtos]);
+
+  const resumoP45 = useMemo(() => {
+    if (balanco?.p45) return balanco.p45;
+    const prodsP45 = produtos.filter((p) => p.tipoVasilhame === 'P45');
+    const baseCheios = prodsP45.reduce((acc, p) => acc + (p.estoqueCheio || 0), 0);
+    const baseVazios = prodsP45.reduce((acc, p) => acc + (p.estoqueVazio || 0), 0);
+    const pendenteClientes = pendenciasClientes
+      .filter((p) => p.tipoVasilhame === 'P45')
+      .reduce((acc, p) => acc + (p.quantidadePendente || 0), 0);
+    return {
+      tipo: 'P45 (Cilindro Industrial 45kg)',
+      baseCheios,
+      baseVazios,
+      emTransitoEntregadores: 0,
+      pendenteClientes,
+      totalPatrimonio: baseCheios + baseVazios + pendenteClientes,
+    };
+  }, [balanco, produtos, pendenciasClientes]);
 
   const handleLiquidarPendencia = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!pendenciaSelecionada) return;
 
     setSalvandoLiquidacao(true);
+    setErroTela(null);
     try {
       const res = await fetch('/api/vasilhames/liquidar-pendencia-cliente', {
         method: 'POST',
@@ -155,31 +310,32 @@ export const EstoqueVasilhames: React.FC<Props> = ({
           usuarioResponsavel: usuarioLogado?.nome || 'Operador de Base',
         }),
       });
-
-      if (res.ok) {
-        const snapshot = {
-          clienteNome: pendenciaSelecionada.clienteNome,
-          telefone: pendenciaSelecionada.telefone,
-          tipoVasilhame: pendenciaSelecionada.tipoVasilhame,
-          quantidadeDevolvida: qtdLiquidar,
-          pendenteAnterior: Number(pendenciaSelecionada.quantidadePendente || 0),
-          pendenteAtual: Math.max(0, Number(pendenciaSelecionada.quantidadePendente || 0) - qtdLiquidar),
-          motivo: motivoLiquidar || 'Devolução física de casco na base / portaria',
-          operador: usuarioLogado?.nome || 'Operador de Base',
-        };
-        setModalLiquidarAberto(false);
-        setPendenciaSelecionada(null);
-        setMotivoLiquidar('');
-        onEstoqueAtualizado();
-        await carregarBalanco();
-        await carregarMovimentacoes();
-        await carregarPendencias();
-        if (imprimirReciboCasco) {
-          imprimirReciboDevolucaoCasco(snapshot);
-        }
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        throw new Error(data.error || data.erro || 'Não foi possível liquidar a pendência de casco.');
       }
-    } catch (err) {
-      console.error('Erro ao liquidar pendência:', err);
+
+      const snapshot = {
+        clienteNome: pendenciaSelecionada.clienteNome,
+        telefone: pendenciaSelecionada.telefone,
+        tipoVasilhame: pendenciaSelecionada.tipoVasilhame,
+        quantidadeDevolvida: qtdLiquidar,
+        pendenteAnterior: Number(pendenciaSelecionada.quantidadePendente || 0),
+        pendenteAtual: Math.max(0, Number(pendenciaSelecionada.quantidadePendente || 0) - qtdLiquidar),
+        motivo: motivoLiquidar || 'Devolução física de casco na base / portaria',
+        operador: usuarioLogado?.nome || 'Operador de Base',
+      };
+      setModalLiquidarAberto(false);
+      setPendenciaSelecionada(null);
+      setMotivoLiquidar('');
+      toast.sucesso(`Devolução de ${qtdLiquidar}x ${snapshot.tipoVasilhame} registrada!`);
+      onEstoqueAtualizado();
+      await Promise.all([carregarBalanco(), carregarMovimentacoes(), carregarPendencias()]);
+      if (imprimirReciboCasco) {
+        imprimirReciboDevolucaoCasco(snapshot, empresa);
+      }
+    } catch (err: any) {
+      reportarErro(err.message || 'Erro ao liquidar pendência.');
     } finally {
       setSalvandoLiquidacao(false);
     }
@@ -189,118 +345,182 @@ export const EstoqueVasilhames: React.FC<Props> = ({
     e.preventDefault();
     if (!formProdutoId) return;
 
-    setSalvandoAjuste(true);
-    try {
-      const res = await fetch('/api/estoque/ajustar', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          produtoId: formProdutoId,
-          tipoMovimentacao: formTipoMov,
-          quantidadeCheio: formQtdCheio,
-          quantidadeVazio: formQtdVazio,
-          motivo: formMotivo || 'Ajuste manual registrado no módulo de estoque',
-          usuarioResponsavel: usuarioLogado?.nome || 'Operador de Base',
-        }),
-      });
+    const prod = produtos.find((p) => p.id === formProdutoId);
+    if (!prod) return;
 
-      if (res.ok) {
-        setModalAjusteAberto(false);
-        setFormMotivo('');
-        onEstoqueAtualizado();
-        await carregarBalanco();
-        await carregarMovimentacoes();
+    const qtdCheio = Math.max(0, Number(formQtdCheio) || 0);
+    const qtdVazio = Math.max(0, Number(formQtdVazio) || 0);
+    if (qtdCheio === 0 && qtdVazio === 0) {
+      toast.aviso('Informe ao menos uma quantidade de cheios ou vazios.');
+      return;
+    }
+
+    setSalvandoAjuste(true);
+    setErroTela(null);
+    try {
+      if (formTipoMov === 'DEVOLUCAO_AVARIA' || formTipoMov === 'AJUSTE_MANUAL') {
+        const sinal = formTipoMov === 'DEVOLUCAO_AVARIA' || formOperacaoAjuste === 'SUBTRAIR' ? -1 : 1;
+        const deltaCheio = sinal * qtdCheio;
+        const deltaVazio = sinal * qtdVazio;
+
+        const res = await fetch('/api/estoque/ajustar', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            produtoId: formProdutoId,
+            tipoMovimentacao: formTipoMov,
+            operacao: sinal > 0 ? 'ENTRADA' : 'SAIDA',
+            direcao: sinal > 0 ? 'SOMAR' : 'SUBTRAIR',
+            deltaCheio,
+            deltaVazio,
+            quantidadeCheio: qtdCheio,
+            quantidadeVazio: qtdVazio,
+            motivo:
+              formMotivo.trim() ||
+              (formTipoMov === 'DEVOLUCAO_AVARIA'
+                ? 'Descarte / baixa por vasilhame avariado'
+                : `Ajuste manual (${sinal > 0 ? 'acréscimo' : 'redução'})`),
+            usuarioResponsavel: usuarioLogado?.nome || 'Operador de Base',
+          }),
+        });
+        const data = await res.json().catch(() => ({}));
+        if (!res.ok) {
+          throw new Error(data.error || data.erro || 'Falha ao salvar ajuste de estoque.');
+        }
+
+        // Garantia adicional se um endpoint antigo tiver aplicado sinal invertido em vazios/cheios:
+        // Se o produto retornado não refletir o delta esperado no modo descarte/subtração, corrigimos via PUT /estoque
+        const prodRet = data.produto as Produto | undefined;
+        const cheioEsperado = Math.max(0, prod.estoqueCheio + deltaCheio);
+        const vazioEsperado = Math.max(0, prod.estoqueVazio + deltaVazio);
+        if (prodRet && (prodRet.estoqueCheio !== cheioEsperado || prodRet.estoqueVazio !== vazioEsperado)) {
+          await fetch(`/api/produtos/${prod.id}/estoque`, {
+            method: 'PUT',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              estoqueCheio: cheioEsperado,
+              estoqueVazio: vazioEsperado,
+              motivo: formMotivo.trim() || `Correção de saldo (${formTipoMov})`,
+              usuarioResponsavel: usuarioLogado?.nome || 'Operador de Base',
+            }),
+          });
+        }
+      } else {
+        // ENTRADA normal de carga (entra cheios, opcionalmente devolve vazios)
+        const res = await fetch('/api/estoque/ajustar', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            produtoId: formProdutoId,
+            tipoMovimentacao: 'ENTRADA',
+            operacao: 'ENTRADA',
+            quantidadeCheio: qtdCheio,
+            quantidadeVazio: qtdVazio,
+            motivo: formMotivo.trim() || 'Entrada de carga de vasilhames',
+            usuarioResponsavel: usuarioLogado?.nome || 'Operador de Base',
+          }),
+        });
+        const data = await res.json().catch(() => ({}));
+        if (!res.ok) {
+          throw new Error(data.error || data.erro || 'Falha ao registrar entrada de carga.');
+        }
       }
-    } catch (err) {
-      console.error('Erro ao salvar ajuste de estoque:', err);
+
+      setModalAjusteAberto(false);
+      setFormMotivo('');
+      toast.sucesso('Movimentação de vasilhames registrada com sucesso!');
+      onEstoqueAtualizado();
+      await Promise.all([carregarBalanco(), carregarMovimentacoes()]);
+    } catch (err: any) {
+      reportarErro(err.message || 'Erro ao salvar ajuste de estoque.');
     } finally {
       setSalvandoAjuste(false);
     }
   };
 
-  const alterarEstoque = async (produto: Produto, campo: 'cheio' | 'vazio', delta: number) => {
-    setAjustandoId(produto.id);
+  const handleCriarComodato = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!comClienteId) {
+      toast.aviso('Selecione um cliente.');
+      return;
+    }
+    setSalvandoComodato(true);
+    setErroTela(null);
     try {
-      const novoCheio = campo === 'cheio' ? Math.max(0, produto.estoqueCheio + delta) : produto.estoqueCheio;
-      const novoVazio = campo === 'vazio' ? Math.max(0, produto.estoqueVazio + delta) : produto.estoqueVazio;
-
-      const res = await fetch(`/api/produtos/${produto.id}/estoque`, {
-        method: 'PUT',
+      const res = await fetch('/api/vasilhames/comodatos', {
+        method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
-          estoqueCheio: novoCheio,
-          estoqueVazio: novoVazio,
+          clienteId: comClienteId,
+          tipoRegistro: comTipoRegistro,
+          tipoVasilhame: comTipoVasilhame,
+          quantidadeContratada: Number(comQuantidade) || 1,
+          valorCaucaoOuPago: Number(comValor) || 0,
+          movimentarEstoqueBase: comTipoRegistro === 'COMODATO' ? comMovimentarBase : false,
+          observacoes: comObservacoes.trim() || undefined,
         }),
       });
-
-      if (res.ok) {
-        onEstoqueAtualizado();
-        await carregarBalanco();
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        throw new Error(data.error || 'Erro ao criar contrato de comodato / vale.');
       }
-    } catch (e) {
-      console.error(e);
+      setModalComodatoAberto(false);
+      setComObservacoes('');
+      setComValor(0);
+      toast.sucesso(
+        comTipoRegistro === 'COMODATO'
+          ? 'Termo de Comodato registrado!'
+          : 'Carteira Vale Pré-Pago criada!'
+      );
+      await carregarComodatos();
+      if (comMovimentarBase) {
+        onEstoqueAtualizado();
+        await Promise.all([carregarBalanco(), carregarMovimentacoes()]);
+      }
+    } catch (err: any) {
+      reportarErro(err.message || 'Falha ao salvar comodato.');
     } finally {
-      setAjustandoId(null);
+      setSalvandoComodato(false);
     }
   };
 
-  const handleToggleFavorito = async (prodId: string) => {
+  const handleBaixarSaldoComodato = async (reg: ComodatoVasilhame, qtd: number) => {
     try {
-      const res = await fetch(`/api/produtos/${prodId}/toggle-favorito`, {
+      const res = await fetch(`/api/vasilhames/comodatos/${reg.id}`, {
         method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ baixarQuantidade: qtd }),
       });
-      if (res.ok) {
-        onEstoqueAtualizado();
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        throw new Error(data.error || 'Não foi possível baixar saldo.');
       }
-    } catch (e) {
-      console.error(e);
+      toast.sucesso(`Baixa de ${qtd} unidade(s) registrada em ${reg.clienteNome}.`);
+      await carregarComodatos();
+    } catch (err: any) {
+      reportarErro(err.message || 'Erro ao baixar saldo.');
     }
   };
 
-  const produtosFiltrados = produtos.filter((p) => {
-    if (categoriaFiltro !== 'TODOS' && p.categoria !== categoriaFiltro) return false;
-    if (buscaEstoque.trim()) {
-      const q = buscaEstoque.toLowerCase().trim();
-      const matchNome = p.nome.toLowerCase().includes(q);
-      const matchCodigo = p.codigo.toLowerCase().includes(q);
-      const matchMarca = (p.marca || '').toLowerCase().includes(q);
-      const matchUnidade = (p.unidadeMedida || '').toLowerCase().includes(q);
-      return matchNome || matchCodigo || matchMarca || matchUnidade;
-    }
-    return true;
+  const comodatosFiltrados = comodatos.filter((c) => {
+    if (!buscaComodato.trim()) return true;
+    const q = buscaComodato.toLowerCase();
+    return (
+      c.clienteNome.toLowerCase().includes(q) ||
+      c.tipoVasilhame.toLowerCase().includes(q) ||
+      c.tipoRegistro.toLowerCase().includes(q)
+    );
   });
 
-  const tabsVasilhames: TabItem<'catalogo' | 'historico' | 'pendencias'>[] = [
-    { id: 'catalogo', label: 'Catálogo & Estoque Físico', icon: Package },
-    { id: 'historico', label: 'Livro-Razão & Movimentações', badge: movimentacoes.length, icon: History },
-    { id: 'pendencias', label: 'Vales-Casco & Pendências', badge: pendenciasClientes.length, icon: ClipboardList },
+  const tabsVasilhames: TabItem<'historico' | 'pendencias' | 'comodatos'>[] = [
+    { id: 'comodatos', label: 'Comodatos & Vales Pré-Pagos', badge: comodatos.filter((c) => c.status === 'ATIVO').length, icon: Ticket },
+    { id: 'pendencias', label: 'Vales-Casco (Rota)', badge: pendenciasClientes.length, icon: ClipboardList },
+    { id: 'historico', label: 'Livro-Razão', badge: movimentacoes.length, icon: History },
   ];
 
   return (
     <div className="space-y-4 animate-fade-in">
-      {/* Controles de Estoque e Vasilhames Montados na Barra Superior */}
       <TopBarActions>
-        {/* Barra de Busca de Estoque na TopBar */}
-        <div className="relative">
-          <Search className="w-3.5 h-3.5 absolute left-2.5 top-1/2 -translate-y-1/2 text-slate-400 pointer-events-none" />
-          <input
-            type="text"
-            value={buscaEstoque}
-            onChange={(e) => setBuscaEstoque(e.target.value)}
-            placeholder="Buscar produto, código..."
-            className="w-36 sm:w-52 pl-8 pr-7 py-1.5 text-xs rounded-xl bg-slate-800 border border-slate-700 focus:border-blue-500 text-white placeholder-slate-400 focus:outline-none transition-all shadow-inner"
-          />
-          {buscaEstoque && (
-            <button
-              onClick={() => setBuscaEstoque('')}
-              className="absolute right-2 top-1/2 -translate-y-1/2 text-slate-400 hover:text-white text-xs"
-            >
-              ×
-            </button>
-          )}
-        </div>
-
-        {/* Botão Nova Entrada / Ajuste */}
         <button
           onClick={() => setModalAjusteAberto(true)}
           className="flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-xs font-bold text-white transition-all shadow-xs active:scale-95 shrink-0"
@@ -309,11 +529,12 @@ export const EstoqueVasilhames: React.FC<Props> = ({
           <span>Ajuste / Entrada</span>
         </button>
 
-        {/* Botão Atualizar */}
         <button
           onClick={() => {
             carregarBalanco();
             carregarMovimentacoes();
+            carregarPendencias();
+            carregarComodatos();
           }}
           title="Recarregar dados do estoque"
           className="p-1.5 rounded-xl border border-slate-700 text-slate-300 hover:text-white hover:bg-slate-800 transition-colors shadow-2xs shrink-0"
@@ -322,9 +543,21 @@ export const EstoqueVasilhames: React.FC<Props> = ({
         </button>
       </TopBarActions>
 
-      {/* Overview Balance Cards (P13 & Água 20L) */}
+      {erroTela && (
+        <div className="p-3 bg-rose-50 border border-rose-200 text-rose-800 rounded-xl flex items-center justify-between text-xs">
+          <div className="flex items-center gap-2">
+            <AlertCircle className="w-4 h-4 text-rose-600 shrink-0" />
+            <span>{erroTela}</span>
+          </div>
+          <button onClick={() => setErroTela(null)} className="text-rose-500 hover:text-rose-800">
+            <X className="w-4 h-4" />
+          </button>
+        </div>
+      )}
+
+      {/* Overview Balance Cards (P13, Água 20L e P45) */}
       {balanco && (
-        <div className="grid grid-cols-1 md:grid-cols-2 gap-3.5">
+        <div className="grid grid-cols-1 md:grid-cols-3 gap-3.5">
           {/* Card P13 */}
           <div className="bg-[#eaecf0] p-3.5 rounded-xl border border-slate-200 shadow-xs space-y-2.5">
             <div className="flex items-center justify-between pb-2 border-b border-slate-100">
@@ -333,44 +566,37 @@ export const EstoqueVasilhames: React.FC<Props> = ({
                   <Flame className="w-4 h-4" />
                 </div>
                 <div>
-                  <h3 className="font-black text-slate-900 text-sm">{balanco.p13.tipo}</h3>
-                  <span className="text-[10px] text-slate-500">Patrimônio Ativo Total</span>
+                  <h3 className="font-black text-slate-900 text-xs">{balanco.p13.tipo}</h3>
+                  <span className="text-[10px] text-slate-500">Patrimônio Ativo</span>
                 </div>
               </div>
-              <span className="text-lg font-black text-amber-700 font-mono">
-                {balanco.p13.totalPatrimonio} un
-              </span>
+              <span className="text-base font-black text-amber-700 font-mono">{balanco.p13.totalPatrimonio} un</span>
             </div>
 
             <div className="grid grid-cols-2 sm:grid-cols-4 gap-1.5 text-xs">
               <div className="p-2 bg-slate-50 rounded-lg border border-slate-200/80 space-y-0.5">
                 <div className="flex items-center gap-1 text-emerald-700 font-bold text-[10px]">
-                  <Warehouse className="w-3 h-3" /> Cheios Base
+                  <Warehouse className="w-3 h-3" /> Cheios
                 </div>
-                <div className="text-base font-black text-slate-900 font-mono">{balanco.p13.baseCheios}</div>
+                <div className="text-sm font-black text-slate-900 font-mono">{balanco.p13.baseCheios}</div>
               </div>
-
               <div className="p-2 bg-slate-50 rounded-lg border border-slate-200/80 space-y-0.5">
                 <div className="flex items-center gap-1 text-amber-700 font-bold text-[10px]">
-                  <Layers className="w-3 h-3" /> Vazios Base
+                  <Layers className="w-3 h-3" /> Vazios
                 </div>
-                <div className="text-base font-black text-slate-900 font-mono">{balanco.p13.baseVazios}</div>
+                <div className="text-sm font-black text-slate-900 font-mono">{balanco.p13.baseVazios}</div>
               </div>
-
               <div className="p-2 bg-slate-50 rounded-lg border border-slate-200/80 space-y-0.5">
                 <div className="flex items-center gap-1 text-blue-700 font-bold text-[10px]">
-                  <Truck className="w-3 h-3" /> Em Trânsito
+                  <Truck className="w-3 h-3" /> Rota
                 </div>
-                <div className="text-base font-black text-slate-900 font-mono">
-                  {balanco.p13.emTransitoEntregadores}
-                </div>
+                <div className="text-sm font-black text-slate-900 font-mono">{balanco.p13.emTransitoEntregadores}</div>
               </div>
-
               <div className="p-2 bg-slate-50 rounded-lg border border-slate-200/80 space-y-0.5">
                 <div className="flex items-center gap-1 text-rose-700 font-bold text-[10px]">
-                  <Users className="w-3 h-3" /> C/ Clientes
+                  <Users className="w-3 h-3" /> Clientes
                 </div>
-                <div className="text-base font-black text-slate-900 font-mono">{balanco.p13.pendenteClientes}</div>
+                <div className="text-sm font-black text-slate-900 font-mono">{balanco.p13.pendenteClientes}</div>
               </div>
             </div>
           </div>
@@ -383,46 +609,80 @@ export const EstoqueVasilhames: React.FC<Props> = ({
                   <Droplet className="w-4 h-4" />
                 </div>
                 <div>
-                  <h3 className="font-black text-slate-900 text-sm">{balanco.p20l.tipo}</h3>
-                  <span className="text-[10px] text-slate-500">Patrimônio Ativo Total</span>
+                  <h3 className="font-black text-slate-900 text-xs">{balanco.p20l.tipo}</h3>
+                  <span className="text-[10px] text-slate-500">Patrimônio Ativo</span>
                 </div>
               </div>
-              <span className="text-lg font-black text-blue-700 font-mono">
-                {balanco.p20l.totalPatrimonio} un
-              </span>
+              <span className="text-base font-black text-blue-700 font-mono">{balanco.p20l.totalPatrimonio} un</span>
             </div>
 
             <div className="grid grid-cols-2 sm:grid-cols-4 gap-1.5 text-xs">
               <div className="p-2 bg-slate-50 rounded-lg border border-slate-200/80 space-y-0.5">
                 <div className="flex items-center gap-1 text-emerald-700 font-bold text-[10px]">
-                  <Warehouse className="w-3 h-3" /> Cheios Base
+                  <Warehouse className="w-3 h-3" /> Cheios
                 </div>
-                <div className="text-base font-black text-slate-900 font-mono">{balanco.p20l.baseCheios}</div>
+                <div className="text-sm font-black text-slate-900 font-mono">{balanco.p20l.baseCheios}</div>
               </div>
-
               <div className="p-2 bg-slate-50 rounded-lg border border-slate-200/80 space-y-0.5">
                 <div className="flex items-center gap-1 text-amber-700 font-bold text-[10px]">
-                  <Layers className="w-3 h-3" /> Vazios Base
+                  <Layers className="w-3 h-3" /> Vazios
                 </div>
-                <div className="text-base font-black text-slate-900 font-mono">{balanco.p20l.baseVazios}</div>
+                <div className="text-sm font-black text-slate-900 font-mono">{balanco.p20l.baseVazios}</div>
               </div>
-
               <div className="p-2 bg-slate-50 rounded-lg border border-slate-200/80 space-y-0.5">
                 <div className="flex items-center gap-1 text-blue-700 font-bold text-[10px]">
-                  <Truck className="w-3 h-3" /> Em Trânsito
+                  <Truck className="w-3 h-3" /> Rota
                 </div>
-                <div className="text-base font-black text-slate-900 font-mono">
-                  {balanco.p20l.emTransitoEntregadores}
-                </div>
+                <div className="text-sm font-black text-slate-900 font-mono">{balanco.p20l.emTransitoEntregadores}</div>
               </div>
-
               <div className="p-2 bg-slate-50 rounded-lg border border-slate-200/80 space-y-0.5">
                 <div className="flex items-center gap-1 text-rose-700 font-bold text-[10px]">
-                  <Users className="w-3 h-3" /> C/ Clientes
+                  <Users className="w-3 h-3" /> Clientes
                 </div>
-                <div className="text-base font-black text-slate-900 font-mono">
-                  {balanco.p20l.pendenteClientes}
+                <div className="text-sm font-black text-slate-900 font-mono">{balanco.p20l.pendenteClientes}</div>
+              </div>
+            </div>
+          </div>
+
+          {/* Card P45 */}
+          <div className="bg-[#eaecf0] p-3.5 rounded-xl border border-slate-200 shadow-xs space-y-2.5">
+            <div className="flex items-center justify-between pb-2 border-b border-slate-100">
+              <div className="flex items-center gap-2">
+                <div className="p-1.5 rounded-lg bg-orange-600 text-white shadow-xs">
+                  <Cylinder className="w-4 h-4" />
                 </div>
+                <div>
+                  <h3 className="font-black text-slate-900 text-xs">{resumoP45.tipo}</h3>
+                  <span className="text-[10px] text-slate-500">Patrimônio Industrial</span>
+                </div>
+              </div>
+              <span className="text-base font-black text-orange-700 font-mono">{resumoP45.totalPatrimonio} un</span>
+            </div>
+
+            <div className="grid grid-cols-2 sm:grid-cols-4 gap-1.5 text-xs">
+              <div className="p-2 bg-slate-50 rounded-lg border border-slate-200/80 space-y-0.5">
+                <div className="flex items-center gap-1 text-emerald-700 font-bold text-[10px]">
+                  <Warehouse className="w-3 h-3" /> Cheios
+                </div>
+                <div className="text-sm font-black text-slate-900 font-mono">{resumoP45.baseCheios}</div>
+              </div>
+              <div className="p-2 bg-slate-50 rounded-lg border border-slate-200/80 space-y-0.5">
+                <div className="flex items-center gap-1 text-amber-700 font-bold text-[10px]">
+                  <Layers className="w-3 h-3" /> Vazios
+                </div>
+                <div className="text-sm font-black text-slate-900 font-mono">{resumoP45.baseVazios}</div>
+              </div>
+              <div className="p-2 bg-slate-50 rounded-lg border border-slate-200/80 space-y-0.5">
+                <div className="flex items-center gap-1 text-blue-700 font-bold text-[10px]">
+                  <Truck className="w-3 h-3" /> Rota
+                </div>
+                <div className="text-sm font-black text-slate-900 font-mono">{resumoP45.emTransitoEntregadores}</div>
+              </div>
+              <div className="p-2 bg-slate-50 rounded-lg border border-slate-200/80 space-y-0.5">
+                <div className="flex items-center gap-1 text-rose-700 font-bold text-[10px]">
+                  <Users className="w-3 h-3" /> Clientes
+                </div>
+                <div className="text-sm font-black text-slate-900 font-mono">{resumoP45.pendenteClientes}</div>
               </div>
             </div>
           </div>
@@ -440,198 +700,172 @@ export const EstoqueVasilhames: React.FC<Props> = ({
         />
       </TopBarTabs>
 
-      {/* VIEW 1: Catálogo Geral de Produtos & Estoque */}
-      {subTab === 'catalogo' && (
-        <div className="bg-[#eaecf0] p-3.5 sm:p-4 rounded-xl border border-slate-200 shadow-xs space-y-3">
+      {/* VIEW 2: Comodatos & Vales Pré-Pagos */}
+      {subTab === 'comodatos' && (
+        <div className="bg-[#eaecf0] p-3.5 sm:p-4 rounded-xl border border-slate-200 shadow-xs space-y-4">
           <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2.5 pb-2 border-b border-slate-100">
             <div>
-              <h3 className="font-black text-slate-900 text-xs sm:text-sm">
-                Catálogo Geral de Produtos & Estoque
+              <h3 className="font-black text-slate-900 text-xs sm:text-sm flex items-center gap-2">
+                <Ticket className="w-4 h-4 text-indigo-600" />
+                <span>Contratos de Comodato & Carteiras de Vale-Gás / Água Pré-Pago</span>
               </h3>
               <p className="text-[11px] text-slate-500">
-                Gerencie estoque físico, itens mais utilizados no PDV e sincronização ERP.
+                Controle cascos emprestados sob contrato de comodato (com termo térmico 80mm) e saldos pré-pagos com baixa unitária.
               </p>
             </div>
-
-            {/* Categories Filters */}
-            <div className="flex items-center gap-1 bg-slate-100 p-0.5 rounded-lg text-xs overflow-x-auto">
+            <div className="flex items-center gap-2">
               <button
-                onClick={() => setCategoriaFiltro('TODOS')}
-                className={`px-2.5 py-1 rounded-md font-bold transition-all ${
-                  categoriaFiltro === 'TODOS' ? 'bg-[#eaecf0] text-slate-900 shadow-xs' : 'text-slate-600'
-                }`}
+                onClick={carregarComodatos}
+                className="px-3 py-1.5 rounded-xl border border-slate-200 bg-white text-xs font-bold text-slate-700 hover:bg-slate-50 flex items-center gap-1"
               >
-                Todos ({produtos.length})
+                <RefreshCw className={`w-3.5 h-3.5 ${carregandoComodatos ? 'animate-spin' : ''}`} />
+                <span>Atualizar</span>
               </button>
               <button
-                onClick={() => setCategoriaFiltro('GAS')}
-                className={`px-2.5 py-1 rounded-md font-bold transition-all ${
-                  categoriaFiltro === 'GAS' ? 'bg-[#eaecf0] text-amber-800 shadow-xs' : 'text-slate-600'
-                }`}
+                onClick={() => setModalComodatoAberto(true)}
+                className="px-3 py-1.5 rounded-xl bg-indigo-600 hover:bg-indigo-700 text-white text-xs font-bold flex items-center gap-1 shadow-xs"
               >
-                Gás
-              </button>
-              <button
-                onClick={() => setCategoriaFiltro('AGUA')}
-                className={`px-2.5 py-1 rounded-md font-bold transition-all ${
-                  categoriaFiltro === 'AGUA' ? 'bg-[#eaecf0] text-blue-800 shadow-xs' : 'text-slate-600'
-                }`}
-              >
-                Água
-              </button>
-              <button
-                onClick={() => setCategoriaFiltro('BEBIDAS')}
-                className={`px-2.5 py-1 rounded-md font-bold transition-all ${
-                  categoriaFiltro === 'BEBIDAS' ? 'bg-[#eaecf0] text-indigo-800 shadow-xs' : 'text-slate-600'
-                }`}
-              >
-                Bebidas
-              </button>
-              <button
-                onClick={() => setCategoriaFiltro('CONVENIENCIA')}
-                className={`px-2.5 py-1 rounded-md font-bold transition-all ${
-                  categoriaFiltro === 'CONVENIENCIA' ? 'bg-[#eaecf0] text-slate-900 shadow-xs' : 'text-slate-600'
-                }`}
-              >
-                Conveniência
+                <Plus className="w-3.5 h-3.5" />
+                <span>Novo Contrato / Vale</span>
               </button>
             </div>
           </div>
 
-          {/* Search Bar */}
           <div className="relative">
             <Search className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
             <input
               type="text"
-              value={buscaEstoque}
-              onChange={(e) => setBuscaEstoque(e.target.value)}
-              placeholder="Buscar por produto, marca, código ou medida..."
-              className="w-full pl-9 pr-8 py-2 rounded-lg border border-slate-200 bg-slate-50 focus:bg-[#eaecf0] focus:ring-2 focus:ring-blue-500 focus:outline-hidden text-xs text-slate-800 font-medium"
+              value={buscaComodato}
+              onChange={(e) => setBuscaComodato(e.target.value)}
+              placeholder="Buscar contrato por cliente, tipo de casco ou modalidade..."
+              className="w-full pl-9 pr-8 py-2 rounded-lg border border-slate-200 bg-white text-xs text-slate-800 font-medium"
             />
-            {buscaEstoque && (
-              <button
-                onClick={() => setBuscaEstoque('')}
-                className="absolute right-2.5 top-1/2 -translate-y-1/2 p-0.5 text-slate-400 hover:text-slate-600 rounded-full"
-              >
-                <X className="w-3.5 h-3.5" />
-              </button>
-            )}
           </div>
 
-          {/* Table */}
-          <div className="overflow-x-auto border border-slate-200 rounded-xl">
-            <table className="w-full text-left text-xs border-collapse">
-              <thead>
-                <tr className="border-b border-slate-200 bg-slate-50 text-slate-600 font-bold text-[11px]">
-                  <th className="py-2 px-3 text-center">Destaque PDV</th>
-                  <th className="py-2 px-3">Código / Produto</th>
-                  <th className="py-2 px-3">Marca</th>
-                  <th className="py-2 px-3">Unidade Medida</th>
-                  <th className="py-2 px-3">Tipo Casco</th>
-                  <th className="py-2 px-3 text-right">Preço Recarga</th>
-                  <th className="py-2 px-3 text-right">Preço Completo</th>
-                  <th className="py-2 px-3 text-center">Estoque Cheio (Base)</th>
-                  <th className="py-2 px-3 text-center">Estoque Vazio (Base)</th>
-                </tr>
-              </thead>
-              <tbody className="divide-y divide-slate-100 bg-[#eaecf0]">
-                {produtosFiltrados.map((prod) => (
-                  <tr key={prod.id} className="hover:bg-slate-50/60 transition-colors">
-                    <td className="py-1.5 px-3 text-center">
-                      <button
-                        onClick={() => handleToggleFavorito(prod.id)}
-                        className={`p-1 rounded-md transition-colors ${
-                          prod.maisUtilizado
-                            ? 'text-amber-500 bg-amber-50 hover:bg-amber-100'
-                            : 'text-slate-300 hover:text-amber-500 hover:bg-slate-50'
-                        }`}
-                        title={prod.maisUtilizado ? 'Mais Utilizado no PDV (Clique para desmarcar)' : 'Marcar como Mais Utilizado'}
-                      >
-                        <Star className={`w-3.5 h-3.5 ${prod.maisUtilizado ? 'fill-amber-400' : ''}`} />
-                      </button>
-                    </td>
-                    <td className="py-1.5 px-3">
-                      <div className="font-bold text-slate-900 text-xs">{prod.nome}</div>
-                      <div className="text-[10px] text-slate-400 font-mono">{prod.codigo}</div>
-                    </td>
-                    <td className="py-1.5 px-3">
-                      <span className="px-1.5 py-0.5 rounded bg-slate-100 border border-slate-200 font-semibold text-slate-700 text-[10px]">
-                        {prod.marca || 'Conveniência'}
-                      </span>
-                    </td>
-                    <td className="py-1.5 px-3">
-                      <span className="px-1.5 py-0.5 rounded bg-blue-50 text-blue-700 border border-blue-200 font-semibold text-[10px]">
-                        {prod.unidadeMedida || 'UN'}
-                      </span>
-                    </td>
-                    <td className="py-1.5 px-3">
-                      {prod.tipoVasilhame && prod.tipoVasilhame !== 'NENHUM' ? (
-                        <span className="px-1.5 py-0.5 rounded font-mono font-bold text-[10px] bg-amber-100 text-amber-800">
-                          {prod.tipoVasilhame}
-                        </span>
-                      ) : (
-                        <span className="text-slate-400">-</span>
-                      )}
-                    </td>
-                    <td className="py-1.5 px-3 text-right font-black font-mono text-blue-700 text-xs">
-                      {formatarMoeda(prod.precoRecarga)}
-                    </td>
-                    <td className="py-1.5 px-3 text-right font-black font-mono text-amber-700 text-xs">
-                      {prod.permiteVendaCasco ? formatarMoeda(prod.precoCompleto) : '--'}
-                    </td>
-                    {/* Estoque Cheio Counter */}
-                    <td className="py-1.5 px-3 text-center">
-                      <div className="inline-flex items-center gap-1 bg-emerald-50 border border-emerald-200 px-1.5 py-0.5 rounded-lg">
-                        <button
-                          onClick={() => alterarEstoque(prod, 'cheio', -1)}
-                          className="p-0.5 text-emerald-800 hover:bg-emerald-200 rounded"
-                        >
-                          <Minus className="w-3 h-3" />
-                        </button>
-                        <span className="font-black font-mono text-xs text-emerald-900 w-7 text-center">
-                          {prod.estoqueCheio}
-                        </span>
-                        <button
-                          onClick={() => alterarEstoque(prod, 'cheio', 1)}
-                          className="p-0.5 text-emerald-800 hover:bg-emerald-200 rounded"
-                        >
-                          <Plus className="w-3 h-3" />
-                        </button>
-                      </div>
-                    </td>
-                    {/* Estoque Vazio Counter */}
-                    <td className="py-1.5 px-3 text-center">
-                      {prod.tipoVasilhame !== 'NENHUM' ? (
-                        <div className="inline-flex items-center gap-1 bg-amber-50 border border-amber-200 px-1.5 py-0.5 rounded-lg">
-                          <button
-                            onClick={() => alterarEstoque(prod, 'vazio', -1)}
-                            className="p-0.5 text-amber-800 hover:bg-amber-200 rounded"
-                          >
-                            <Minus className="w-3 h-3" />
-                          </button>
-                          <span className="font-black font-mono text-xs text-amber-900 w-7 text-center">
-                            {prod.estoqueVazio}
-                          </span>
-                          <button
-                            onClick={() => alterarEstoque(prod, 'vazio', 1)}
-                            className="p-0.5 text-amber-800 hover:bg-amber-200 rounded"
-                          >
-                            <Plus className="w-3 h-3" />
-                          </button>
-                        </div>
-                      ) : (
-                        <span className="text-slate-400 text-[11px]">-</span>
-                      )}
-                    </td>
-                  </tr>
-                ))}
-              </tbody>
-            </table>
-          </div>
+          <DataTable
+            rows={comodatosFiltrados}
+            rowKey={(reg) => reg.id}
+            exportFilename="comodatos-e-vales"
+            emptyMessage="Nenhum contrato de comodato ou vale pré-pago encontrado."
+            columns={[
+              {
+                key: 'cliente',
+                label: 'Cliente',
+                getter: (reg) => reg.clienteNome,
+                tdClassName: 'font-bold text-slate-900 dark:text-slate-100 max-w-[180px] truncate',
+                render: (reg) => (
+                  <span title={`${reg.clienteNome} • ${formatarDataHora(reg.criadoEm)}`}>
+                    {reg.clienteNome}
+                  </span>
+                ),
+              },
+              {
+                key: 'modalidade',
+                label: 'Modalidade',
+                getter: (reg) => (reg.tipoRegistro === 'COMODATO' ? 'Comodato' : 'Vale Pré-Pago'),
+                render: (reg) => (
+                  <span
+                    className={`px-2 py-0.5 rounded-full text-[10px] font-bold border ${
+                      reg.tipoRegistro === 'COMODATO'
+                        ? 'bg-indigo-50 dark:bg-indigo-950/60 text-indigo-800 dark:text-indigo-300 border-indigo-200 dark:border-indigo-800'
+                        : 'bg-emerald-50 dark:bg-emerald-950/60 text-emerald-800 dark:text-emerald-300 border-emerald-200 dark:border-emerald-800'
+                    }`}
+                  >
+                    {reg.tipoRegistro === 'COMODATO' ? 'Comodato' : 'Vale Pré-Pago'}
+                  </span>
+                ),
+              },
+              {
+                key: 'casco',
+                label: 'Casco',
+                getter: (reg) => reg.tipoVasilhame,
+                tdClassName: 'font-mono font-bold text-slate-800 dark:text-slate-200',
+                render: (reg) => reg.tipoVasilhame,
+              },
+              {
+                key: 'saldo',
+                label: 'Saldo / Contratado',
+                type: 'number',
+                align: 'center',
+                getter: (reg) => reg.quantidadeSaldo,
+                tdClassName: 'font-mono',
+                render: (reg) => (
+                  <>
+                    <strong className="text-indigo-700 dark:text-indigo-400">{reg.quantidadeSaldo}</strong> / {reg.quantidadeContratada} un
+                  </>
+                ),
+              },
+              {
+                key: 'valor',
+                label: 'Caução / Valor',
+                type: 'currency',
+                align: 'right',
+                getter: (reg) => Number(reg.valorCaucaoOuPago || 0),
+                tdClassName: 'font-mono font-bold text-slate-800 dark:text-slate-200 whitespace-nowrap',
+                render: (reg) => formatarMoeda(reg.valorCaucaoOuPago || 0),
+              },
+              {
+                key: 'status',
+                label: 'Status',
+                align: 'center',
+                getter: (reg) => reg.status,
+                render: (reg) => (
+                  <span
+                    className={`px-2 py-0.5 rounded-full text-[10px] font-bold ${
+                      reg.status === 'ATIVO'
+                        ? 'bg-emerald-100 text-emerald-800 dark:bg-emerald-950/60 dark:text-emerald-300'
+                        : 'bg-slate-200 text-slate-600 dark:bg-slate-800 dark:text-slate-400'
+                    }`}
+                  >
+                    {reg.status}
+                  </span>
+                ),
+              },
+              {
+                key: 'acoes',
+                label: 'Ações',
+                align: 'right',
+                filterable: false,
+                exportable: false,
+                render: (reg) => {
+                  const cliObj = clientesLista.find((c) => c.id === reg.clienteId);
+                  const podeBaixar = reg.status === 'ATIVO' && reg.quantidadeSaldo > 0;
+                  return (
+                    <RowActionMenu
+                      primary={
+                        podeBaixar
+                          ? {
+                              label: reg.tipoRegistro === 'VALE_GAS_PRE_PAGO' ? '-1 Consumir' : '-1 Devolver',
+                              onClick: () => handleBaixarSaldoComodato(reg, 1),
+                              className:
+                                'px-2 py-0.5 rounded-md bg-emerald-600 hover:bg-emerald-700 text-white font-bold text-[10px] cursor-pointer',
+                            }
+                          : undefined
+                      }
+                      items={[
+                        {
+                          label: 'Imprimir Termo 80mm',
+                          icon: <Printer className="w-3.5 h-3.5" />,
+                          onClick: () =>
+                            imprimirTermoComodatoTermico(
+                              reg,
+                              cliObj,
+                              empresa?.nomeFantasia,
+                              empresa?.telefone,
+                              () => toast.aviso('Pop-up bloqueado pelo navegador. Libere pop-ups para imprimir.')
+                            ),
+                        },
+                      ]}
+                    />
+                  );
+                },
+              },
+            ] as DataTableColumn<ComodatoVasilhame>[]}
+          />
         </div>
       )}
 
-      {/* VIEW 2: Livro-Razão & Histórico de Movimentações */}
+      {/* VIEW 3: Livro-Razão & Histórico de Movimentações */}
       {subTab === 'historico' && (
         <div className="bg-[#eaecf0] p-3.5 sm:p-4 rounded-xl border border-slate-200 shadow-xs space-y-3">
           <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2.5 pb-2 border-b border-slate-100">
@@ -640,12 +874,11 @@ export const EstoqueVasilhames: React.FC<Props> = ({
                 Histórico & Livro-Razão de Movimentações
               </h3>
               <p className="text-[11px] text-slate-500">
-                Auditoria contínua de entradas de fornecedores, saídas por vendas, retorno de rotas e ajustes.
+                Auditoria contínua de entradas, saídas, retorno de rotas, descartes de avaria e inventários.
               </p>
             </div>
 
-            {/* Filter by Type */}
-            <div className="flex items-center gap-1 bg-slate-100 p-0.5 rounded-lg text-xs">
+            <div className="flex items-center gap-1 bg-slate-100 p-0.5 rounded-lg text-xs overflow-x-auto">
               {['TODOS', 'ENTRADA', 'SAIDA_VENDA', 'AJUSTE_MANUAL', 'DEVOLUCAO_AVARIA'].map((tipo) => (
                 <button
                   key={tipo}
@@ -660,87 +893,127 @@ export const EstoqueVasilhames: React.FC<Props> = ({
             </div>
           </div>
 
-          <div className="overflow-x-auto border border-slate-200 rounded-xl">
-            <table className="w-full text-left text-xs border-collapse">
-              <thead>
-                <tr className="border-b border-slate-200 bg-slate-50 text-slate-600 font-bold text-[11px]">
-                  <th className="py-2 px-3">Data / Hora</th>
-                  <th className="py-2 px-3">Tipo Movimentação</th>
-                  <th className="py-2 px-3">Produto</th>
-                  <th className="py-2 px-3 text-center">Cheios (Qtd / Saldo)</th>
-                  <th className="py-2 px-3 text-center">Vazios (Qtd / Saldo)</th>
-                  <th className="py-2 px-3">Responsável / Motivo</th>
-                </tr>
-              </thead>
-              <tbody className="divide-y divide-slate-100 bg-[#eaecf0]">
-                {movimentacoes
-                  .filter((m) => filtroTipoMov === 'TODOS' || m.tipoMovimentacao === filtroTipoMov)
-                  .map((mov) => {
-                    const isEntrada = mov.tipoMovimentacao === 'ENTRADA' || mov.tipoMovimentacao === 'CANCELAMENTO_ESTORNO';
-                    return (
-                      <tr key={mov.id} className="hover:bg-slate-50/60 transition-colors">
-                        <td className="py-1.5 px-3 font-mono text-[11px] text-slate-600">
-                          {formatarDataHora(mov.timestamp)}
-                        </td>
-                        <td className="py-1.5 px-3">
-                          <span
-                            className={`px-2 py-0.5 rounded-full font-bold text-[10px] ${
-                              mov.tipoMovimentacao === 'ENTRADA'
-                                ? 'bg-emerald-100 text-emerald-800'
-                                : mov.tipoMovimentacao === 'SAIDA_VENDA'
-                                ? 'bg-blue-100 text-blue-800'
-                                : mov.tipoMovimentacao === 'DEVOLUCAO_AVARIA'
-                                ? 'bg-rose-100 text-rose-800'
-                                : 'bg-amber-100 text-amber-800'
-                            }`}
-                          >
-                            {mov.tipoMovimentacao.replace('_', ' ')}
-                          </span>
-                        </td>
-                        <td className="py-1.5 px-3">
-                          <div className="font-bold text-slate-900">{mov.produtoNome}</div>
-                          {mov.tipoVasilhame && (
-                            <span className="text-[10px] text-slate-400 font-mono">Casco: {mov.tipoVasilhame}</span>
-                          )}
-                        </td>
-                        <td className="py-1.5 px-3 text-center font-mono">
-                          <span
-                            className={`font-black ${
-                              isEntrada ? 'text-emerald-700' : 'text-slate-800'
-                            }`}
-                          >
-                            {mov.quantidadeCheio > 0 ? (isEntrada ? `+${mov.quantidadeCheio}` : `-${mov.quantidadeCheio}`) : '0'}
-                          </span>
-                          <span className="text-[10px] text-slate-400 block">
-                            (Saldo: {mov.estoqueCheioAtual})
-                          </span>
-                        </td>
-                        <td className="py-1.5 px-3 text-center font-mono">
-                          <span className="font-black text-amber-700">
-                            {mov.quantidadeVazio > 0 ? `${mov.quantidadeVazio}` : '0'}
-                          </span>
-                          <span className="text-[10px] text-slate-400 block">
-                            (Saldo: {mov.estoqueVazioAtual})
-                          </span>
-                        </td>
-                        <td className="py-1.5 px-3">
-                          <div className="font-semibold text-slate-800 text-xs">
-                            {mov.usuarioResponsavel || mov.entregadorNome || 'Sistema'}
-                          </div>
-                          <div className="text-[10px] text-slate-500 italic">
-                            {mov.motivo || (mov.pedidoCodigo ? `Ref. Pedido #${mov.pedidoCodigo}` : '-')}
-                          </div>
-                        </td>
-                      </tr>
-                    );
-                  })}
-              </tbody>
-            </table>
-          </div>
+          <DataTable
+            rows={movimentacoes.filter((m) => filtroTipoMov === 'TODOS' || m.tipoMovimentacao === filtroTipoMov)}
+            rowKey={(mov) => mov.id}
+            exportFilename="livro-razao-vasilhames"
+            emptyMessage="Nenhuma movimentação registrada."
+            columns={[
+              {
+                key: 'data',
+                label: 'Data / Hora',
+                type: 'date',
+                getter: (mov) => mov.timestamp,
+                tdClassName: 'font-mono text-[11px] text-slate-600 dark:text-slate-300 whitespace-nowrap',
+                render: (mov) => formatarDataHora(mov.timestamp),
+              },
+              {
+                key: 'tipo',
+                label: 'Tipo Movimentação',
+                getter: (mov) => mov.tipoMovimentacao.replace('_', ' '),
+                render: (mov) => (
+                  <span
+                    className={`px-2 py-0.5 rounded-full font-bold text-[10px] ${
+                      mov.tipoMovimentacao === 'ENTRADA'
+                        ? 'bg-emerald-100 text-emerald-800 dark:bg-emerald-950/60 dark:text-emerald-300'
+                        : mov.tipoMovimentacao === 'SAIDA_VENDA'
+                        ? 'bg-blue-100 text-blue-800 dark:bg-blue-950/60 dark:text-blue-300'
+                        : mov.tipoMovimentacao === 'DEVOLUCAO_AVARIA'
+                        ? 'bg-rose-100 text-rose-800 dark:bg-rose-950/60 dark:text-rose-300'
+                        : 'bg-amber-100 text-amber-800 dark:bg-amber-950/60 dark:text-amber-300'
+                    }`}
+                  >
+                    {mov.tipoMovimentacao.replace('_', ' ')}
+                  </span>
+                ),
+              },
+              {
+                key: 'produto',
+                label: 'Produto',
+                getter: (mov) => nomeItemComCodigo(mov, produtos),
+                tdClassName: 'font-bold text-slate-900 dark:text-slate-100 max-w-[180px] truncate',
+                render: (mov) => (
+                  <span title={mov.tipoVasilhame ? `Casco: ${mov.tipoVasilhame}` : undefined}>
+                    {nomeItemComCodigo(mov, produtos)}
+                  </span>
+                ),
+              },
+              {
+                key: 'cheios',
+                label: 'Cheios (Delta / Saldo)',
+                type: 'number',
+                align: 'center',
+                getter: (mov) =>
+                  typeof mov.estoqueCheioAtual === 'number' && typeof mov.estoqueCheioAnterior === 'number'
+                    ? mov.estoqueCheioAtual - mov.estoqueCheioAnterior
+                    : mov.tipoMovimentacao === 'ENTRADA' || mov.tipoMovimentacao === 'CANCELAMENTO_ESTORNO'
+                    ? mov.quantidadeCheio
+                    : -mov.quantidadeCheio,
+                tdClassName: 'font-mono',
+                render: (mov) => {
+                  const deltaCheio =
+                    typeof mov.estoqueCheioAtual === 'number' && typeof mov.estoqueCheioAnterior === 'number'
+                      ? mov.estoqueCheioAtual - mov.estoqueCheioAnterior
+                      : mov.tipoMovimentacao === 'ENTRADA' || mov.tipoMovimentacao === 'CANCELAMENTO_ESTORNO'
+                      ? mov.quantidadeCheio
+                      : -mov.quantidadeCheio;
+                  return (
+                    <span className="inline-flex items-center gap-1">
+                      <span className={`font-black ${deltaCheio > 0 ? 'text-emerald-700 dark:text-emerald-400' : deltaCheio < 0 ? 'text-rose-700 dark:text-rose-400' : 'text-slate-500'}`}>
+                        {deltaCheio > 0 ? `+${deltaCheio}` : deltaCheio}
+                      </span>
+                      <span className="text-[10px] text-slate-400">({mov.estoqueCheioAtual})</span>
+                    </span>
+                  );
+                },
+              },
+              {
+                key: 'vazios',
+                label: 'Vazios (Delta / Saldo)',
+                type: 'number',
+                align: 'center',
+                getter: (mov) =>
+                  typeof mov.estoqueVazioAtual === 'number' && typeof mov.estoqueVazioAnterior === 'number'
+                    ? mov.estoqueVazioAtual - mov.estoqueVazioAnterior
+                    : mov.quantidadeVazio,
+                tdClassName: 'font-mono',
+                render: (mov) => {
+                  const deltaVazio =
+                    typeof mov.estoqueVazioAtual === 'number' && typeof mov.estoqueVazioAnterior === 'number'
+                      ? mov.estoqueVazioAtual - mov.estoqueVazioAnterior
+                      : mov.quantidadeVazio;
+                  return (
+                    <span className="inline-flex items-center gap-1">
+                      <span className={`font-black ${deltaVazio > 0 ? 'text-amber-700 dark:text-amber-400' : deltaVazio < 0 ? 'text-rose-700 dark:text-rose-400' : 'text-slate-500'}`}>
+                        {deltaVazio > 0 ? `+${deltaVazio}` : deltaVazio}
+                      </span>
+                      <span className="text-[10px] text-slate-400">({mov.estoqueVazioAtual})</span>
+                    </span>
+                  );
+                },
+              },
+              {
+                key: 'responsavel',
+                label: 'Responsável / Motivo',
+                getter: (mov) => mov.usuarioResponsavel || mov.entregadorNome || 'Sistema',
+                tdClassName: 'max-w-[200px] truncate',
+                render: (mov) => {
+                  const resp = mov.usuarioResponsavel || mov.entregadorNome || 'Sistema';
+                  const mot = mov.motivo || (mov.pedidoCodigo ? `Ref. #${mov.pedidoCodigo}` : '');
+                  return (
+                    <span title={mot ? `${resp} — ${mot}` : resp} className="text-xs">
+                      <strong className="text-slate-800 dark:text-slate-200">{resp}</strong>
+                      {mot && <span className="text-slate-500 dark:text-slate-400 italic"> • {mot}</span>}
+                    </span>
+                  );
+                },
+              },
+            ] as DataTableColumn<MovimentacaoEstoque>[]}
+          />
         </div>
       )}
 
-      {/* VIEW 3: Vales-Casco & Vasilhames Pendentes com Clientes */}
+      {/* VIEW 4: Vales-Casco & Vasilhames Pendentes com Clientes */}
       {subTab === 'pendencias' && (
         <div className="bg-[#eaecf0] p-3.5 sm:p-4 rounded-xl border border-slate-200 shadow-xs space-y-4">
           <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2.5 pb-2 border-b border-slate-100">
@@ -748,54 +1021,49 @@ export const EstoqueVasilhames: React.FC<Props> = ({
               <div className="flex items-center gap-2">
                 <Users className="w-4 h-4 text-rose-600" />
                 <h3 className="font-black text-slate-900 text-xs sm:text-sm">
-                  Vales-Casco & Vasilhames Retornáveis em Poder de Clientes
+                  Vales-Casco & Vasilhames Pendentes em Rota
                 </h3>
               </div>
               <p className="text-[11px] text-slate-500">
-                Acompanhe clientes que não entregaram o vasilhame na baixa da entrega (vale-casco / débito em ficha) e liquide quando devolverem na base.
+                Acompanhe clientes que não devolveram o casco na baixa da entrega e liquide quando devolverem na base.
               </p>
             </div>
-
-            <div className="flex items-center gap-2">
-              <button
-                onClick={carregarPendencias}
-                className="flex items-center gap-1.5 px-3 py-1.5 rounded-xl border border-slate-200 text-xs font-bold text-slate-700 hover:bg-slate-50 transition-colors shadow-2xs"
-              >
-                <RefreshCw className={`w-3.5 h-3.5 ${carregandoPendencias ? 'animate-spin' : ''}`} />
-                <span>Atualizar Ficha</span>
-              </button>
-            </div>
+            <button
+              onClick={carregarPendencias}
+              className="flex items-center gap-1.5 px-3 py-1.5 rounded-xl border border-slate-200 text-xs font-bold text-slate-700 hover:bg-slate-50 transition-colors shadow-2xs"
+            >
+              <RefreshCw className={`w-3.5 h-3.5 ${carregandoPendencias ? 'animate-spin' : ''}`} />
+              <span>Atualizar Ficha</span>
+            </button>
           </div>
 
-          {/* KPI Summary Cards */}
           <div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5">
             <div className="p-3 bg-rose-50/70 rounded-xl border border-rose-200/60">
-              <span className="text-[10px] font-bold text-rose-800 uppercase tracking-wide block">Clientes c/ Casco</span>
+              <span className="text-[10px] font-bold text-rose-800 uppercase tracking-wide block">Clientes c/ Pendência</span>
               <span className="text-xl font-black text-rose-900 font-mono">
-                {new Set(pendenciasClientes.map(p => p.clienteId)).size}
+                {new Set(pendenciasClientes.map((p) => p.clienteId)).size}
               </span>
             </div>
             <div className="p-3 bg-amber-50/70 rounded-xl border border-amber-200/60">
-              <span className="text-[10px] font-bold text-amber-800 uppercase tracking-wide block">Botijões P13 Pendentes</span>
+              <span className="text-[10px] font-bold text-amber-800 uppercase tracking-wide block">P13 Pendentes</span>
               <span className="text-xl font-black text-amber-900 font-mono">
-                {pendenciasClientes.filter(p => p.tipoVasilhame === 'P13').reduce((acc, curr) => acc + (curr.quantidadePendente || 0), 0)}
+                {pendenciasClientes.filter((p) => p.tipoVasilhame === 'P13').reduce((acc, curr) => acc + (curr.quantidadePendente || 0), 0)}
               </span>
             </div>
             <div className="p-3 bg-blue-50/70 rounded-xl border border-blue-200/60">
-              <span className="text-[10px] font-bold text-blue-800 uppercase tracking-wide block">Galões 20L Pendentes</span>
+              <span className="text-[10px] font-bold text-blue-800 uppercase tracking-wide block">20L Pendentes</span>
               <span className="text-xl font-black text-blue-900 font-mono">
-                {pendenciasClientes.filter(p => p.tipoVasilhame === 'P20L').reduce((acc, curr) => acc + (curr.quantidadePendente || 0), 0)}
+                {pendenciasClientes.filter((p) => p.tipoVasilhame === 'P20L').reduce((acc, curr) => acc + (curr.quantidadePendente || 0), 0)}
               </span>
             </div>
-            <div className="p-3 bg-slate-100/70 rounded-xl border border-slate-200/60">
-              <span className="text-[10px] font-bold text-slate-700 uppercase tracking-wide block">Total de Cascos</span>
-              <span className="text-xl font-black text-slate-800 font-mono">
-                {pendenciasClientes.reduce((acc, curr) => acc + (curr.quantidadePendente || 0), 0)}
+            <div className="p-3 bg-orange-50/70 rounded-xl border border-orange-200/60">
+              <span className="text-[10px] font-bold text-orange-800 uppercase tracking-wide block">P45 Pendentes</span>
+              <span className="text-xl font-black text-orange-900 font-mono">
+                {pendenciasClientes.filter((p) => p.tipoVasilhame === 'P45').reduce((acc, curr) => acc + (curr.quantidadePendente || 0), 0)}
               </span>
             </div>
           </div>
 
-          {/* Search bar */}
           <div className="relative">
             <Search className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
             <input
@@ -805,123 +1073,247 @@ export const EstoqueVasilhames: React.FC<Props> = ({
               placeholder="Buscar cliente por nome, telefone ou tipo de vasilhame..."
               className="w-full pl-9 pr-8 py-2 rounded-lg border border-slate-200 bg-slate-50 focus:bg-[#eaecf0] focus:ring-2 focus:ring-rose-500 focus:outline-hidden text-xs text-slate-800 font-medium"
             />
-            {buscaPendencia && (
-              <button
-                onClick={() => setBuscaPendencia('')}
-                className="absolute right-2.5 top-1/2 -translate-y-1/2 text-slate-400 hover:text-slate-600"
-              >
-                <X className="w-4 h-4" />
-              </button>
-            )}
           </div>
 
-          {/* Table / List */}
-          {pendenciasClientes.length === 0 ? (
-            <div className="p-8 text-center bg-slate-50 rounded-xl border border-slate-200/60 space-y-2">
-              <ShieldCheck className="w-8 h-8 text-emerald-500 mx-auto" />
-              <div className="font-bold text-slate-800 text-sm">Nenhum vale-casco pendente com clientes</div>
-              <p className="text-xs text-slate-500 max-w-sm mx-auto">
-                Todos os pedidos entregues tiveram seus cascos recolhidos em 100% ou não possuem vasilhames retornáveis pendentes no momento.
-              </p>
+          <DataTable
+            rows={pendenciasClientes.filter((p) => {
+              if (!buscaPendencia.trim()) return true;
+              const q = buscaPendencia.toLowerCase().trim();
+              return (
+                p.clienteNome.toLowerCase().includes(q) ||
+                (p.telefone || '').includes(q) ||
+                p.tipoVasilhame.toLowerCase().includes(q)
+              );
+            })}
+            rowKey={(pend, idx) => `${pend.clienteId}-${pend.tipoVasilhame}-${idx}`}
+            exportFilename="vales-casco-pendentes"
+            emptyMessage="Nenhum vale-casco pendente com clientes."
+            columns={[
+              {
+                key: 'cliente',
+                label: 'Cliente',
+                getter: (pend) => pend.clienteNome,
+                tdClassName: 'font-bold text-slate-900 dark:text-slate-100 text-xs max-w-[180px] truncate',
+                render: (pend) => (
+                  <span title={pend.telefone ? `${pend.clienteNome} • ${pend.telefone}` : pend.clienteNome}>
+                    {pend.clienteNome}
+                  </span>
+                ),
+              },
+              {
+                key: 'casco',
+                label: 'Tipo de Casco',
+                getter: (pend) => pend.tipoVasilhame,
+                render: (pend) => (
+                  <span className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full font-black text-[11px] bg-amber-100 text-amber-900 border border-amber-300">
+                    {pend.tipoVasilhame}
+                  </span>
+                ),
+              },
+              {
+                key: 'quantidade',
+                label: 'Qtd. Pendente',
+                type: 'number',
+                align: 'center',
+                getter: (pend) => Number(pend.quantidadePendente) || 0,
+                render: (pend) => (
+                  <span className="inline-flex items-center justify-center min-w-7 px-2 py-0.5 rounded-md font-mono font-black text-xs bg-rose-100 text-rose-800 border border-rose-300">
+                    {pend.quantidadePendente} un
+                  </span>
+                ),
+              },
+              {
+                key: 'pedidos',
+                label: 'Pedidos / Origem',
+                getter: (pend) => (pend.pedidosAfetados?.length > 0 ? pend.pedidosAfetados.join(', ') : 'Histórico PDV'),
+                render: (pend) => (
+                  <div className="flex flex-wrap gap-1 max-w-xs">
+                    {pend.pedidosAfetados?.length > 0 ? (
+                      pend.pedidosAfetados.map((num: string, pIdx: number) => (
+                        <span key={pIdx} className="px-1.5 py-0.5 rounded bg-slate-100 dark:bg-slate-800 text-slate-700 dark:text-slate-300 font-mono text-[10px] font-semibold">
+                          #{num}
+                        </span>
+                      ))
+                    ) : (
+                      <span className="text-slate-400 text-[10px]">Histórico PDV</span>
+                    )}
+                  </div>
+                ),
+              },
+              {
+                key: 'ocorrencia',
+                label: 'Última Ocorrência',
+                type: 'date',
+                getter: (pend) => pend.dataUltimaOcorrencia || '',
+                tdClassName: 'text-slate-500 dark:text-slate-400 font-mono text-[10px] whitespace-nowrap',
+                render: (pend) => (pend.dataUltimaOcorrencia ? formatarDataHora(pend.dataUltimaOcorrencia) : '-'),
+              },
+              {
+                key: 'acao',
+                label: 'Ação',
+                align: 'right',
+                filterable: false,
+                exportable: false,
+                render: (pend) => (
+                  <button
+                    onClick={() => {
+                      setPendenciaSelecionada(pend);
+                      setQtdLiquidar(pend.quantidadePendente || 1);
+                      setMotivoLiquidar(`Devolução de vale-casco na base - Cliente: ${pend.clienteNome}`);
+                      setModalLiquidarAberto(true);
+                    }}
+                    className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white font-bold text-[11px] shadow-xs transition-colors cursor-pointer"
+                  >
+                    <CheckCircle2 className="w-3 h-3" />
+                    <span>Receber na Base</span>
+                  </button>
+                ),
+              },
+            ] as DataTableColumn<any>[]}
+          />
+        </div>
+      )}
+
+      {/* Modal Novo Comodato / Vale Pré-Pago */}
+      {modalComodatoAberto && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-900/60 backdrop-blur-xs animate-fade-in">
+          <div className="bg-white rounded-2xl max-w-md w-full p-5 shadow-2xl border border-slate-200 space-y-4 text-xs">
+            <div className="flex items-center justify-between pb-2 border-b border-slate-100">
+              <div className="flex items-center gap-2 text-indigo-800 font-black text-sm">
+                <Ticket className="w-4 h-4 text-indigo-600" />
+                <span>Novo Comodato ou Vale-Gás Pré-Pago</span>
+              </div>
+              <button onClick={() => setModalComodatoAberto(false)} className="p-1 text-slate-400 hover:text-slate-600">
+                <X className="w-4 h-4" />
+              </button>
             </div>
-          ) : (
-            <div className="overflow-x-auto border border-slate-200 rounded-xl">
-              <table className="w-full text-left text-xs border-collapse">
-                <thead>
-                  <tr className="border-b border-slate-200 bg-slate-50 text-slate-600 font-bold text-[11px]">
-                    <th className="py-2 px-3">Cliente</th>
-                    <th className="py-2 px-3">Tipo de Casco</th>
-                    <th className="py-2 px-3 text-center">Qtd. Pendente</th>
-                    <th className="py-2 px-3">Pedidos / Origem</th>
-                    <th className="py-2 px-3">Última Ocorrência</th>
-                    <th className="py-2 px-3 text-right">Ação</th>
-                  </tr>
-                </thead>
-                <tbody className="divide-y divide-slate-100 bg-[#eaecf0]">
-                  {pendenciasClientes
-                    .filter((p) => {
-                      if (!buscaPendencia.trim()) return true;
-                      const q = buscaPendencia.toLowerCase().trim();
-                      return (
-                        p.clienteNome.toLowerCase().includes(q) ||
-                        (p.telefone || '').includes(q) ||
-                        p.tipoVasilhame.toLowerCase().includes(q)
-                      );
-                    })
-                    .map((pend, idx) => (
-                      <tr key={`${pend.clienteId}-${pend.tipoVasilhame}-${idx}`} className="hover:bg-slate-50/70 transition-colors">
-                        <td className="py-1.5 px-3">
-                          <div className="font-bold text-slate-900 text-xs">{pend.clienteNome}</div>
-                          {pend.telefone && (
-                            <div className="text-[10px] text-slate-500 font-mono">{pend.telefone}</div>
-                          )}
-                          {pend.endereco && (
-                            <div className="text-[10px] text-slate-400 truncate max-w-xs">{pend.endereco}</div>
-                          )}
-                        </td>
-                        <td className="py-1.5 px-3">
-                          <span
-                            className={`inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full font-black text-[11px] ${
-                              pend.tipoVasilhame === 'P13'
-                                ? 'bg-amber-100 text-amber-900 border border-amber-300'
-                                : pend.tipoVasilhame === 'P20L'
-                                ? 'bg-blue-100 text-blue-900 border border-blue-300'
-                                : 'bg-slate-100 text-slate-800 border border-slate-300'
-                            }`}
-                          >
-                            {pend.tipoVasilhame === 'P13' ? (
-                              <Flame className="w-3 h-3 text-amber-600" />
-                            ) : (
-                              <Droplet className="w-3 h-3 text-blue-600" />
-                            )}
-                            {pend.tipoVasilhame === 'P13'
-                              ? 'Botijão P13'
-                              : pend.tipoVasilhame === 'P20L'
-                              ? 'Galão Água 20L'
-                              : `Vasilhame ${pend.tipoVasilhame}`}
-                          </span>
-                        </td>
-                        <td className="py-1.5 px-3 text-center">
-                          <span className="inline-flex items-center justify-center min-w-7 px-2 py-0.5 rounded-md font-mono font-black text-xs bg-rose-100 text-rose-800 border border-rose-300">
-                            {pend.quantidadePendente} un
-                          </span>
-                        </td>
-                        <td className="py-1.5 px-3">
-                          <div className="flex flex-wrap gap-1 max-w-xs">
-                            {pend.pedidosAfetados && pend.pedidosAfetados.length > 0 ? (
-                              pend.pedidosAfetados.map((num: string, pIdx: number) => (
-                                <span key={pIdx} className="px-1.5 py-0.5 rounded bg-slate-100 text-slate-700 font-mono text-[10px] font-semibold">
-                                  #{num}
-                                </span>
-                              ))
-                            ) : (
-                              <span className="text-slate-400 text-[10px]">Histórico PDV</span>
-                            )}
-                          </div>
-                        </td>
-                        <td className="py-1.5 px-3 text-slate-500 font-mono text-[10px]">
-                          {pend.dataUltimaOcorrencia ? formatarDataHora(pend.dataUltimaOcorrencia) : '-'}
-                        </td>
-                        <td className="py-1.5 px-3 text-right">
-                          <button
-                            onClick={() => {
-                              setPendenciaSelecionada(pend);
-                              setQtdLiquidar(pend.quantidadePendente || 1);
-                              setMotivoLiquidar(`Devolução de vale-casco na base - Cliente: ${pend.clienteNome}`);
-                              setModalLiquidarAberto(true);
-                            }}
-                            className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white font-bold text-[11px] shadow-xs transition-colors"
-                          >
-                            <CheckCircle2 className="w-3 h-3" />
-                            <span>Receber na Base</span>
-                          </button>
-                        </td>
-                      </tr>
-                    ))}
-                </tbody>
-              </table>
-            </div>
-          )}
+
+            <form onSubmit={handleCriarComodato} className="space-y-3">
+              <div>
+                <label className="block font-bold text-slate-700 mb-1">Modalidade *</label>
+                <div className="grid grid-cols-2 gap-2">
+                  <button
+                    type="button"
+                    onClick={() => setComTipoRegistro('COMODATO')}
+                    className={`p-2 rounded-xl border font-bold text-left ${
+                      comTipoRegistro === 'COMODATO'
+                        ? 'bg-indigo-50 border-indigo-500 text-indigo-900'
+                        : 'bg-slate-50 border-slate-200 text-slate-600'
+                    }`}
+                  >
+                    📄 Contrato Comodato
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setComTipoRegistro('VALE_GAS_PRE_PAGO')}
+                    className={`p-2 rounded-xl border font-bold text-left ${
+                      comTipoRegistro === 'VALE_GAS_PRE_PAGO'
+                        ? 'bg-emerald-50 border-emerald-500 text-emerald-900'
+                        : 'bg-slate-50 border-slate-200 text-slate-600'
+                    }`}
+                  >
+                    🎟️ Vale Pré-Pago
+                  </button>
+                </div>
+              </div>
+
+              <div>
+                <label className="block font-bold text-slate-700 mb-1">Cliente *</label>
+                <select
+                  required
+                  value={comClienteId}
+                  onChange={(e) => setComClienteId(e.target.value)}
+                  className="w-full p-2 rounded-xl border border-slate-300 bg-slate-50 font-bold"
+                >
+                  <option value="">Selecione...</option>
+                  {clientesLista.map((c) => (
+                    <option key={c.id} value={c.id}>
+                      {c.nome} ({c.telefone})
+                    </option>
+                  ))}
+                </select>
+              </div>
+
+              <div className="grid grid-cols-3 gap-2">
+                <div>
+                  <label className="block font-bold text-slate-700 mb-1">Vasilhame *</label>
+                  <select
+                    value={comTipoVasilhame}
+                    onChange={(e) => setComTipoVasilhame(e.target.value as TipoVasilhame)}
+                    className="w-full p-2 rounded-xl border border-slate-300 bg-slate-50 font-bold"
+                  >
+                    <option value="P13">P13 (13kg)</option>
+                    <option value="P20L">Galão 20L</option>
+                    <option value="P45">P45 (45kg)</option>
+                  </select>
+                </div>
+                <div>
+                  <label className="block font-bold text-slate-700 mb-1">Quantidade *</label>
+                  <input
+                    type="number"
+                    min="1"
+                    required
+                    value={comQuantidade}
+                    onChange={(e) => setComQuantidade(Math.max(1, Number(e.target.value) || 1))}
+                    className="w-full p-2 rounded-xl border border-slate-300 bg-slate-50 font-mono font-bold"
+                  />
+                </div>
+                <div>
+                  <label className="block font-bold text-slate-700 mb-1">
+                    {comTipoRegistro === 'COMODATO' ? 'Caução (R$)' : 'Valor Pago (R$)'}
+                  </label>
+                  <input
+                    type="number"
+                    min="0"
+                    step="0.01"
+                    value={comValor}
+                    onChange={(e) => setComValor(Number(e.target.value) || 0)}
+                    className="w-full p-2 rounded-xl border border-slate-300 bg-slate-50 font-mono font-bold"
+                  />
+                </div>
+              </div>
+
+              {comTipoRegistro === 'COMODATO' && (
+                <label className="flex items-center gap-2 font-semibold text-slate-700 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={comMovimentarBase}
+                    onChange={(e) => setComMovimentarBase(e.target.checked)}
+                    className="rounded text-indigo-600"
+                  />
+                  <span>Dar saída física do casco vazio na base agora</span>
+                </label>
+              )}
+
+              <div>
+                <label className="block font-bold text-slate-700 mb-1">Observações</label>
+                <input
+                  type="text"
+                  value={comObservacoes}
+                  onChange={(e) => setComObservacoes(e.target.value)}
+                  placeholder="Ex: Contrato restaurante / validade combinada..."
+                  className="w-full p-2 rounded-xl border border-slate-300 bg-slate-50"
+                />
+              </div>
+
+              <div className="pt-2 flex justify-end gap-2">
+                <button
+                  type="button"
+                  onClick={() => setModalComodatoAberto(false)}
+                  className="px-3 py-2 rounded-xl border border-slate-200 font-bold text-slate-700"
+                >
+                  Cancelar
+                </button>
+                <button
+                  type="submit"
+                  disabled={salvandoComodato}
+                  className="px-4 py-2 rounded-xl bg-indigo-600 hover:bg-indigo-700 text-white font-bold disabled:opacity-50"
+                >
+                  {salvandoComodato ? 'Salvando...' : 'Salvar Registro'}
+                </button>
+              </div>
+            </form>
+          </div>
         </div>
       )}
 
@@ -950,9 +1342,6 @@ export const EstoqueVasilhames: React.FC<Props> = ({
                 Tipo: <strong>{pendenciaSelecionada.tipoVasilhame}</strong> | Saldo Pendente:{' '}
                 <strong className="text-rose-700">{pendenciaSelecionada.quantidadePendente} un</strong>
               </div>
-              <p className="text-[11px] text-emerald-700 pt-1">
-                Ao confirmar, o estoque físico de <strong>vazios na base</strong> aumentará automaticamente e o débito na ficha do cliente será abatido.
-              </p>
             </div>
 
             <form onSubmit={handleLiquidarPendencia} className="space-y-3 text-xs">
@@ -965,21 +1354,22 @@ export const EstoqueVasilhames: React.FC<Props> = ({
                   min="1"
                   max={pendenciaSelecionada.quantidadePendente}
                   value={qtdLiquidar}
-                  onChange={(e) => setQtdLiquidar(Math.min(pendenciaSelecionada.quantidadePendente, Math.max(1, Number(e.target.value) || 1)))}
+                  onChange={(e) =>
+                    setQtdLiquidar(
+                      Math.min(pendenciaSelecionada.quantidadePendente, Math.max(1, Number(e.target.value) || 1))
+                    )
+                  }
                   className="w-full p-2.5 rounded-lg border border-emerald-300 font-mono font-black text-base text-emerald-900 bg-white"
                   required
                 />
               </div>
 
               <div>
-                <label className="block font-bold text-slate-700 mb-1">
-                  Motivo / Observação da Devolução:
-                </label>
+                <label className="block font-bold text-slate-700 mb-1">Motivo / Observação da Devolução:</label>
                 <input
                   type="text"
                   value={motivoLiquidar}
                   onChange={(e) => setMotivoLiquidar(e.target.value)}
-                  placeholder="Ex: Entregue no balcão da distribuidora pelo cliente"
                   className="w-full p-2 rounded-lg border border-slate-300 bg-white"
                 />
               </div>
@@ -1023,7 +1413,7 @@ export const EstoqueVasilhames: React.FC<Props> = ({
             <div className="flex items-center justify-between pb-2 border-b border-slate-100">
               <div className="flex items-center gap-2 text-emerald-800 font-black text-sm">
                 <Warehouse className="w-4 h-4 text-emerald-600" />
-                <span>Nova Entrada / Ajuste de Estoque</span>
+                <span>Movimentação / Ajuste de Vasilhames</span>
               </div>
               <button
                 onClick={() => setModalAjusteAberto(false)}
@@ -1039,12 +1429,12 @@ export const EstoqueVasilhames: React.FC<Props> = ({
                 <select
                   value={formProdutoId}
                   onChange={(e) => setFormProdutoId(e.target.value)}
-                  className="w-full p-2 rounded-lg border border-slate-300 font-bold text-slate-800"
+                  className="w-full p-2 rounded-lg border border-slate-300 font-bold text-slate-800 bg-white"
                   required
                 >
                   {produtos.map((p) => (
                     <option key={p.id} value={p.id}>
-                      {p.nome} (Cheios: {p.estoqueCheio} | Vazios: {p.estoqueVazio})
+                      {rotuloProduto(p)} (Cheios: {p.estoqueCheio} | Vazios: {p.estoqueVazio})
                     </option>
                   ))}
                 </select>
@@ -1055,13 +1445,43 @@ export const EstoqueVasilhames: React.FC<Props> = ({
                 <select
                   value={formTipoMov}
                   onChange={(e) => setFormTipoMov(e.target.value as TipoMovimentacaoEstoque)}
-                  className="w-full p-2 rounded-lg border border-slate-300 font-bold text-slate-800"
+                  className="w-full p-2 rounded-lg border border-slate-300 font-bold text-slate-800 bg-white"
                 >
-                  <option value="ENTRADA">Entrada de Carga (Fornecedor / Envasadora)</option>
-                  <option value="AJUSTE_MANUAL">Ajuste Manual de Inventário (Contagem)</option>
-                  <option value="DEVOLUCAO_AVARIA">Descarte / Vasilhame Avariado</option>
+                  <option value="ENTRADA">Entrada de Carga (+Cheios / -Vazios devolvidos)</option>
+                  <option value="AJUSTE_MANUAL">Ajuste Manual de Inventário</option>
+                  <option value="DEVOLUCAO_AVARIA">Descarte / Vasilhame Avariado (-Cheios / -Vazios)</option>
                 </select>
               </div>
+
+              {formTipoMov === 'AJUSTE_MANUAL' && (
+                <div>
+                  <label className="block font-bold text-slate-700 mb-1">Direção do Ajuste:</label>
+                  <div className="grid grid-cols-2 gap-2">
+                    <button
+                      type="button"
+                      onClick={() => setFormOperacaoAjuste('SOMAR')}
+                      className={`p-2 rounded-lg border font-bold ${
+                        formOperacaoAjuste === 'SOMAR'
+                          ? 'bg-emerald-50 border-emerald-500 text-emerald-800'
+                          : 'bg-white border-slate-200 text-slate-600'
+                      }`}
+                    >
+                      + Somar ao Saldo
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setFormOperacaoAjuste('SUBTRAIR')}
+                      className={`p-2 rounded-lg border font-bold ${
+                        formOperacaoAjuste === 'SUBTRAIR'
+                          ? 'bg-rose-50 border-rose-500 text-rose-800'
+                          : 'bg-white border-slate-200 text-slate-600'
+                      }`}
+                    >
+                      - Subtrair do Saldo
+                    </button>
+                  </div>
+                </div>
+              )}
 
               <div className="grid grid-cols-2 gap-2">
                 <div>
@@ -1070,8 +1490,8 @@ export const EstoqueVasilhames: React.FC<Props> = ({
                     type="number"
                     min="0"
                     value={formQtdCheio}
-                    onChange={(e) => setFormQtdCheio(Number(e.target.value) || 0)}
-                    className="w-full p-2 rounded-lg border border-emerald-300 font-mono font-black text-sm text-emerald-900"
+                    onChange={(e) => setFormQtdCheio(Math.max(0, Number(e.target.value) || 0))}
+                    className="w-full p-2 rounded-lg border border-emerald-300 font-mono font-black text-sm text-emerald-900 bg-white"
                   />
                 </div>
                 <div>
@@ -1080,20 +1500,20 @@ export const EstoqueVasilhames: React.FC<Props> = ({
                     type="number"
                     min="0"
                     value={formQtdVazio}
-                    onChange={(e) => setFormQtdVazio(Number(e.target.value) || 0)}
-                    className="w-full p-2 rounded-lg border border-amber-300 font-mono font-black text-sm text-amber-900"
+                    onChange={(e) => setFormQtdVazio(Math.max(0, Number(e.target.value) || 0))}
+                    className="w-full p-2 rounded-lg border border-amber-300 font-mono font-black text-sm text-amber-900 bg-white"
                   />
                 </div>
               </div>
 
               <div>
-                <label className="block font-bold text-slate-700 mb-1">Motivo / Nota Fiscal / Observação:</label>
+                <label className="block font-bold text-slate-700 mb-1">Motivo / Referência / Observação:</label>
                 <input
                   type="text"
                   value={formMotivo}
                   onChange={(e) => setFormMotivo(e.target.value)}
-                  placeholder="Ex: Carga NF-e 4589 Ultragaz / Troca de lote..."
-                  className="w-full p-2 rounded-lg border border-slate-300"
+                  placeholder="Ex: Romaneio 4589 / Casco vencido ou amassado..."
+                  className="w-full p-2 rounded-lg border border-slate-300 bg-white"
                 />
               </div>
 

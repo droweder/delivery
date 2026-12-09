@@ -1,31 +1,14 @@
-import React, { useState, useMemo, useEffect } from 'react';
+import React, { useState, useMemo, useEffect, useCallback } from 'react';
 import {
-  TrendingUp,
   DollarSign,
-  ShoppingBag,
-  Clock,
-  Layers,
-  Search,
-  Filter,
   Download,
-  Edit3,
-  Trash2,
-  Printer,
-  CheckCircle2,
-  AlertTriangle,
-  RotateCcw,
-  Ban,
-  ArrowUpRight,
-  ArrowDownRight,
+  Layers,
   Truck,
-  Users,
-  Calendar,
-  FileSpreadsheet,
-  RefreshCw,
-  Eye,
-  PlusCircle,
-  HelpCircle,
+  Clock,
+  Gauge,
+  RotateCcw,
 } from 'lucide-react';
+import { DataTable, DataTableColumn } from './DataTable';
 import {
   ResponsiveContainer,
   AreaChart,
@@ -39,24 +22,21 @@ import {
   YAxis,
   CartesianGrid,
   Tooltip,
-  Legend,
 } from 'recharts';
 import {
   BairroTaxa,
   Cliente,
+  DreCompletoResumo,
   Entregador,
-  FormaPagamento,
+  FechamentoCaixaEntregador,
   Pedido,
   Produto,
-  StatusPedido,
+  TurnoEntregador,
   Usuario,
 } from '../types';
-import { ModalEditarPedido } from './ModalEditarPedido';
-import { ModuloHeader } from './ModuloHeader';
+import { nomeItemComCodigo } from '../lib/produto';
 import { MainTab } from './Navbar';
-import { TopBarActions, TopBarTabs } from './TopBarPortal';
-import { SegmentedTabs, TabItem } from './SegmentedTabs';
-import { useFeedback } from './FeedbackSystem';
+import { TopBarActions } from './TopBarPortal';
 import { useModules } from '../contexts/TenantContext';
 
 interface Props {
@@ -73,30 +53,30 @@ interface Props {
   pedidosEmRotaCount?: number;
   pedidosEntreguesCount?: number;
   onPedidoAtualizado: () => void;
-  onVisualizarComanda: (pedido: Pedido) => void;
-  onNovoPedidoClick?: () => void;
+  secao?: TabGerente;
 }
 
 type PeriodoFiltro = 'hoje' | 'ontem' | '7dias' | 'mes' | 'todos';
-type TabGerente = 'dashboard' | 'pedidos' | 'entregadores' | 'financeiro';
+type TabGerente = 'dashboard' | 'entregadores' | 'financeiro';
 
 const CORES_PAGAMENTO: Record<string, string> = {
-  PIX: '#0ea5e9', // Sky blue
-  DINHEIRO: '#10b981', // Emerald green
-  CARTAO_DEBITO: '#f59e0b', // Amber
-  CARTAO_CREDITO: '#8b5cf6', // Violet
-  A_PRAZO_FIADO: '#ef4444', // Rose red
+  PIX: '#0ea5e9',
+  DINHEIRO: '#10b981',
+  CARTAO_DEBITO: '#f59e0b',
+  CARTAO_CREDITO: '#8b5cf6',
+  A_PRAZO_FIADO: '#ef4444',
+  VALE_PRE_PAGO: '#14b8a6',
 };
 
 const CORES_CATEGORIAS: Record<string, string> = {
-  GAS: '#ea580c', // Orange
-  AGUA: '#0284c7', // Sky
-  BEBIDAS: '#16a34a', // Green
-  CONVENIENCIA: '#9333ea', // Purple
-  ALIMENTOS: '#d97706', // Amber
-  SALGADOS: '#f59e0b', // Yellow-Amber
-  INSUMOS: '#0d9488', // Teal
-  OUTROS: '#64748b', // Slate
+  GAS: '#ea580c',
+  AGUA: '#0284c7',
+  BEBIDAS: '#16a34a',
+  CONVENIENCIA: '#9333ea',
+  ALIMENTOS: '#d97706',
+  SALGADOS: '#f59e0b',
+  INSUMOS: '#0d9488',
+  OUTROS: '#64748b',
 };
 
 const LABELS_CATEGORIAS: Record<string, string> = {
@@ -110,43 +90,43 @@ const LABELS_CATEGORIAS: Record<string, string> = {
   OUTROS: 'Outros',
 };
 
+function calcularLimitesPeriodo(periodo: PeriodoFiltro): { inicio?: string; fim?: string } {
+  const agora = new Date();
+  const inicioHoje = new Date(agora.getFullYear(), agora.getMonth(), agora.getDate());
+  if (periodo === 'hoje') {
+    return { inicio: inicioHoje.toISOString(), fim: agora.toISOString() };
+  }
+  if (periodo === 'ontem') {
+    const inicioOntem = new Date(inicioHoje.getTime() - 24 * 60 * 60 * 1000);
+    const fimOntem = new Date(inicioHoje.getTime() - 1);
+    return { inicio: inicioOntem.toISOString(), fim: fimOntem.toISOString() };
+  }
+  if (periodo === '7dias') {
+    const inicio7 = new Date(inicioHoje.getTime() - 7 * 24 * 60 * 60 * 1000);
+    return { inicio: inicio7.toISOString(), fim: agora.toISOString() };
+  }
+  if (periodo === 'mes') {
+    const inicioMes = new Date(agora.getFullYear(), agora.getMonth(), 1);
+    return { inicio: inicioMes.toISOString(), fim: agora.toISOString() };
+  }
+  return {};
+}
+
 export const DashboardGerente: React.FC<Props> = ({
   pedidos,
-  produtos,
-  bairros,
   entregadores,
-  clientes,
   usuarioLogado,
-  activeTab = 'gerente',
-  setActiveTab = () => {},
   isSuperAdmin = false,
-  pedidosPendentesCount = 0,
-  pedidosEmRotaCount = 0,
-  pedidosEntreguesCount = 0,
-  onPedidoAtualizado,
-  onVisualizarComanda,
-  onNovoPedidoClick,
+  secao = 'dashboard',
 }) => {
   const { hasModule } = useModules();
   const temDelivery = hasModule('delivery_rotas');
   const temVasilhames = hasModule('vasilhames');
+  const temFinanceiro = hasModule('acerto_financeiro');
 
-  const { toast, confirmDialog, priorityAlert } = useFeedback();
-  // Aba interna do gerente
-  const [gerenteSubTab, setGerenteSubTab] = useState<TabGerente>('dashboard');
   const [periodo, setPeriodo] = useState<PeriodoFiltro>('hoje');
 
-  // Filtros da Tabela de Pedidos
-  const [buscaTexto, setBuscaTexto] = useState('');
-  const [filtroStatus, setFiltroStatus] = useState<string>('TODOS');
-  const [filtroPagamento, setFiltroPagamento] = useState<string>('TODOS');
-  const [filtroEntregador, setFiltroEntregador] = useState<string>('TODOS');
-
-  // Modal de Edição de Pedido
-  const [pedidoParaEditar, setPedidoParaEditar] = useState<Pedido | null>(null);
-  const [modalEdicaoAberto, setModalEdicaoAberto] = useState(false);
-
-  // Recebimentos de Fiado realizados no balcão/cadastros
+  // Dados auxiliares carregados do backend
   const [recebimentosFiado, setRecebimentosFiado] = useState<
     Array<{
       id: string;
@@ -159,6 +139,39 @@ export const DashboardGerente: React.FC<Props> = ({
       criadoEm: string;
     }>
   >([]);
+  const [turnosLista, setTurnosLista] = useState<TurnoEntregador[]>([]);
+  const [fechamentosLista, setFechamentosLista] = useState<FechamentoCaixaEntregador[]>([]);
+  const [dreCompleto, setDreCompleto] = useState<
+    (DreCompletoResumo & {
+      totalTaxasEntrega?: number;
+      produtosSemCustoCount?: number;
+      despesasPorCategoria?: Record<string, number>;
+    }) | null
+  >(null);
+  const limites = useMemo(() => calcularLimitesPeriodo(periodo), [periodo]);
+
+  const podeVerDreECustos =
+    isSuperAdmin || usuarioLogado?.perfil === 'ADMIN' || usuarioLogado?.perfil === 'SUPER_ADMIN';
+
+  const carregarDre = useCallback(async () => {
+    if (!temFinanceiro || !podeVerDreECustos) {
+      setDreCompleto(null);
+      return;
+    }
+    const qs = new URLSearchParams();
+    if (limites.inicio) qs.set('inicio', limites.inicio);
+    if (limites.fim) qs.set('fim', limites.fim);
+
+    try {
+      const resDre = await fetch(`/api/gerencia/dre-completo?${qs.toString()}`);
+      if (resDre.ok) {
+        const d = await resDre.json();
+        setDreCompleto(d);
+      }
+    } catch {
+      // fallback client-side preservado
+    }
+  }, [temFinanceiro, limites.inicio, limites.fim]);
 
   useEffect(() => {
     let ativo = true;
@@ -168,27 +181,54 @@ export const DashboardGerente: React.FC<Props> = ({
         if (ativo && Array.isArray(data)) setRecebimentosFiado(data);
       })
       .catch(() => {});
+
+    fetch('/api/turnos')
+      .then((res) => (res.ok ? res.json() : []))
+      .then((data) => {
+        if (ativo && Array.isArray(data)) setTurnosLista(data);
+      })
+      .catch(() => {});
+
+    if (temFinanceiro) {
+      fetch('/api/acerto/fechamentos')
+        .then((res) => (res.ok ? res.json() : []))
+        .then((data) => {
+          if (ativo && Array.isArray(data)) setFechamentosLista(data);
+        })
+        .catch(() => {});
+    }
     return () => {
       ativo = false;
     };
-  }, [pedidos.length]);
+  }, [pedidos.length, temFinanceiro]);
 
-  const recebimentosFiadoPeriodo = useMemo(() => {
-    const agora = new Date();
-    const inicioHoje = new Date(agora.getFullYear(), agora.getMonth(), agora.getDate());
-    const inicioOntem = new Date(inicioHoje.getTime() - 24 * 60 * 60 * 1000);
-    const inicio7Dias = new Date(inicioHoje.getTime() - 7 * 24 * 60 * 60 * 1000);
-    const inicioMes = new Date(agora.getFullYear(), agora.getMonth(), 1);
+  useEffect(() => {
+    carregarDre();
+  }, [carregarDre, pedidos.length]);
 
-    return recebimentosFiado.filter((r) => {
-      const dt = new Date(r.criadoEm);
+  const dentroDoPeriodo = useCallback(
+    (iso?: string) => {
+      if (!iso) return false;
+      const dt = new Date(iso);
+      if (Number.isNaN(dt.getTime())) return false;
+      const agora = new Date();
+      const inicioHoje = new Date(agora.getFullYear(), agora.getMonth(), agora.getDate());
+      const inicioOntem = new Date(inicioHoje.getTime() - 24 * 60 * 60 * 1000);
+      const inicio7Dias = new Date(inicioHoje.getTime() - 7 * 24 * 60 * 60 * 1000);
+      const inicioMes = new Date(agora.getFullYear(), agora.getMonth(), 1);
       if (periodo === 'hoje') return dt >= inicioHoje;
       if (periodo === 'ontem') return dt >= inicioOntem && dt < inicioHoje;
       if (periodo === '7dias') return dt >= inicio7Dias;
       if (periodo === 'mes') return dt >= inicioMes;
       return true;
-    });
-  }, [recebimentosFiado, periodo]);
+    },
+    [periodo]
+  );
+
+  const recebimentosFiadoPeriodo = useMemo(
+    () => recebimentosFiado.filter((r) => dentroDoPeriodo(r.criadoEm)),
+    [recebimentosFiado, dentroDoPeriodo]
+  );
 
   const resumoRecebimentosFiado = useMemo(() => {
     return recebimentosFiadoPeriodo.reduce(
@@ -204,38 +244,22 @@ export const DashboardGerente: React.FC<Props> = ({
     );
   }, [recebimentosFiadoPeriodo]);
 
-  // Filtragem de Pedidos por Período
-  const pedidosFiltradosPeriodo = useMemo(() => {
-    const agora = new Date();
-    const inicioHoje = new Date(agora.getFullYear(), agora.getMonth(), agora.getDate());
-    const inicioOntem = new Date(inicioHoje.getTime() - 24 * 60 * 60 * 1000);
-    const inicio7Dias = new Date(inicioHoje.getTime() - 7 * 24 * 60 * 60 * 1000);
-    const inicioMes = new Date(agora.getFullYear(), agora.getMonth(), 1);
+  const pedidosFiltradosPeriodo = useMemo(
+    () => pedidos.filter((p) => dentroDoPeriodo(p.criadoEm)),
+    [pedidos, dentroDoPeriodo]
+  );
 
-    return pedidos.filter((p) => {
-      const dataPed = new Date(p.criadoEm);
-      if (periodo === 'hoje') return dataPed >= inicioHoje;
-      if (periodo === 'ontem') return dataPed >= inicioOntem && dataPed < inicioHoje;
-      if (periodo === '7dias') return dataPed >= inicio7Dias;
-      if (periodo === 'mes') return dataPed >= inicioMes;
-      return true; // 'todos'
-    });
-  }, [pedidos, periodo]);
+  // FATURAMENTO SOMENTE DE ENTREGUE OU CONCLUIDO (exclui PENDENTE, EM_ROTA, DEVOLVIDO_CORRECAO, CANCELADO)
+  const pedidosValidos = useMemo(
+    () => pedidosFiltradosPeriodo.filter((p) => p.status === 'ENTREGUE' || p.status === 'CONCLUIDO'),
+    [pedidosFiltradosPeriodo]
+  );
 
-  // Pedidos válidos (não cancelados) para estatísticas financeiras
-  const pedidosValidos = useMemo(() => {
-    return pedidosFiltradosPeriodo.filter((p) => p.status !== 'CANCELADO');
-  }, [pedidosFiltradosPeriodo]);
-
-  // Métricas Gerais (KPIs)
   const kpis = useMemo(() => {
-    const totalVendas = pedidosValidos.reduce((acc, p) => acc + p.total, 0);
-    const totalSubtotal = pedidosValidos.reduce((acc, p) => acc + p.subtotal, 0);
-    const totalTaxas = pedidosValidos.reduce((acc, p) => acc + p.taxaEntrega, 0);
-    const totalDescontos = pedidosValidos.reduce((acc, p) => acc + p.desconto, 0);
-    const totalPedidosConcluidosOuEntregues = pedidosValidos.filter(
-      (p) => p.status === 'CONCLUIDO' || p.status === 'ENTREGUE'
-    ).length;
+    const totalVendas = pedidosValidos.reduce((acc, p) => acc + (Number(p.total) || 0), 0);
+    const totalSubtotal = pedidosValidos.reduce((acc, p) => acc + (Number(p.subtotal) || 0), 0);
+    const totalTaxas = pedidosValidos.reduce((acc, p) => acc + (Number(p.taxaEntrega) || 0), 0);
+    const totalDescontos = pedidosValidos.reduce((acc, p) => acc + (Number(p.desconto) || 0), 0);
 
     const concluidos = pedidosFiltradosPeriodo.filter((p) => p.status === 'CONCLUIDO').length;
     const entregues = pedidosFiltradosPeriodo.filter((p) => p.status === 'ENTREGUE').length;
@@ -245,33 +269,27 @@ export const DashboardGerente: React.FC<Props> = ({
 
     const ticketMedio = pedidosValidos.length > 0 ? totalVendas / pedidosValidos.length : 0;
 
-    // Vasilhames e volume de itens no período
     let cascosP13Recolhidos = 0;
-    let cascosP13Pendentes = 0;
     let cascosP20LRecolhidos = 0;
-    let cascosP20LPendentes = 0;
+    let cascosP45Recolhidos = 0;
     let totalItensVendidos = 0;
 
     pedidosValidos.forEach((p) => {
       p.itens.forEach((it) => {
         totalItensVendidos += Number(it.quantidade) || 0;
-        if (it.tipoVasilhame === 'P13') {
-          cascosP13Recolhidos += it.vasilhamesRecolhidosReais || 0;
-          cascosP13Pendentes += it.vasilhamesPendentes || 0;
-        } else if (it.tipoVasilhame === 'P20L') {
-          cascosP20LRecolhidos += it.vasilhamesRecolhidosReais || 0;
-          cascosP20LPendentes += it.vasilhamesPendentes || 0;
-        }
+        if (it.tipoVasilhame === 'P13') cascosP13Recolhidos += it.vasilhamesRecolhidosReais || 0;
+        else if (it.tipoVasilhame === 'P20L') cascosP20LRecolhidos += it.vasilhamesRecolhidosReais || 0;
+        else if (it.tipoVasilhame === 'P45') cascosP45Recolhidos += it.vasilhamesRecolhidosReais || 0;
       });
     });
 
-    // Formas de Pagamento
     const porFormaPagamento: Record<string, { total: number; count: number }> = {
       PIX: { total: 0, count: 0 },
       DINHEIRO: { total: 0, count: 0 },
       CARTAO_DEBITO: { total: 0, count: 0 },
       CARTAO_CREDITO: { total: 0, count: 0 },
       A_PRAZO_FIADO: { total: 0, count: 0 },
+      VALE_PRE_PAGO: { total: 0, count: 0 },
     };
 
     pedidosValidos.forEach((p) => {
@@ -280,7 +298,7 @@ export const DashboardGerente: React.FC<Props> = ({
           ? p.pagamentosRealizados
           : p.pagamentosPrevistos && p.pagamentosPrevistos.length > 0
           ? p.pagamentosPrevistos
-          : [{ forma: p.formaPagamentoRealizada || p.formaPagamentoPrevista || 'DINHEIRO', valor: p.valorRecebido ?? p.total }];
+          : [{ forma: p.formaPagamentoRealizada || p.formaPagamentoPrevista || 'DINHEIRO', valor: p.total }];
 
       listaPagamentos.forEach((pg) => {
         const forma = pg.forma || 'DINHEIRO';
@@ -293,14 +311,16 @@ export const DashboardGerente: React.FC<Props> = ({
       });
     });
 
+    const totalConciliado = Object.values(porFormaPagamento).reduce((acc, item) => acc + item.total, 0);
+
     return {
       totalVendas,
       totalSubtotal,
       totalTaxas,
       totalDescontos,
+      totalConciliado,
       totalPedidosCount: pedidosFiltradosPeriodo.length,
       totalPedidosValidos: pedidosValidos.length,
-      totalPedidosConcluidosOuEntregues,
       concluidos,
       entregues,
       emRota,
@@ -308,28 +328,22 @@ export const DashboardGerente: React.FC<Props> = ({
       cancelados,
       ticketMedio,
       cascosP13Recolhidos,
-      cascosP13Pendentes,
       cascosP20LRecolhidos,
-      cascosP20LPendentes,
+      cascosP45Recolhidos,
       totalItensVendidos,
       porFormaPagamento,
     };
   }, [pedidosFiltradosPeriodo, pedidosValidos]);
 
-  // 1. Gráfico de Vendas por Hora/Período
   const dadosVendasPorHora = useMemo(() => {
     const horasMap: Record<string, { hora: string; faturamento: number; pedidos: number }> = {};
-
-    // Inicializa horas das 06:00 às 22:00
     for (let h = 6; h <= 21; h++) {
       const chave = `${String(h).padStart(2, '0')}:00`;
       horasMap[chave] = { hora: chave, faturamento: 0, pedidos: 0 };
     }
-
     pedidosValidos.forEach((p) => {
       const d = new Date(p.criadoEm);
-      const h = d.getHours();
-      const chave = `${String(h).padStart(2, '0')}:00`;
+      const chave = `${String(d.getHours()).padStart(2, '0')}:00`;
       if (horasMap[chave]) {
         horasMap[chave].faturamento += p.total;
         horasMap[chave].pedidos += 1;
@@ -337,14 +351,11 @@ export const DashboardGerente: React.FC<Props> = ({
         horasMap[chave] = { hora: chave, faturamento: p.total, pedidos: 1 };
       }
     });
-
     return Object.values(horasMap).sort((a, b) => a.hora.localeCompare(b.hora));
   }, [pedidosValidos]);
 
-  // 2. Gráfico de Faturamento por Categoria de Produto (dinâmico conforme itens vendidos)
   const dadosPorCategoria = useMemo(() => {
     const catMap: Record<string, { nome: string; faturamento: number; itensQtd: number; cor: string }> = {};
-
     pedidosValidos.forEach((p) => {
       p.itens.forEach((it) => {
         const cat = it.categoria || 'OUTROS';
@@ -360,44 +371,36 @@ export const DashboardGerente: React.FC<Props> = ({
         catMap[cat].itensQtd += it.quantidade;
       });
     });
-
     return Object.values(catMap).sort((a, b) => b.faturamento - a.faturamento);
   }, [pedidosValidos]);
 
-  // 3. Gráfico de Meios de Pagamento (Donut)
   const dadosMeiosPagamento = useMemo(() => {
-    const dados = [
+    return [
       { name: 'PIX', valor: kpis.porFormaPagamento.PIX.total, pedidos: kpis.porFormaPagamento.PIX.count, color: CORES_PAGAMENTO.PIX },
       { name: 'Dinheiro', valor: kpis.porFormaPagamento.DINHEIRO.total, pedidos: kpis.porFormaPagamento.DINHEIRO.count, color: CORES_PAGAMENTO.DINHEIRO },
-      { name: 'Cartão Débito', valor: kpis.porFormaPagamento.CARTAO_DEBITO.total, pedidos: kpis.porFormaPagamento.CARTAO_DEBITO.count, color: CORES_PAGAMENTO.CARTAO_DEBITO },
-      { name: 'Cartão Crédito', valor: kpis.porFormaPagamento.CARTAO_CREDITO.total, pedidos: kpis.porFormaPagamento.CARTAO_CREDITO.count, color: CORES_PAGAMENTO.CARTAO_CREDITO },
-      { name: 'A Prazo / Fiado', valor: kpis.porFormaPagamento.A_PRAZO_FIADO.total, pedidos: kpis.porFormaPagamento.A_PRAZO_FIADO.count, color: CORES_PAGAMENTO.A_PRAZO_FIADO },
+      { name: 'Débito', valor: kpis.porFormaPagamento.CARTAO_DEBITO.total, pedidos: kpis.porFormaPagamento.CARTAO_DEBITO.count, color: CORES_PAGAMENTO.CARTAO_DEBITO },
+      { name: 'Crédito', valor: kpis.porFormaPagamento.CARTAO_CREDITO.total, pedidos: kpis.porFormaPagamento.CARTAO_CREDITO.count, color: CORES_PAGAMENTO.CARTAO_CREDITO },
+      { name: 'Fiado', valor: kpis.porFormaPagamento.A_PRAZO_FIADO.total, pedidos: kpis.porFormaPagamento.A_PRAZO_FIADO.count, color: CORES_PAGAMENTO.A_PRAZO_FIADO },
+      { name: 'Vale Pré', valor: kpis.porFormaPagamento.VALE_PRE_PAGO.total, pedidos: kpis.porFormaPagamento.VALE_PRE_PAGO.count, color: CORES_PAGAMENTO.VALE_PRE_PAGO },
     ].filter((item) => item.valor > 0 || item.pedidos > 0);
-
-    return dados;
   }, [kpis]);
 
-  // 4. Gráfico de Vendas por Bairro
   const dadosPorBairro = useMemo(() => {
     const bairroMap: Record<string, { bairro: string; faturamento: number; pedidos: number }> = {};
-
     pedidosValidos.forEach((p) => {
       const bNome = p.cliente?.bairroNome || 'Outros';
-      if (!bairroMap[bNome]) {
-        bairroMap[bNome] = { bairro: bNome, faturamento: 0, pedidos: 0 };
-      }
+      if (!bairroMap[bNome]) bairroMap[bNome] = { bairro: bNome, faturamento: 0, pedidos: 0 };
       bairroMap[bNome].faturamento += p.total;
       bairroMap[bNome].pedidos += 1;
     });
-
     return Object.values(bairroMap).sort((a, b) => b.faturamento - a.faturamento);
   }, [pedidosValidos]);
 
-  // 5. Produtividade dos Entregadores
+  // Produtividade enriquecida: KM rodados, tempo médio de entrega, devoluções e quebras de caixa
   const dadosProdutividadeEntregadores = useMemo(() => {
     return entregadores.map((ent) => {
-      const pedidosDoEnt = pedidosValidos.filter((p) => p.entregadorId === ent.id);
-      const concluidosOuEntregues = pedidosDoEnt.filter((p) => p.status === 'CONCLUIDO' || p.status === 'ENTREGUE');
+      const pedidosPeriodoEnt = pedidosFiltradosPeriodo.filter((p) => p.entregadorId === ent.id);
+      const concluidosOuEntregues = pedidosPeriodoEnt.filter((p) => p.status === 'CONCLUIDO' || p.status === 'ENTREGUE');
       const faturamentoTotal = concluidosOuEntregues.reduce((acc, p) => acc + p.total, 0);
       const totalDinheiro = concluidosOuEntregues.reduce((acc, p) => {
         if (p.pagamentosRealizados && p.pagamentosRealizados.length > 0) {
@@ -409,155 +412,67 @@ export const DashboardGerente: React.FC<Props> = ({
           );
         }
         const forma = p.formaPagamentoRealizada || p.formaPagamentoPrevista;
-        return forma === 'DINHEIRO' ? acc + (p.valorRecebido ?? p.total) : acc;
+        return forma === 'DINHEIRO' ? acc + p.total : acc;
       }, 0);
 
       let cascosP13 = 0;
       let cascosP20L = 0;
+      let somaMinutos = 0;
+      let qtdComTempo = 0;
+
       concluidosOuEntregues.forEach((p) => {
         p.itens.forEach((it) => {
           if (it.tipoVasilhame === 'P13') cascosP13 += it.vasilhamesRecolhidosReais || 0;
           if (it.tipoVasilhame === 'P20L') cascosP20L += it.vasilhamesRecolhidosReais || 0;
         });
+        if (p.entregueEm) {
+          const ini = Date.parse(p.despachadoEm || p.criadoEm);
+          const fim = Date.parse(p.entregueEm);
+          if (Number.isFinite(ini) && Number.isFinite(fim) && fim >= ini) {
+            somaMinutos += (fim - ini) / 60000;
+            qtdComTempo += 1;
+          }
+        }
       });
+
+      const devolucoesCount = pedidosPeriodoEnt.filter(
+        (p) => p.status === 'DEVOLVIDO_CORRECAO' || p.devolvidoParaCorrecao
+      ).length;
+
+      const turnosEnt = turnosLista.filter(
+        (t) => t.entregadorId === ent.id && dentroDoPeriodo(t.dataHoraAbertura)
+      );
+      const kmRodados = turnosEnt.reduce((acc, t) => {
+        if (typeof t.kmRodados === 'number') return acc + t.kmRodados;
+        if (typeof t.kmFinal === 'number' && typeof t.kmInicial === 'number') {
+          return acc + Math.max(0, t.kmFinal - t.kmInicial);
+        }
+        return acc;
+      }, 0);
+
+      const fechamentosEnt = fechamentosLista.filter(
+        (f) => f.entregadorId === ent.id && dentroDoPeriodo(f.data)
+      );
+      const quebraCaixaTotal = fechamentosEnt.reduce((acc, f) => acc + (Number(f.diferenca) || 0), 0);
 
       return {
         id: ent.id,
         nome: ent.nome,
         veiculo: ent.veiculo,
         totalEntregas: concluidosOuEntregues.length,
-        emRotaCount: pedidosDoEnt.filter((p) => p.status === 'EM_ROTA').length,
+        emRotaCount: pedidosPeriodoEnt.filter((p) => p.status === 'EM_ROTA').length,
         faturamentoTotal,
         totalDinheiro,
         cascosP13,
         cascosP20L,
+        kmRodados,
+        tempoMedioMin: qtdComTempo > 0 ? Math.round(somaMinutos / qtdComTempo) : null,
+        devolucoesCount,
+        quebraCaixaTotal,
       };
     });
-  }, [entregadores, pedidosValidos]);
+  }, [entregadores, pedidosFiltradosPeriodo, turnosLista, fechamentosLista, dentroDoPeriodo]);
 
-  // Tabela de Pedidos com Filtros Aplicados
-  const pedidosTabela = useMemo(() => {
-    return pedidosFiltradosPeriodo.filter((p) => {
-      // Filtro por texto
-      if (buscaTexto.trim()) {
-        const q = buscaTexto.toLowerCase().trim();
-        const matchCodigo = p.codigo.toLowerCase().includes(q);
-        const matchCliente = p.cliente?.nome?.toLowerCase().includes(q);
-        const matchEndereco = p.cliente?.endereco?.toLowerCase().includes(q);
-        const matchTelefone = p.cliente?.telefone?.includes(q);
-        const matchBairro = p.cliente?.bairroNome?.toLowerCase().includes(q);
-        if (!matchCodigo && !matchCliente && !matchEndereco && !matchTelefone && !matchBairro) {
-          return false;
-        }
-      }
-
-      // Filtro por status
-      if (filtroStatus !== 'TODOS' && p.status !== filtroStatus) {
-        return false;
-      }
-
-      // Filtro por forma de pagamento (considerando pagamentos múltiplos)
-      if (filtroPagamento !== 'TODOS') {
-        const listaPag =
-          p.pagamentosRealizados && p.pagamentosRealizados.length > 0
-            ? p.pagamentosRealizados.map((pg) => pg.forma)
-            : p.pagamentosPrevistos && p.pagamentosPrevistos.length > 0
-            ? p.pagamentosPrevistos.map((pg) => pg.forma)
-            : [p.formaPagamentoRealizada || p.formaPagamentoPrevista];
-        if (!listaPag.includes(filtroPagamento as FormaPagamento)) return false;
-      }
-
-      // Filtro por entregador
-      if (filtroEntregador !== 'TODOS') {
-        if (filtroEntregador === 'SEM_ENTREGADOR') {
-          if (p.entregadorId) return false;
-        } else if (p.entregadorId !== filtroEntregador) {
-          return false;
-        }
-      }
-
-      return true;
-    });
-  }, [pedidosFiltradosPeriodo, buscaTexto, filtroStatus, filtroPagamento, filtroEntregador]);
-
-  // Ações de Gestão de Pedidos
-  const handleAbrirEdicao = (pedido: Pedido) => {
-    setPedidoParaEditar(pedido);
-    setModalEdicaoAberto(true);
-  };
-
-  const handleSalvarEdicaoPedido = async (
-    pedidoAtualizado: Partial<Pedido> & { id: string; motivoAjuste?: string }
-  ) => {
-    const res = await fetch(`/api/pedidos/${pedidoAtualizado.id}`, {
-      method: 'PUT',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(pedidoAtualizado),
-    });
-
-    if (!res.ok) {
-      const err = await res.json();
-      throw new Error(err.error || 'Erro ao atualizar pedido');
-    }
-
-    onPedidoAtualizado();
-  };
-
-  const handleCancelarPedido = async (pedidoId: string, motivo: string) => {
-    const res = await fetch(`/api/pedidos/${pedidoId}/cancelar`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ motivo }),
-    });
-
-    if (!res.ok) {
-      const err = await res.json();
-      throw new Error(err.error || 'Erro ao cancelar pedido');
-    }
-
-    onPedidoAtualizado();
-  };
-
-  const handleReabrirPedido = async (pedidoId: string) => {
-    const res = await fetch(`/api/pedidos/${pedidoId}/reabrir`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-    });
-
-    if (!res.ok) {
-      const err = await res.json();
-      throw new Error(err.error || 'Erro ao reabrir pedido');
-    }
-
-    onPedidoAtualizado();
-  };
-
-  const handleExcluirPedido = async (pedido: Pedido) => {
-    const confirmado = await confirmDialog({
-      titulo: `Excluir Pedido ${pedido.codigo}?`,
-      mensagem: `Deseja realmente excluir o pedido ${pedido.codigo} do cliente ${pedido.cliente?.nome}? Esta ação é irreversível.`,
-      textoConfirmar: 'Sim, Excluir Pedido',
-      variante: 'perigo',
-    });
-    if (confirmado) {
-      try {
-        const res = await fetch(`/api/pedidos/${pedido.id}`, {
-          method: 'DELETE',
-        });
-        if (!res.ok) throw new Error('Erro ao excluir pedido');
-        toast.sucesso(`Pedido ${pedido.codigo} excluído com sucesso.`);
-        onPedidoAtualizado();
-      } catch (err: any) {
-        await priorityAlert({
-          titulo: 'Erro ao Excluir Pedido',
-          mensagem: err.message,
-          nivel: 'critico',
-        });
-      }
-    }
-  };
-
-  // Exportar Relatório em CSV
   const exportarCSV = () => {
     const cabecalho = [
       'Codigo',
@@ -577,7 +492,7 @@ export const DashboardGerente: React.FC<Props> = ({
     ];
 
     const linhas = pedidosFiltradosPeriodo.map((p) => {
-      const itensStr = p.itens.map((it) => `${it.quantidade}x ${it.nomeProduto}`).join(' | ');
+      const itensStr = p.itens.map((it) => `${it.quantidade}x ${nomeItemComCodigo(it)}`).join(' | ');
       return [
         p.codigo,
         new Date(p.criadoEm).toLocaleString('pt-BR'),
@@ -605,87 +520,56 @@ export const DashboardGerente: React.FC<Props> = ({
     document.body.appendChild(link);
     link.click();
     document.body.removeChild(link);
+    URL.revokeObjectURL(url);
   };
-
-  const tabsGerente = useMemo<TabItem<TabGerente>[]>(() => {
-    const tabs: TabItem<TabGerente>[] = [
-      { id: 'dashboard', label: 'Dashboard & Indicadores', icon: TrendingUp },
-      { id: 'pedidos', label: 'Gestão de Pedidos', badge: pedidosFiltradosPeriodo.length, icon: ShoppingBag },
-    ];
-    if (temDelivery) {
-      tabs.push({ id: 'entregadores', label: 'Produtividade Entregadores', icon: Truck });
-    }
-    tabs.push({ id: 'financeiro', label: 'DRE & Fechamento', icon: DollarSign });
-    return tabs;
-  }, [pedidosFiltradosPeriodo.length, temDelivery]);
-
-  useEffect(() => {
-    if (gerenteSubTab === 'entregadores' && !temDelivery) {
-      setGerenteSubTab('dashboard');
-    }
-  }, [gerenteSubTab, temDelivery]);
 
   return (
     <div className="space-y-4 animate-fade-in">
-      {/* Controles do Gerente Montados na Barra Superior */}
       <TopBarActions>
-        {/* Seletor de Período Rápido */}
-        <div className="inline-flex bg-slate-800 p-0.5 rounded-xl border border-slate-700 text-xs font-bold text-slate-300 shrink-0">
-          {(['hoje', 'ontem', '7dias', 'mes', 'todos'] as PeriodoFiltro[]).map((p) => {
-            const labels: Record<PeriodoFiltro, string> = {
-              hoje: 'Hoje',
-              ontem: 'Ontem',
-              '7dias': '7D',
-              mes: 'Mês',
-              todos: 'Todos',
-            };
-            return (
-              <button
-                key={p}
-                type="button"
-                onClick={() => setPeriodo(p)}
-                className={`px-2 py-1 rounded-lg text-xs transition-all ${
-                  periodo === p
-                    ? 'bg-blue-600 text-white shadow-xs font-black'
-                    : 'text-slate-400 hover:text-white hover:bg-slate-700/60'
-                }`}
-              >
-                {labels[p]}
-              </button>
-            );
-          })}
-        </div>
+        <div className="flex items-center gap-2">
+          <div className="inline-flex bg-slate-800 p-0.5 rounded-xl border border-slate-700 text-xs font-bold text-slate-300 shrink-0">
+            {(['hoje', 'ontem', '7dias', 'mes', 'todos'] as PeriodoFiltro[]).map((p) => {
+              const labels: Record<PeriodoFiltro, string> = {
+                hoje: 'Hoje',
+                ontem: 'Ontem',
+                '7dias': '7D',
+                mes: 'Mês',
+                todos: 'Todos',
+              };
+              return (
+                <button
+                  key={p}
+                  type="button"
+                  onClick={() => setPeriodo(p)}
+                  className={`px-2 py-1 rounded-lg text-xs transition-all ${
+                    periodo === p
+                      ? 'bg-blue-600 text-white shadow-xs font-black'
+                      : 'text-slate-400 hover:text-white hover:bg-slate-700/60'
+                  }`}
+                >
+                  {labels[p]}
+                </button>
+              );
+            })}
+          </div>
 
-        {/* Botão Novo Pedido */}
-        {onNovoPedidoClick && (
           <button
             type="button"
-            onClick={onNovoPedidoClick}
-            className="px-3 py-1.5 rounded-xl bg-blue-600 hover:bg-blue-500 text-white text-xs font-bold flex items-center gap-1.5 shadow-xs transition-all active:scale-95 shrink-0"
+            onClick={exportarCSV}
+            className="flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-bold transition-all shadow-xs active:scale-95 shrink-0 cursor-pointer"
+            title="Exportar pedidos do período em CSV"
           >
-            <PlusCircle className="w-3.5 h-3.5" />
-            <span>Novo Pedido</span>
+            <Download className="w-3.5 h-3.5" />
+            <span className="hidden sm:inline">Exportar CSV</span>
           </button>
-        )}
+        </div>
       </TopBarActions>
 
-      {/* Sub-Navegação Oficial em Pílulas na Barra Superior */}
-      <TopBarTabs>
-        <SegmentedTabs
-          tabs={tabsGerente}
-          activeTab={gerenteSubTab}
-          onChange={(tab) => setGerenteSubTab(tab)}
-          variant="topbar"
-          size="sm"
-        />
-      </TopBarTabs>
-
-      {/* KPI CARDS (Executivo) */}
+      {/* KPI CARDS (apenas ENTREGUE / CONCLUIDO para faturamento) */}
       <div className="grid grid-cols-2 lg:grid-cols-4 gap-3 sm:gap-4">
-        {/* KPI 1: Faturamento Total */}
         <div className="bg-[#eaecf0] rounded-xl p-4 border border-slate-200 shadow-xs flex flex-col justify-between">
           <div className="flex items-center justify-between">
-            <span className="text-[11px] font-bold text-slate-500 uppercase tracking-wider">Faturamento Bruto</span>
+            <span className="text-[11px] font-bold text-slate-500 uppercase tracking-wider">Faturamento Realizado</span>
             <div className="h-7 w-7 rounded-lg bg-emerald-100 text-emerald-700 flex items-center justify-center font-bold">
               <DollarSign className="w-4 h-4" />
             </div>
@@ -695,14 +579,13 @@ export const DashboardGerente: React.FC<Props> = ({
               R$ {kpis.totalVendas.toLocaleString('pt-BR', { minimumFractionDigits: 2 })}
             </span>
             <div className="flex items-center gap-1 mt-1 text-[11px] text-slate-500 font-medium">
-              <span>{kpis.totalPedidosValidos} pedidos faturados</span>
+              <span>{kpis.totalPedidosValidos} entregues/conc.</span>
               <span>•</span>
               <span className="text-emerald-700 font-bold">Ticket R$ {kpis.ticketMedio.toFixed(2)}</span>
             </div>
           </div>
         </div>
 
-        {/* KPI 2: Pedidos Concluídos e Taxa de Sucesso */}
         <div className="bg-[#eaecf0] rounded-xl p-4 border border-slate-200 shadow-xs flex flex-col justify-between">
           <div className="flex items-center justify-between">
             <span className="text-[11px] font-bold text-slate-500 uppercase tracking-wider">Entregas Realizadas</span>
@@ -712,13 +595,11 @@ export const DashboardGerente: React.FC<Props> = ({
           </div>
           <div className="mt-2">
             <div className="flex items-baseline gap-1.5">
-              <span className="text-xl sm:text-2xl font-black text-slate-900">
-                {kpis.concluidos + kpis.entregues}
-              </span>
+              <span className="text-xl sm:text-2xl font-black text-slate-900">{kpis.concluidos + kpis.entregues}</span>
               <span className="text-xs text-slate-500 font-bold">/ {kpis.totalPedidosCount} pedidos</span>
             </div>
             <div className="flex items-center gap-1.5 mt-1 text-[11px]">
-              <span className="text-sky-600 font-bold">{kpis.emRota} em rota</span>
+              <span className="text-sky-600 font-bold">{kpis.emRota} rota</span>
               <span>•</span>
               <span className="text-amber-600 font-bold">{kpis.pendentes} base</span>
               <span>•</span>
@@ -727,7 +608,6 @@ export const DashboardGerente: React.FC<Props> = ({
           </div>
         </div>
 
-        {/* KPI 3: Vasilhames Recolhidos (se módulo vasilhames) ou Itens Vendidos */}
         {temVasilhames ? (
           <div className="bg-[#eaecf0] rounded-xl p-4 border border-slate-200 shadow-xs flex flex-col justify-between">
             <div className="flex items-center justify-between">
@@ -739,83 +619,83 @@ export const DashboardGerente: React.FC<Props> = ({
             <div className="mt-2">
               <div className="flex items-baseline gap-2">
                 <span className="text-xl sm:text-2xl font-black text-slate-900">
-                  {kpis.cascosP13Recolhidos + kpis.cascosP20LRecolhidos}
+                  {kpis.cascosP13Recolhidos + kpis.cascosP20LRecolhidos + kpis.cascosP45Recolhidos}
                 </span>
                 <span className="text-xs text-amber-700 font-bold">vasilhames</span>
               </div>
               <div className="flex items-center gap-2 mt-1 text-[11px] text-slate-600 font-medium">
-                <span>P13 Gás: <strong>{kpis.cascosP13Recolhidos}</strong></span>
+                <span>P13: <strong>{kpis.cascosP13Recolhidos}</strong></span>
                 <span>•</span>
-                <span>Água 20L: <strong>{kpis.cascosP20LRecolhidos}</strong></span>
+                <span>20L: <strong>{kpis.cascosP20LRecolhidos}</strong></span>
+                {kpis.cascosP45Recolhidos > 0 && (
+                  <>
+                    <span>•</span>
+                    <span>P45: <strong>{kpis.cascosP45Recolhidos}</strong></span>
+                  </>
+                )}
               </div>
             </div>
           </div>
         ) : (
           <div className="bg-[#eaecf0] rounded-xl p-4 border border-slate-200 shadow-xs flex flex-col justify-between">
             <div className="flex items-center justify-between">
-              <span className="text-[11px] font-bold text-slate-500 uppercase tracking-wider">Itens Vendidos</span>
+              <span className="text-[11px] font-bold text-slate-500 uppercase tracking-wider">Itens Entregues</span>
               <div className="h-7 w-7 rounded-lg bg-amber-100 text-amber-800 flex items-center justify-center font-bold">
                 <Layers className="w-4 h-4" />
               </div>
             </div>
             <div className="mt-2">
-              <div className="flex items-baseline gap-2">
-                <span className="text-xl sm:text-2xl font-black text-slate-900">
-                  {kpis.totalItensVendidos}
-                </span>
-                <span className="text-xs text-amber-700 font-bold">unidades</span>
-              </div>
-              <div className="flex items-center gap-2 mt-1 text-[11px] text-slate-600 font-medium">
-                <span>
-                  Média:{' '}
-                  <strong>
-                    {kpis.totalPedidosValidos > 0
-                      ? (kpis.totalItensVendidos / kpis.totalPedidosValidos).toFixed(1)
-                      : '0.0'}
-                  </strong>{' '}
-                  itens/pedido
-                </span>
-              </div>
+              <span className="text-xl sm:text-2xl font-black text-slate-900">{kpis.totalItensVendidos}</span>
+              <span className="text-xs text-amber-700 font-bold ml-1.5">unidades</span>
             </div>
           </div>
         )}
 
-        {/* KPI 4: Arrecadação em Dinheiro na Mão */}
         <div className="bg-[#eaecf0] rounded-xl p-4 border border-slate-200 shadow-xs flex flex-col justify-between">
           <div className="flex items-center justify-between">
-            <span className="text-[11px] font-bold text-slate-500 uppercase tracking-wider">Dinheiro em Caixa</span>
+            <span className="text-[11px] font-bold text-slate-500 uppercase tracking-wider">
+              {dreCompleto ? 'Lucro Líquido (DRE)' : 'Dinheiro Faturado'}
+            </span>
             <div className="h-7 w-7 rounded-lg bg-emerald-100 text-emerald-800 flex items-center justify-center font-bold">
               <DollarSign className="w-4 h-4" />
             </div>
           </div>
           <div className="mt-2">
-            <span className="text-xl sm:text-2xl font-black text-slate-900">
-              R$ {kpis.porFormaPagamento.DINHEIRO.total.toLocaleString('pt-BR', { minimumFractionDigits: 2 })}
-            </span>
-            <div className="flex items-center gap-2 mt-1 text-[11px] text-slate-500 font-medium">
-              <span>PIX: <strong className="text-slate-800">R$ {kpis.porFormaPagamento.PIX.total.toFixed(0)}</strong></span>
-              <span>•</span>
-              <span>Cartões: <strong className="text-slate-800">R$ {(kpis.porFormaPagamento.CARTAO_DEBITO.total + kpis.porFormaPagamento.CARTAO_CREDITO.total).toFixed(0)}</strong></span>
-            </div>
+            {dreCompleto ? (
+              <>
+                <span className={`text-xl sm:text-2xl font-black ${dreCompleto.lucroLiquido >= 0 ? 'text-emerald-700' : 'text-rose-700'}`}>
+                  R$ {dreCompleto.lucroLiquido.toLocaleString('pt-BR', { minimumFractionDigits: 2 })}
+                </span>
+                <div className="text-[11px] text-slate-500 font-medium mt-1">
+                  Margem Líq.: <strong>{dreCompleto.margemLiquidaPercent.toFixed(1)}%</strong> • CMV R$ {dreCompleto.cmvEstimado.toFixed(0)}
+                </div>
+              </>
+            ) : (
+              <>
+                <span className="text-xl sm:text-2xl font-black text-slate-900">
+                  R$ {kpis.porFormaPagamento.DINHEIRO.total.toLocaleString('pt-BR', { minimumFractionDigits: 2 })}
+                </span>
+                <div className="flex items-center gap-2 mt-1 text-[11px] text-slate-500 font-medium">
+                  <span>PIX: <strong>R$ {kpis.porFormaPagamento.PIX.total.toFixed(0)}</strong></span>
+                  <span>•</span>
+                  <span>Cartões: <strong>R$ {(kpis.porFormaPagamento.CARTAO_DEBITO.total + kpis.porFormaPagamento.CARTAO_CREDITO.total).toFixed(0)}</strong></span>
+                </div>
+              </>
+            )}
           </div>
         </div>
       </div>
 
-      {/* CONTEÚDO DA ABA 1: DASHBOARD & GRÁFICOS INTERATIVOS */}
-      {gerenteSubTab === 'dashboard' && (
+      {secao === 'dashboard' && (
         <div className="space-y-4">
-          {/* Linha 1 de Gráficos: Vendas por Hora e Mix de Pagamento */}
           <div className="grid grid-cols-1 lg:grid-cols-3 gap-4">
-            {/* Gráfico 1: Evolução de Vendas por Hora */}
             <div className="lg:col-span-2 bg-[#eaecf0] rounded-xl p-4 border border-slate-200 shadow-xs">
               <div className="flex items-center justify-between mb-3">
                 <div>
-                  <h3 className="font-bold text-sm text-slate-900">Evolução do Faturamento por Horário</h3>
-                  <p className="text-[11px] text-slate-500">Picos de pedidos e faturamento ao longo do expediente</p>
+                  <h3 className="font-bold text-sm text-slate-900">Evolução do Faturamento Realizado por Horário</h3>
+                  <p className="text-[11px] text-slate-500">Apenas pedidos entregues e concluídos</p>
                 </div>
-                <span className="text-[11px] font-bold text-blue-600 bg-blue-50 px-2 py-0.5 rounded">
-                  Faturamento (R$)
-                </span>
+                <span className="text-[11px] font-bold text-blue-600 bg-blue-50 px-2 py-0.5 rounded">Faturamento (R$)</span>
               </div>
               <div className="h-64 w-full">
                 <ResponsiveContainer width="100%" height="100%">
@@ -834,40 +714,23 @@ export const DashboardGerente: React.FC<Props> = ({
                         name === 'faturamento' ? `R$ ${Number(val).toFixed(2)}` : val,
                         name === 'faturamento' ? 'Faturamento' : 'Pedidos',
                       ]}
-                      labelFormatter={(label) => `Horário: ${label}`}
                       contentStyle={{ backgroundColor: '#0f172a', borderRadius: '8px', color: '#fff', fontSize: '11px', border: 'none' }}
                     />
-                    <Area
-                      type="monotone"
-                      dataKey="faturamento"
-                      stroke="#2563eb"
-                      strokeWidth={2.5}
-                      fillOpacity={1}
-                      fill="url(#corFaturamento)"
-                    />
+                    <Area type="monotone" dataKey="faturamento" stroke="#2563eb" strokeWidth={2.5} fillOpacity={1} fill="url(#corFaturamento)" />
                   </AreaChart>
                 </ResponsiveContainer>
               </div>
             </div>
 
-            {/* Gráfico 2: Meios de Pagamento (Donut Pie) */}
             <div className="bg-[#eaecf0] rounded-xl p-4 border border-slate-200 shadow-xs flex flex-col justify-between">
               <div>
                 <h3 className="font-bold text-sm text-slate-900">Distribuição por Forma de Pagamento</h3>
-                <p className="text-[11px] text-slate-500">Participação de cada meio no faturamento</p>
+                <p className="text-[11px] text-slate-500">Participação real dos pedidos concluídos</p>
               </div>
               <div className="h-52 w-full my-auto">
                 <ResponsiveContainer width="100%" height="100%">
                   <PieChart>
-                    <Pie
-                      data={dadosMeiosPagamento}
-                      cx="50%"
-                      cy="50%"
-                      innerRadius={50}
-                      outerRadius={75}
-                      paddingAngle={3}
-                      dataKey="valor"
-                    >
+                    <Pie data={dadosMeiosPagamento} cx="50%" cy="50%" innerRadius={50} outerRadius={75} paddingAngle={3} dataKey="valor">
                       {dadosMeiosPagamento.map((entry, index) => (
                         <Cell key={`cell-${index}`} fill={entry.color} />
                       ))}
@@ -891,15 +754,11 @@ export const DashboardGerente: React.FC<Props> = ({
             </div>
           </div>
 
-          {/* Linha 2 de Gráficos: Faturamento por Categoria e Vendas por Bairro */}
           <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
-            {/* Gráfico 3: Vendas por Categoria de Produto */}
             <div className={`${temDelivery ? '' : 'lg:col-span-2 '}bg-[#eaecf0] rounded-xl p-4 border border-slate-200 shadow-xs`}>
-              <div className="flex items-center justify-between mb-3">
-                <div>
-                  <h3 className="font-bold text-sm text-slate-900">Faturamento por Categoria de Produto</h3>
-                  <p className="text-[11px] text-slate-500">Volume financeiro gerado por linha de produtos</p>
-                </div>
+              <div className="mb-3">
+                <h3 className="font-bold text-sm text-slate-900">Faturamento por Categoria de Produto</h3>
+                <p className="text-[11px] text-slate-500">Volume financeiro gerado por linha de produtos</p>
               </div>
               <div className="h-60 w-full">
                 <ResponsiveContainer width="100%" height="100%">
@@ -921,22 +780,15 @@ export const DashboardGerente: React.FC<Props> = ({
               </div>
             </div>
 
-            {/* Gráfico 4: Faturamento por Bairro / Região (apenas com Delivery ativo) */}
             {temDelivery && (
               <div className="bg-[#eaecf0] rounded-xl p-4 border border-slate-200 shadow-xs">
-                <div className="flex items-center justify-between mb-3">
-                  <div>
-                    <h3 className="font-bold text-sm text-slate-900">Demanda por Bairro de Entrega</h3>
-                    <p className="text-[11px] text-slate-500">Bairros com maior concentração de faturamento</p>
-                  </div>
+                <div className="mb-3">
+                  <h3 className="font-bold text-sm text-slate-900">Demanda por Bairro de Entrega</h3>
+                  <p className="text-[11px] text-slate-500">Bairros com maior concentração de faturamento</p>
                 </div>
                 <div className="h-60 w-full">
                   <ResponsiveContainer width="100%" height="100%">
-                    <BarChart
-                      layout="vertical"
-                      data={dadosPorBairro.slice(0, 6)}
-                      margin={{ top: 5, right: 20, left: 20, bottom: 5 }}
-                    >
+                    <BarChart layout="vertical" data={dadosPorBairro.slice(0, 6)} margin={{ top: 5, right: 20, left: 20, bottom: 5 }}>
                       <CartesianGrid strokeDasharray="3 3" horizontal={false} stroke="#e2e8f0" />
                       <XAxis type="number" stroke="#94a3b8" fontSize={10} tickFormatter={(v) => `R$${v}`} />
                       <YAxis dataKey="bairro" type="category" stroke="#475569" fontSize={10} width={90} tickLine={false} />
@@ -954,250 +806,14 @@ export const DashboardGerente: React.FC<Props> = ({
         </div>
       )}
 
-      {/* CONTEÚDO DA ABA 2: CENTRAL DE GESTÃO & CORREÇÃO DE PEDIDOS */}
-      {gerenteSubTab === 'pedidos' && (
+      {/* ABA 2: PRODUTIVIDADE ENRIQUECIDA DOS ENTREGADORES */}
+      {secao === 'entregadores' && (
         <div className="bg-[#eaecf0] rounded-xl shadow-xs border border-slate-200 p-4 space-y-4">
-          
-          {/* Barra de Filtros e Busca */}
-          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-2.5 bg-slate-50 p-3 rounded-lg border border-slate-200 text-xs">
-            {/* Campo de Busca */}
-            <div className="relative">
-              <label className="block text-[10px] font-bold text-slate-500 uppercase mb-1">Buscar Pedido</label>
-              <div className="relative">
-                <Search className="w-4 h-4 text-slate-400 absolute left-2.5 top-2" />
-                <input
-                  type="text"
-                  placeholder="Código #1041, Cliente, Rua..."
-                  value={buscaTexto}
-                  onChange={(e) => setBuscaTexto(e.target.value)}
-                  className="w-full bg-[#eaecf0] border border-slate-300 rounded-md pl-8 pr-3 py-1.5 text-slate-900 focus:ring-2 focus:ring-blue-500 focus:outline-hidden"
-                />
-              </div>
-            </div>
-
-            {/* Filtro Status */}
-            <div>
-              <label className="block text-[10px] font-bold text-slate-500 uppercase mb-1">Status</label>
-              <select
-                value={filtroStatus}
-                onChange={(e) => setFiltroStatus(e.target.value)}
-                className="w-full bg-[#eaecf0] border border-slate-300 rounded-md px-2.5 py-1.5 text-slate-900 font-semibold focus:ring-2 focus:ring-blue-500"
-              >
-                <option value="TODOS">Todos os Status</option>
-                <option value="PENDENTE">🟡 PENDENTE</option>
-                <option value="EM_ROTA">🔵 EM ROTA</option>
-                <option value="ENTREGUE">🟢 ENTREGUE</option>
-                <option value="CONCLUIDO">🏁 CONCLUÍDO</option>
-                <option value="CANCELADO">🔴 CANCELADO</option>
-              </select>
-            </div>
-
-            {/* Filtro Pagamento */}
-            <div>
-              <label className="block text-[10px] font-bold text-slate-500 uppercase mb-1">Forma de Pagamento</label>
-              <select
-                value={filtroPagamento}
-                onChange={(e) => setFiltroPagamento(e.target.value)}
-                className="w-full bg-[#eaecf0] border border-slate-300 rounded-md px-2.5 py-1.5 text-slate-900 font-semibold focus:ring-2 focus:ring-blue-500"
-              >
-                <option value="TODOS">Todas as Formas</option>
-                <option value="PIX">⚡ PIX</option>
-                <option value="DINHEIRO">💵 Dinheiro</option>
-                <option value="CARTAO_DEBITO">💳 Cartão Débito</option>
-                <option value="CARTAO_CREDITO">💳 Cartão Crédito</option>
-                <option value="A_PRAZO_FIADO">📝 A Prazo / Fiado</option>
-              </select>
-            </div>
-
-            {/* Filtro Entregador */}
-            <div>
-              <label className="block text-[10px] font-bold text-slate-500 uppercase mb-1">Entregador</label>
-              <select
-                value={filtroEntregador}
-                onChange={(e) => setFiltroEntregador(e.target.value)}
-                className="w-full bg-[#eaecf0] border border-slate-300 rounded-md px-2.5 py-1.5 text-slate-900 font-semibold focus:ring-2 focus:ring-blue-500"
-              >
-                <option value="TODOS">Todos os Entregadores</option>
-                <option value="SEM_ENTREGADOR">-- Sem Entregador (Base) --</option>
-                {entregadores.map((ent) => (
-                  <option key={ent.id} value={ent.id}>
-                    {ent.nome}
-                  </option>
-                ))}
-              </select>
-            </div>
-          </div>
-
-          {/* Tabela de Pedidos */}
-          <div className="overflow-x-auto border border-slate-200 rounded-lg">
-            <table className="w-full text-left text-xs border-collapse">
-              <thead className="bg-slate-900 text-white font-bold">
-                <tr>
-                  <th className="py-2 px-3">Código / Data</th>
-                  <th className="py-2 px-3">Cliente & Bairro</th>
-                  <th className="py-2 px-3">Itens do Pedido</th>
-                  <th className="py-2 px-3">Status</th>
-                  <th className="py-2 px-3">Entregador</th>
-                  <th className="py-2 px-3">Pagamento</th>
-                  <th className="py-2 px-3 text-right">Total (R$)</th>
-                  <th className="py-2 px-3 text-center w-32">Ações Gerente</th>
-                </tr>
-              </thead>
-              <tbody className="divide-y divide-slate-200 bg-[#eaecf0]">
-                {pedidosTabela.length === 0 ? (
-                  <tr>
-                    <td colSpan={8} className="py-6 px-3 text-center text-slate-500 font-medium">
-                      Nenhum pedido encontrado para os filtros selecionados.
-                    </td>
-                  </tr>
-                ) : (
-                  pedidosTabela.map((p) => {
-                    const horaFormatada = new Date(p.criadoEm).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
-                    const forma = p.formaPagamentoRealizada || p.formaPagamentoPrevista;
-
-                    return (
-                      <tr key={p.id} className="hover:bg-slate-50 transition-colors">
-                        {/* Código / Data */}
-                        <td className="py-1.5 px-3 whitespace-nowrap">
-                          <div className="font-black text-slate-900">{p.codigo}</div>
-                          <span className="text-[10px] text-slate-500 font-semibold">{horaFormatada} • v#{p.versao}</span>
-                        </td>
-
-                        {/* Cliente & Bairro */}
-                        <td className="py-1.5 px-3">
-                          <div className="font-bold text-slate-900">{p.cliente?.nome}</div>
-                          <div className="text-[11px] text-slate-600 truncate max-w-[200px]">
-                            {p.cliente?.endereco}, {p.cliente?.numero} ({p.cliente?.bairroNome})
-                          </div>
-                        </td>
-
-                        {/* Itens */}
-                        <td className="py-1.5 px-3">
-                          <div className="text-[11px] text-slate-800 font-medium line-clamp-2 max-w-[220px]">
-                            {p.itens.map((it) => `${it.quantidade}x ${it.nomeProduto}`).join(', ')}
-                          </div>
-                          {p.itens.some((it) => it.vasilhamesRecolhidosEsperados > 0) && (
-                            <span className="inline-flex items-center gap-1 text-[10px] text-amber-700 font-bold mt-0.5">
-                              <Layers className="w-3 h-3" /> Exige recolhimento de casco
-                            </span>
-                          )}
-                        </td>
-
-                        {/* Status */}
-                        <td className="py-1.5 px-3 whitespace-nowrap">
-                          <span
-                            className={`px-2 py-0.5 rounded text-[10px] font-black uppercase tracking-wider ${
-                              p.status === 'CONCLUIDO'
-                                ? 'bg-emerald-100 text-emerald-800 border border-emerald-300'
-                                : p.status === 'EM_ROTA'
-                                ? 'bg-sky-100 text-sky-800 border border-sky-300'
-                                : p.status === 'ENTREGUE'
-                                ? 'bg-amber-100 text-amber-800 border border-amber-300'
-                                : p.status === 'CANCELADO'
-                                ? 'bg-rose-100 text-rose-800 border border-rose-300'
-                                : 'bg-slate-200 text-slate-800'
-                            }`}
-                          >
-                            {p.status}
-                          </span>
-                        </td>
-
-                        {/* Entregador */}
-                        <td className="py-1.5 px-3 whitespace-nowrap">
-                          {p.entregadorNome ? (
-                            <span className="font-bold text-slate-800 text-[11px] flex items-center gap-1">
-                              <Truck className="w-3 h-3 text-blue-600" />
-                              {p.entregadorNome.split('(')[0]}
-                            </span>
-                          ) : (
-                            <span className="text-[11px] text-slate-400 italic font-medium">Não atribuído</span>
-                          )}
-                        </td>
-
-                        {/* Pagamento */}
-                        <td className="py-1.5 px-3 whitespace-nowrap">
-                          <span className="font-bold text-slate-900 text-[11px]">
-                            {forma === 'PIX'
-                              ? '⚡ PIX'
-                              : forma === 'DINHEIRO'
-                              ? '💵 Dinheiro'
-                              : forma === 'CARTAO_DEBITO'
-                              ? '💳 Débito'
-                              : forma === 'CARTAO_CREDITO'
-                              ? '💳 Crédito'
-                              : '📝 Fiado'}
-                          </span>
-                          {p.trocoPara && (
-                            <div className="text-[10px] text-amber-700 font-semibold">
-                              Troco p/ R$ {p.trocoPara.toFixed(2)}
-                            </div>
-                          )}
-                        </td>
-
-                        {/* Total */}
-                        <td className="py-1.5 px-3 text-right whitespace-nowrap">
-                          <strong className="text-slate-950 text-sm font-black">
-                            R$ {p.total.toFixed(2)}
-                          </strong>
-                          {p.desconto > 0 && (
-                            <div className="text-[10px] text-rose-600 font-bold">
-                              Desc: -R$ {p.desconto.toFixed(2)}
-                            </div>
-                          )}
-                        </td>
-
-                        {/* Ações do Gerente */}
-                        <td className="py-1.5 px-3 text-center whitespace-nowrap">
-                          <div className="flex items-center justify-center gap-1">
-                            {/* Botão Editar / Corrigir */}
-                            <button
-                              type="button"
-                              onClick={() => handleAbrirEdicao(p)}
-                              title="Corrigir / Editar Pedido"
-                              className="p-1.5 rounded-md bg-blue-50 text-blue-700 hover:bg-blue-600 hover:text-white transition-colors border border-blue-200"
-                            >
-                              <Edit3 className="w-3.5 h-3.5" />
-                            </button>
-
-                            {/* Botão Imprimir */}
-                            <button
-                              type="button"
-                              onClick={() => onVisualizarComanda(p)}
-                              title="Reimprimir Comanda Térmica"
-                              className="p-1.5 rounded-md bg-slate-100 text-slate-700 hover:bg-slate-800 hover:text-white transition-colors border border-slate-200"
-                            >
-                              <Printer className="w-3.5 h-3.5" />
-                            </button>
-
-                            {/* Botão Excluir */}
-                            <button
-                              type="button"
-                              onClick={() => handleExcluirPedido(p)}
-                              title="Excluir Registro"
-                              className="p-1.5 rounded-md bg-rose-50 text-rose-600 hover:bg-rose-600 hover:text-white transition-colors border border-rose-200"
-                            >
-                              <Trash2 className="w-3.5 h-3.5" />
-                            </button>
-                          </div>
-                        </td>
-                      </tr>
-                    );
-                  })
-                )}
-              </tbody>
-            </table>
-          </div>
-        </div>
-      )}
-
-      {/* CONTEÚDO DA ABA 3: PRODUTIVIDADE DOS ENTREGADORES */}
-      {gerenteSubTab === 'entregadores' && (
-        <div className="bg-[#eaecf0] rounded-xl shadow-xs border border-slate-200 p-4 space-y-4">
-          <div className="flex items-center justify-between">
-            <div>
-              <h3 className="font-bold text-sm text-slate-900">Produtividade e Auditoria de Entregadores</h3>
-              <p className="text-xs text-slate-500">Controle de entregas, faturamento e prestação de contas de dinheiro e cascos</p>
-            </div>
+          <div>
+            <h3 className="font-bold text-sm text-slate-900">Produtividade, KM, Tempo Médio e Auditoria de Caixa</h3>
+            <p className="text-xs text-slate-500">
+              Cruzamento de entregas concluídas com jornadas/odômetro, tempo de rota, devoluções e quebras de caixa.
+            </p>
           </div>
 
           <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
@@ -1219,23 +835,59 @@ export const DashboardGerente: React.FC<Props> = ({
                 </div>
 
                 <div className="grid grid-cols-2 gap-2 pt-2 border-t border-slate-200 text-xs">
-                  <div className="bg-[#eaecf0] p-2 rounded border border-slate-200">
-                    <span className="text-[10px] text-slate-500 font-bold block">Faturamento Gerado</span>
+                  <div className="bg-white p-2 rounded border border-slate-200">
+                    <span className="text-[10px] text-slate-500 font-bold block">Faturamento</span>
                     <strong className="text-slate-900 text-sm">R$ {ent.faturamentoTotal.toFixed(2)}</strong>
                   </div>
-                  <div className="bg-[#eaecf0] p-2 rounded border border-slate-200">
-                    <span className="text-[10px] text-slate-500 font-bold block">Dinheiro Vivo na Mão</span>
+                  <div className="bg-white p-2 rounded border border-slate-200">
+                    <span className="text-[10px] text-slate-500 font-bold block">Em Dinheiro</span>
                     <strong className="text-emerald-700 text-sm">R$ {ent.totalDinheiro.toFixed(2)}</strong>
+                  </div>
+                  <div className="bg-white p-2 rounded border border-slate-200">
+                    <span className="text-[10px] text-slate-500 font-bold flex items-center gap-1">
+                      <Gauge className="w-3 h-3 text-blue-500" /> KM Rodados
+                    </span>
+                    <strong className="text-slate-900 font-mono">{ent.kmRodados.toFixed(1)} km</strong>
+                  </div>
+                  <div className="bg-white p-2 rounded border border-slate-200">
+                    <span className="text-[10px] text-slate-500 font-bold flex items-center gap-1">
+                      <Clock className="w-3 h-3 text-amber-500" /> Tempo Médio
+                    </span>
+                    <strong className="text-slate-900 font-mono">
+                      {ent.tempoMedioMin !== null ? `${ent.tempoMedioMin} min` : '--'}
+                    </strong>
+                  </div>
+                  <div className="bg-white p-2 rounded border border-slate-200">
+                    <span className="text-[10px] text-slate-500 font-bold flex items-center gap-1">
+                      <RotateCcw className="w-3 h-3 text-rose-500" /> Devoluções
+                    </span>
+                    <strong className={`font-mono ${ent.devolucoesCount > 0 ? 'text-rose-700' : 'text-slate-700'}`}>
+                      {ent.devolucoesCount}
+                    </strong>
+                  </div>
+                  <div className="bg-white p-2 rounded border border-slate-200">
+                    <span className="text-[10px] text-slate-500 font-bold block">Quebra / Dif. Caixa</span>
+                    <strong
+                      className={`font-mono ${
+                        ent.quebraCaixaTotal < 0
+                          ? 'text-rose-700'
+                          : ent.quebraCaixaTotal > 0
+                          ? 'text-blue-700'
+                          : 'text-emerald-700'
+                      }`}
+                    >
+                      {ent.quebraCaixaTotal === 0 ? 'R$ 0,00' : `R$ ${ent.quebraCaixaTotal.toFixed(2)}`}
+                    </strong>
                   </div>
                   {temVasilhames && (
                     <>
-                      <div className="bg-[#eaecf0] p-2 rounded border border-slate-200">
-                        <span className="text-[10px] text-slate-500 font-bold block">Cascos P13 Recolhidos</span>
-                        <strong className="text-amber-800 text-sm">{ent.cascosP13} botijões</strong>
+                      <div className="bg-white p-2 rounded border border-slate-200">
+                        <span className="text-[10px] text-slate-500 font-bold block">Cascos P13</span>
+                        <strong className="text-amber-800">{ent.cascosP13} un</strong>
                       </div>
-                      <div className="bg-[#eaecf0] p-2 rounded border border-slate-200">
-                        <span className="text-[10px] text-slate-500 font-bold block">Cascos 20L Recolhidos</span>
-                        <strong className="text-sky-800 text-sm">{ent.cascosP20L} galões</strong>
+                      <div className="bg-white p-2 rounded border border-slate-200">
+                        <span className="text-[10px] text-slate-500 font-bold block">Galões 20L</span>
+                        <strong className="text-sky-800">{ent.cascosP20L} un</strong>
                       </div>
                     </>
                   )}
@@ -1243,8 +895,8 @@ export const DashboardGerente: React.FC<Props> = ({
 
                 {ent.emRotaCount > 0 && (
                   <div className="bg-sky-50 border border-sky-200 p-2 rounded text-[11px] text-sky-800 font-bold flex items-center justify-between">
-                    <span>Atualmente em rota na rua:</span>
-                    <span>{ent.emRotaCount} pedidos ativos</span>
+                    <span>Atualmente em rota:</span>
+                    <span>{ent.emRotaCount} pedido(s)</span>
                   </div>
                 )}
               </div>
@@ -1253,87 +905,137 @@ export const DashboardGerente: React.FC<Props> = ({
         </div>
       )}
 
-      {/* CONTEÚDO DA ABA 4: DRE & FECHAMENTO DE CAIXA */}
-      {gerenteSubTab === 'financeiro' && (
+      {/* ABA 3: DRE GERENCIAL COMPLETO & CONCILIAÇÃO */}
+      {secao === 'financeiro' && (
         <div className="bg-[#eaecf0] rounded-xl shadow-xs border border-slate-200 p-4 sm:p-6 space-y-6">
-          <div>
-            <h3 className="font-bold text-base text-slate-900">Demonstrativo Financeiro & Fechamento de Caixa</h3>
-            <p className="text-xs text-slate-500">Conciliação de recebimentos por modalidade e composição da receita da conveniência</p>
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div>
+              <h3 className="font-bold text-base text-slate-900">DRE Gerencial Completo & Conciliação de Caixa</h3>
+              <p className="text-xs text-slate-500">
+                Receita realizada (Entregues/Concluídos), CMV estimado, despesas operacionais/frota e lucro líquido.
+              </p>
+            </div>
+            {dreCompleto && (dreCompleto.produtosSemCustoCount || 0) > 0 && (
+              <span className="px-2.5 py-1 rounded-lg bg-amber-100 text-amber-900 border border-amber-300 text-[11px] font-bold">
+                ⚠️ {dreCompleto.produtosSemCustoCount} produto(s) vendidos sem Preço de Custo cadastrado
+              </span>
+            )}
           </div>
 
           <div className="grid grid-cols-1 md:grid-cols-2 gap-6">
-            {/* Tabela DRE */}
-            <div className="border border-slate-200 rounded-lg p-4 bg-slate-50 space-y-3">
+            {/* 1. DRE Completo */}
+            <div className="border border-slate-200 rounded-lg p-4 bg-slate-50 space-y-2.5">
               <h4 className="font-bold text-xs uppercase tracking-wider text-slate-700 border-b border-slate-200 pb-2">
-                1. Composição da Receita Bruta
+                1. Demonstrativo de Resultado (DRE)
               </h4>
               <div className="space-y-2 text-xs">
                 <div className="flex justify-between">
-                  <span className="text-slate-600">(+) Venda de Mercadorias e Produtos</span>
-                  <span className="font-bold text-slate-900">R$ {kpis.totalSubtotal.toFixed(2)}</span>
+                  <span className="text-slate-700">(+) Receita Bruta (Entregues/Concluídos)</span>
+                  <span className="font-bold text-slate-900">
+                    R$ {(dreCompleto ? dreCompleto.receitaBruta : kpis.totalVendas + kpis.totalDescontos).toFixed(2)}
+                  </span>
                 </div>
-                {(temDelivery || kpis.totalTaxas > 0) && (
-                  <div className="flex justify-between">
-                    <span className="text-slate-600">(+) Receita de Taxas de Entrega (Fretes)</span>
-                    <span className="font-bold text-slate-900">R$ {kpis.totalTaxas.toFixed(2)}</span>
-                  </div>
-                )}
                 <div className="flex justify-between text-rose-600">
-                  <span>(-) Descontos e Abatimentos Concedidos</span>
-                  <span className="font-bold">- R$ {kpis.totalDescontos.toFixed(2)}</span>
+                  <span>(-) Descontos e Cupons</span>
+                  <span className="font-bold">
+                    - R$ {(dreCompleto ? dreCompleto.descontosECupons : kpis.totalDescontos).toFixed(2)}
+                  </span>
                 </div>
-                <div className="flex justify-between pt-2 border-t border-slate-300 text-sm font-black text-slate-950">
-                  <span>(=) FATURAMENTO LÍQUIDO DO PERÍODO</span>
-                  <span>R$ {kpis.totalVendas.toFixed(2)}</span>
+                <div className="flex justify-between text-rose-600">
+                  <span>(-) Cashback Concedido</span>
+                  <span className="font-bold">- R$ {(dreCompleto?.cashbackConcedido ?? 0).toFixed(2)}</span>
+                </div>
+                <div className="flex justify-between pt-1.5 border-t border-slate-200 font-bold text-slate-900">
+                  <span>(=) Receita Líquida</span>
+                  <span>R$ {(dreCompleto ? dreCompleto.receitaLiquida : kpis.totalVendas).toFixed(2)}</span>
+                </div>
+                <div className="flex justify-between text-amber-800">
+                  <span>(-) CMV Estimado (Custo dos Produtos)</span>
+                  <span className="font-bold">- R$ {(dreCompleto?.cmvEstimado ?? 0).toFixed(2)}</span>
+                </div>
+                <div className="flex justify-between pt-1.5 border-t border-slate-200 font-bold text-slate-900">
+                  <span>(=) Lucro Bruto ({(dreCompleto?.margemBrutaPercent ?? 0).toFixed(1)}%)</span>
+                  <span>R$ {(dreCompleto?.lucroBruto ?? kpis.totalVendas).toFixed(2)}</span>
+                </div>
+                <div className="flex justify-between text-rose-700">
+                  <span>(-) Despesas Contas a Pagar</span>
+                  <span className="font-bold">- R$ {(dreCompleto?.despesasContasPagar ?? 0).toFixed(2)}</span>
+                </div>
+                <div className="flex justify-between text-rose-700">
+                  <span>(-) Despesas Frota (Combustível / Manut.)</span>
+                  <span className="font-bold">- R$ {(dreCompleto?.despesasFrota ?? 0).toFixed(2)}</span>
+                </div>
+                <div
+                  className={`flex justify-between pt-2 border-t-2 border-slate-300 text-sm font-black ${
+                    (dreCompleto?.lucroLiquido ?? kpis.totalVendas) >= 0 ? 'text-emerald-700' : 'text-rose-700'
+                  }`}
+                >
+                  <span>(=) LUCRO LÍQUIDO ({(dreCompleto?.margemLiquidaPercent ?? 0).toFixed(1)}%)</span>
+                  <span>R$ {(dreCompleto?.lucroLiquido ?? kpis.totalVendas).toFixed(2)}</span>
                 </div>
               </div>
             </div>
 
-            {/* Conciliação de Canais de Pagamento */}
+            {/* 2. Conciliação de Canais de Pagamento (Soma Real) */}
             <div className="border border-slate-200 rounded-lg p-4 bg-slate-50 space-y-3">
               <h4 className="font-bold text-xs uppercase tracking-wider text-slate-700 border-b border-slate-200 pb-2">
-                2. Conciliação por Meio de Recebimento
+                2. Conciliação Real por Meio de Recebimento
               </h4>
               <div className="space-y-2 text-xs">
                 <div className="flex justify-between items-center">
                   <span className="flex items-center gap-1.5 text-slate-700">
                     <span className="w-2.5 h-2.5 rounded-full bg-emerald-500"></span>
-                    Dinheiro em Espécie (Caixa Físico)
+                    Dinheiro em Espécie
                   </span>
                   <span className="font-bold text-slate-900">R$ {kpis.porFormaPagamento.DINHEIRO.total.toFixed(2)}</span>
                 </div>
                 <div className="flex justify-between items-center">
                   <span className="flex items-center gap-1.5 text-slate-700">
                     <span className="w-2.5 h-2.5 rounded-full bg-sky-500"></span>
-                    PIX (Conta Bancária Instantânea)
+                    PIX
                   </span>
                   <span className="font-bold text-slate-900">R$ {kpis.porFormaPagamento.PIX.total.toFixed(2)}</span>
                 </div>
                 <div className="flex justify-between items-center">
                   <span className="flex items-center gap-1.5 text-slate-700">
                     <span className="w-2.5 h-2.5 rounded-full bg-amber-500"></span>
-                    Cartão de Débito (Maquininha)
+                    Cartão de Débito
                   </span>
                   <span className="font-bold text-slate-900">R$ {kpis.porFormaPagamento.CARTAO_DEBITO.total.toFixed(2)}</span>
                 </div>
                 <div className="flex justify-between items-center">
                   <span className="flex items-center gap-1.5 text-slate-700">
                     <span className="w-2.5 h-2.5 rounded-full bg-purple-500"></span>
-                    Cartão de Crédito (Maquininha)
+                    Cartão de Crédito
                   </span>
                   <span className="font-bold text-slate-900">R$ {kpis.porFormaPagamento.CARTAO_CREDITO.total.toFixed(2)}</span>
                 </div>
                 <div className="flex justify-between items-center">
                   <span className="flex items-center gap-1.5 text-slate-700">
                     <span className="w-2.5 h-2.5 rounded-full bg-rose-500"></span>
-                    Contas a Receber (Fiado Clientes)
+                    A Prazo (Fiado Clientes)
                   </span>
                   <span className="font-bold text-rose-700">R$ {kpis.porFormaPagamento.A_PRAZO_FIADO.total.toFixed(2)}</span>
                 </div>
+                {kpis.porFormaPagamento.VALE_PRE_PAGO.total > 0 && (
+                  <div className="flex justify-between items-center">
+                    <span className="flex items-center gap-1.5 text-slate-700">
+                      <span className="w-2.5 h-2.5 rounded-full bg-teal-500"></span>
+                      Vale Pré-Pago
+                    </span>
+                    <span className="font-bold text-teal-700">R$ {kpis.porFormaPagamento.VALE_PRE_PAGO.total.toFixed(2)}</span>
+                  </div>
+                )}
+
                 <div className="flex justify-between pt-2 border-t border-slate-300 text-sm font-black text-slate-950">
                   <span>TOTAL CONCILIADO</span>
-                  <span>R$ {kpis.totalVendas.toFixed(2)}</span>
+                  <span>R$ {kpis.totalConciliado.toFixed(2)}</span>
                 </div>
+                {Math.abs(kpis.totalConciliado - kpis.totalVendas) > 0.05 && (
+                  <div className="text-[11px] font-bold text-rose-700 bg-rose-50 border border-rose-200 p-2 rounded-lg">
+                    Diferença de conciliação vs. total dos pedidos: R$ {(kpis.totalConciliado - kpis.totalVendas).toFixed(2)}
+                  </div>
+                )}
               </div>
             </div>
           </div>
@@ -1351,7 +1053,7 @@ export const DashboardGerente: React.FC<Props> = ({
 
             <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 text-xs">
               <div className="bg-[#eaecf0] p-2.5 rounded-lg border border-slate-200 flex justify-between items-center">
-                <span className="text-slate-600 font-semibold">💵 Em Dinheiro (Gaveta):</span>
+                <span className="text-slate-600 font-semibold">💵 Em Dinheiro:</span>
                 <strong className="text-emerald-700">R$ {resumoRecebimentosFiado.dinheiro.toFixed(2)}</strong>
               </div>
               <div className="bg-[#eaecf0] p-2.5 rounded-lg border border-slate-200 flex justify-between items-center">
@@ -1364,68 +1066,63 @@ export const DashboardGerente: React.FC<Props> = ({
               </div>
             </div>
 
-            {recebimentosFiadoPeriodo.length === 0 ? (
-              <p className="text-xs text-slate-500 italic">
-                Nenhum recebimento de fiado registrado no período selecionado.
-              </p>
-            ) : (
-              <div className="overflow-x-auto">
-                <table className="w-full text-left border-collapse text-xs">
-                  <thead>
-                    <tr className="border-b border-slate-200 text-[10px] uppercase text-slate-500">
-                      <th className="py-1.5 px-2">Data/Hora</th>
-                      <th className="py-1.5 px-2">Cliente</th>
-                      <th className="py-1.5 px-2">Forma</th>
-                      <th className="py-1.5 px-2">Operador</th>
-                      <th className="py-1.5 px-2 text-right">Valor Recebido</th>
-                      <th className="py-1.5 px-2 text-right">Saldo Restante</th>
-                    </tr>
-                  </thead>
-                  <tbody className="divide-y divide-slate-200">
-                    {recebimentosFiadoPeriodo.map((r) => (
-                      <tr key={r.id}>
-                        <td className="py-1.5 px-2 text-slate-600 font-mono">
-                          {new Date(r.criadoEm).toLocaleString('pt-BR')}
-                        </td>
-                        <td className="py-1.5 px-2 font-bold text-slate-800">{r.clienteNome}</td>
-                        <td className="py-1.5 px-2 font-semibold text-slate-700">
-                          {String(r.formaPagamento).replace(/_/g, ' ')}
-                        </td>
-                        <td className="py-1.5 px-2 text-slate-600">{r.usuarioResponsavel}</td>
-                        <td className="py-1.5 px-2 text-right font-black text-emerald-700">
-                          R$ {Number(r.valorAbatido).toFixed(2)}
-                        </td>
-                        <td className="py-1.5 px-2 text-right font-semibold text-slate-700">
-                          R$ {Number(r.saldoAtual).toFixed(2)}
-                        </td>
-                      </tr>
-                    ))}
-                  </tbody>
-                </table>
-              </div>
-            )}
+            <DataTable
+              rows={recebimentosFiadoPeriodo}
+              rowKey={(r) => r.id}
+              exportFilename="recebimentos-fiado"
+              emptyMessage="Nenhum recebimento de fiado registrado no período selecionado."
+              columns={[
+                {
+                  key: 'data',
+                  label: 'Data/Hora',
+                  type: 'date',
+                  getter: (r) => r.criadoEm,
+                  tdClassName: 'text-slate-600 dark:text-slate-300 font-mono whitespace-nowrap',
+                  render: (r) => new Date(r.criadoEm).toLocaleString('pt-BR'),
+                },
+                {
+                  key: 'cliente',
+                  label: 'Cliente',
+                  getter: (r) => r.clienteNome,
+                  tdClassName: 'font-bold text-slate-800 dark:text-slate-100',
+                  render: (r) => r.clienteNome,
+                },
+                {
+                  key: 'forma',
+                  label: 'Forma',
+                  getter: (r) => String(r.formaPagamento).replace(/_/g, ' '),
+                  tdClassName: 'font-semibold text-slate-700 dark:text-slate-200',
+                  render: (r) => String(r.formaPagamento).replace(/_/g, ' '),
+                },
+                {
+                  key: 'operador',
+                  label: 'Operador',
+                  getter: (r) => r.usuarioResponsavel,
+                  tdClassName: 'text-slate-600 dark:text-slate-300',
+                  render: (r) => r.usuarioResponsavel,
+                },
+                {
+                  key: 'valorAbatido',
+                  label: 'Valor Recebido',
+                  type: 'currency',
+                  align: 'right',
+                  getter: (r) => Number(r.valorAbatido) || 0,
+                  tdClassName: 'font-black text-emerald-700 dark:text-emerald-400 whitespace-nowrap',
+                  render: (r) => `R$ ${Number(r.valorAbatido).toFixed(2)}`,
+                },
+                {
+                  key: 'saldoAtual',
+                  label: 'Saldo Restante',
+                  type: 'currency',
+                  align: 'right',
+                  getter: (r) => Number(r.saldoAtual) || 0,
+                  tdClassName: 'font-semibold text-slate-700 dark:text-slate-200 whitespace-nowrap',
+                  render: (r) => `R$ ${Number(r.saldoAtual).toFixed(2)}`,
+                },
+              ] as DataTableColumn<any>[]}
+            />
           </div>
         </div>
-      )}
-
-      {/* Modal de Edição de Pedido */}
-      {pedidoParaEditar && (
-        <ModalEditarPedido
-          pedido={pedidoParaEditar}
-          produtos={produtos}
-          bairros={bairros}
-          entregadores={entregadores}
-          clientes={clientes}
-          isOpen={modalEdicaoAberto}
-          onClose={() => {
-            setModalEdicaoAberto(false);
-            setPedidoParaEditar(null);
-          }}
-          onSalvar={handleSalvarEdicaoPedido}
-          onCancelarPedido={handleCancelarPedido}
-          onReabrirPedido={handleReabrirPedido}
-          onImprimirComanda={onVisualizarComanda}
-        />
       )}
     </div>
   );

@@ -1,13 +1,36 @@
 import React, { useState, useRef, useEffect, useMemo } from 'react';
 import { LocationPickerMap } from './LocationPickerMap';
+import { MapaExtensaoBairros } from './MapaExtensaoBairros';
 import { useModules } from '../contexts/TenantContext';
-import { diasDividaFiado, faixaFiado, textoPedidoRecorrente, textoSaldoCasco, unificarSaldoCasco } from '../lib/operacaoRegras';
-import { BairroTaxa, Cliente, Colaborador, Entregador, FormaPagamento, Pedido, Produto, TipoVasilhame, Usuario, Veiculo, ItemEstruturaProduto, TipoItemProduto } from '../types';
+import { textoPedidoRecorrente, textoSaldoCasco, unificarSaldoCasco } from '../lib/operacaoRegras';
+import { normalizarCodigoProduto, rotuloProduto } from '../lib/produto';
+import {
+  fatorUnidadeInsumo,
+  quantidadePorUnidadeComRendimento,
+  unidadesCompativeis,
+} from '../lib/producao';
+import {
+  BairroTaxa,
+  Cliente,
+  Colaborador,
+  Empresa,
+  Entregador,
+  ExtratoCashback,
+  FormaPagamento,
+  Pedido,
+  PedidoRecorrente,
+  Produto,
+  TipoVasilhame,
+  Usuario,
+  Veiculo,
+  ItemEstruturaProduto,
+  Role,
+} from '../types';
 import { GestaoVeiculos } from './GestaoVeiculos';
 import { GestaoColaboradores } from './GestaoColaboradores';
 import { GestaoUsuarios } from './GestaoUsuarios';
 import { GestaoCargos } from './GestaoCargos';
-import { formatarMoeda, imprimirReciboQuitacaoFiado } from '../lib/thermalPrinter';
+import { formatarDataHora, formatarMoeda } from '../lib/thermalPrinter';
 import {
   FolderKanban,
   Package,
@@ -46,12 +69,19 @@ import {
   Boxes,
   FileText,
   Briefcase,
+  Image as ImageIcon,
 } from 'lucide-react';
+import { TabelasPrecoCadastro } from './TabelasPrecoCadastro';
+import { ExcelFilterBadgeBar, ExcelTh } from './ExcelColumnFilter';
+import { DataTableFooter, RowActionItem, RowActionMenu, TABLE_TD_CLASS, TABLE_TH_CLASS, TABLE_THEAD_CLASS, TABLE_TR_CLASS, TableEmptyRow } from './DataTable';
+import { useExcelGrid } from '../lib/excelGrid';
+import { obterPrecoProdutoTabela, obterTabelasPrecoEmpresa } from '../lib/tabelasPreco';
 import { ModalImportarProdutosErp } from './ModalImportarProdutosErp';
+import { AbaModalProduto, ModalProduto } from './ModalProduto';
 import { ModuloHeader } from './ModuloHeader';
 import { MainTab } from './Navbar';
 import { TopBarActions, TopBarTabs } from './TopBarPortal';
-import { SegmentedTabs, TabItem } from './SegmentedTabs';
+import { SegmentedTabs } from './SegmentedTabs';
 import { useFeedback } from './FeedbackSystem';
 import {
   apenasDigitos,
@@ -77,6 +107,8 @@ interface Props {
   colaboradores?: Colaborador[];
   usuarios?: Usuario[];
   usuarioLogado?: Usuario | null;
+  empresaAtual?: Empresa | null;
+  onAtualizarEmpresa?: (dadosEmpresa: any) => Promise<any>;
   activeTab?: MainTab;
   setActiveTab?: (tab: MainTab) => void;
   isSuperAdmin?: boolean;
@@ -100,10 +132,65 @@ interface Props {
   onExcluirUsuario?: (id: string) => Promise<void>;
   onImportarProdutosErp?: (produtosImportados: any[]) => Promise<void>;
   onClienteAtualizado?: () => Promise<void> | void;
+  secao?: AbaCadastro;
+  subSecao?: SubAbaEquipe;
 }
 
-type AbaCadastro = 'PRODUTOS' | 'CLIENTES' | 'EQUIPE' | 'VEICULOS' | 'BAIRROS';
+type AbaCadastro = 'PRODUTOS' | 'TABELAS' | 'CLIENTES' | 'EQUIPE' | 'VEICULOS' | 'BAIRROS';
 type SubAbaEquipe = 'COLABORADORES' | 'USUARIOS' | 'CARGOS';
+
+function validarCpfDigitos(cpfRaw: string): boolean {
+  const cpf = cpfRaw.replace(/\D/g, '');
+  if (cpf.length !== 11 || /^(\d)\1{10}$/.test(cpf)) return false;
+  let soma = 0;
+  for (let i = 0; i < 9; i++) soma += Number(cpf[i]) * (10 - i);
+  let d1 = (soma * 10) % 11;
+  if (d1 === 10) d1 = 0;
+  if (d1 !== Number(cpf[9])) return false;
+  soma = 0;
+  for (let i = 0; i < 10; i++) soma += Number(cpf[i]) * (11 - i);
+  let d2 = (soma * 10) % 11;
+  if (d2 === 10) d2 = 0;
+  return d2 === Number(cpf[10]);
+}
+
+function validarCnpjDigitos(cnpjRaw: string): boolean {
+  const cnpj = cnpjRaw.replace(/\D/g, '');
+  if (cnpj.length !== 14 || /^(\d)\1{13}$/.test(cnpj)) return false;
+  const calc = (base: string, pesos: number[]) => {
+    const soma = base.split('').reduce((acc, ch, i) => acc + Number(ch) * pesos[i], 0);
+    const resto = soma % 11;
+    return resto < 2 ? 0 : 11 - resto;
+  };
+  const d1 = calc(cnpj.slice(0, 12), [5, 4, 3, 2, 9, 8, 7, 6, 5, 4, 3, 2]);
+  const d2 = calc(cnpj.slice(0, 13), [6, 5, 4, 3, 2, 9, 8, 7, 6, 5, 4, 3, 2]);
+  return d1 === Number(cnpj[12]) && d2 === Number(cnpj[13]);
+}
+
+function validarCpfCnpjOpcional(doc?: string): string | null {
+  const clean = (doc || '').replace(/\D/g, '');
+  if (!clean) return null;
+  if (clean.length === 11) {
+    return validarCpfDigitos(clean) ? null : 'CPF inválido: dígito verificador não confere.';
+  }
+  if (clean.length === 14) {
+    return validarCnpjDigitos(clean) ? null : 'CNPJ inválido: dígito verificador não confere.';
+  }
+  return 'Documento deve ter 11 dígitos (CPF) ou 14 dígitos (CNPJ), ou ficar em branco.';
+}
+
+const UNIDADES_RECEITA = ['KG', 'G', 'L', 'ML', 'CENTO', 'UN', 'PACOTE', 'CX', 'GL'];
+
+function calcularCustoLinhaInsumo(
+  insumo: Produto | undefined,
+  qtd: number,
+  unidadeReceita: string
+): number {
+  if (!insumo) return 0;
+  const custoBase = Number(insumo.precoCusto ?? insumo.precoRecarga ?? 0);
+  const fator = fatorUnidadeInsumo(unidadeReceita, insumo.unidadeMedida);
+  return Number((custoBase * qtd * fator).toFixed(4));
+}
 
 export const CadastrosHub: React.FC<Props> = ({
   produtos,
@@ -115,8 +202,10 @@ export const CadastrosHub: React.FC<Props> = ({
   colaboradores = [],
   usuarios = [],
   usuarioLogado,
-  activeTab = 'cadastros',
-  setActiveTab = () => {},
+  empresaAtual,
+  onAtualizarEmpresa,
+  activeTab = 'cad_produtos',
+  setActiveTab = (_tab: MainTab) => {},
   isSuperAdmin = false,
   pedidosPendentesCount = 0,
   pedidosEmRotaCount = 0,
@@ -138,120 +227,59 @@ export const CadastrosHub: React.FC<Props> = ({
   onExcluirUsuario = async () => {},
   onImportarProdutosErp,
   onClienteAtualizado,
+  secao = 'PRODUTOS',
+  subSecao,
 }) => {
-  const { hasModule, empresa, refreshTenantContext } = useModules();
-  const temDelivery = hasModule('delivery_rotas');
-  const temFrota = hasModule('frota_jornadas');
+  const { hasModule, empresa } = useModules();
+  const empresaRef = empresaAtual || empresa;
+  const tabelasPreco = useMemo(() => obterTabelasPrecoEmpresa(empresaRef), [empresaRef]);
   const temVasilhames = hasModule('vasilhames');
   const temProducao = hasModule('producao');
   const temImportadorErp = hasModule('importador_erp');
+  const cidadePadraoEmpresa = empresa?.cidade || 'São Paulo';
+  const ufPadraoEmpresa = empresa?.estado || 'SP';
 
   const { toast, confirmDialog } = useFeedback();
-  const [regrasOperacao, setRegrasOperacao] = useState({
-    percentualCashback: empresa?.configuracoes?.percentualCashback ?? 0,
-    diasBloqueioFiado: empresa?.configuracoes?.diasBloqueioFiado ?? 30,
-    minutosAntecedenciaAgenda: empresa?.configuracoes?.minutosAntecedenciaAgenda ?? 40,
-    bloquearDespachoAcimaCapacidade: Boolean(empresa?.configuracoes?.bloquearDespachoAcimaCapacidade),
-  });
-  const [salvandoRegras, setSalvandoRegras] = useState(false);
-  const [abaAtiva, setAbaAtiva] = useState<AbaCadastro>('PRODUTOS');
-  const [subAbaEquipe, setSubAbaEquipe] = useState<SubAbaEquipe>('COLABORADORES');
+  const [abaAtiva, setAbaAtiva] = useState<AbaCadastro>(secao);
+  const [subAbaEquipe, setSubAbaEquipe] = useState<SubAbaEquipe>(subSecao || 'COLABORADORES');
   const [busca, setBusca] = useState('');
   const [modalErpAberto, setModalErpAberto] = useState(false);
+  const [abaProdutoModal, setAbaProdutoModal] = useState<AbaModalProduto>('dados');
+  const [modalLoteImagensAberto, setModalLoteImagensAberto] = useState(false);
+  const [carregandoLoteImagens, setCarregandoLoteImagens] = useState(false);
+  const [salvandoLoteImagens, setSalvandoLoteImagens] = useState(false);
+  const [loteImagens, setLoteImagens] = useState<
+    Array<{
+      produto: Produto;
+      candidatas: Array<{ url: string; thumbUrl: string; title: string; source: string }>;
+      selecionadaUrl: string | null;
+    }>
+  >([]);
+  const [rolesProducao, setRolesProducao] = useState<Role[]>([]);
+
+  useEffect(() => {
+    if (!temProducao) return;
+    fetch('/api/roles')
+      .then((r) => (r.ok ? r.json() : []))
+      .then((data) => setRolesProducao(Array.isArray(data) ? data.filter((r: Role) => r.isActive) : []))
+      .catch(() => {});
+  }, [temProducao]);
+  const [abaCliente, setAbaCliente] = useState<'cadastro' | 'endereco' | 'recorrencia'>('cadastro');
+
+  // Extrato Cashback do Cliente
+  const [clienteExtratoModal, setClienteExtratoModal] = useState<Cliente | null>(null);
+  const [extratoCashback, setExtratoCashback] = useState<ExtratoCashback[]>([]);
+  const [carregandoExtratoCliente, setCarregandoExtratoCliente] = useState(false);
 
   // Modals state
   const [produtoModal, setProdutoModal] = useState<Partial<Produto> | null>(null);
   const [clienteModal, setClienteModal] = useState<Partial<Cliente> | null>(null);
+  const clienteModalAberto = Boolean(clienteModal);
   const [entregadorModal, setEntregadorModal] = useState<Partial<Entregador> | null>(null);
   const [bairroModal, setBairroModal] = useState<Partial<BairroTaxa> | null>(null);
-  const [fiadoModalCliente, setFiadoModalCliente] = useState<Cliente | null>(null);
-  const [valorReceberFiado, setValorReceberFiado] = useState('');
-  const [formaReceberFiado, setFormaReceberFiado] = useState<FormaPagamento>('DINHEIRO');
-  const [imprimirReciboFiado, setImprimirReciboFiado] = useState(true);
-  const [recebendoFiado, setRecebendoFiado] = useState(false);
 
-  const handleConfirmarReceberFiado = async (e: React.FormEvent) => {
-    e.preventDefault();
-    if (!fiadoModalCliente) return;
-    const valorNum = Number(String(valorReceberFiado).replace(',', '.'));
-    if (!Number.isFinite(valorNum) || valorNum <= 0) {
-      exibirNotificacao('erro', 'Informe um valor maior que zero para receber.');
-      return;
-    }
-    setRecebendoFiado(true);
-    try {
-      const res = await fetch(`/api/clientes/${fiadoModalCliente.id}/liquidar-fiado`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          valorPago: valorNum,
-          formaPagamento: formaReceberFiado,
-          usuarioResponsavel: usuarioLogado?.nome || 'Atendente Balcão',
-        }),
-      });
-      const data = await res.json();
-      if (!res.ok) {
-        exibirNotificacao('erro', data.error || 'Erro ao registrar recebimento de fiado.');
-        return;
-      }
-      const snapshotRecibo = {
-        clienteNome: fiadoModalCliente.nome,
-        telefone: fiadoModalCliente.telefone,
-        valorPago: Number(data.valorAbatido),
-        formaPagamento: formaReceberFiado,
-        saldoAnterior: Number(data.saldoAnterior),
-        saldoAtual: Number(data.saldoAtual),
-        operador: usuarioLogado?.nome || 'Atendente Balcão',
-      };
-      exibirNotificacao(
-        'sucesso',
-        `Recebido ${formatarMoeda(data.valorAbatido)} (${formaReceberFiado.replace('_', ' ')}) de ${fiadoModalCliente.nome}. Saldo restante: ${formatarMoeda(data.saldoAtual)}.`
-      );
-      setFiadoModalCliente(null);
-      setValorReceberFiado('');
-      await onClienteAtualizado?.();
-      if (imprimirReciboFiado) {
-        imprimirReciboQuitacaoFiado(snapshotRecibo);
-      }
-    } catch (err: any) {
-      exibirNotificacao('erro', err?.message || 'Falha de conexão ao receber fiado.');
-    } finally {
-      setRecebendoFiado(false);
-    }
-  };
-
-  // Ficha Técnica e Filtro por Tipo de Produto
+  // Filtro por Tipo de Produto
   const [filtroTipoProduto, setFiltroTipoProduto] = useState<string>('TODOS');
-  const [itensEstrutura, setItensEstrutura] = useState<ItemEstruturaProduto[]>([]);
-  const [carregandoEstrutura, setCarregandoEstrutura] = useState(false);
-  const [novoInsumoId, setNovoInsumoId] = useState('');
-  const [novaQtdInsumo, setNovaQtdInsumo] = useState<number>(1);
-  const [novaUnidadeInsumo, setNovaUnidadeInsumo] = useState('KG');
-
-  const carregarEstruturaProduto = async (prodId: string) => {
-    if (!temProducao) {
-      setItensEstrutura([]);
-      return;
-    }
-    setCarregandoEstrutura(true);
-    try {
-      const res = await fetch(`/api/produtos/${prodId}/estrutura`, {
-        headers: {
-          'Content-Type': 'application/json',
-        },
-      });
-      if (res.ok) {
-        const data = await res.json();
-        setItensEstrutura(Array.isArray(data) ? data : []);
-      } else {
-        setItensEstrutura([]);
-      }
-    } catch {
-      setItensEstrutura([]);
-    } finally {
-      setCarregandoEstrutura(false);
-    }
-  };
 
   const [salvando, setSalvando] = useState(false);
   const [consultandoCnpj, setConsultandoCnpj] = useState(false);
@@ -277,8 +305,8 @@ export const CadastrosHub: React.FC<Props> = ({
     
     timeoutRef.current = setTimeout(async () => {
       setBuscandoSugestoes(true);
-      const estadoStr = clienteModal?.estado || 'SP';
-      const cidadeStr = clienteModal?.cidade || 'São Paulo';
+      const estadoStr = clienteModal?.estado || ufPadraoEmpresa;
+      const cidadeStr = clienteModal?.cidade || cidadePadraoEmpresa;
       const res = await buscarEnderecosPorRua(estadoStr, cidadeStr, rua);
       setSugestoesEndereco(res);
       setMostrarSugestoes(res.length > 0);
@@ -480,40 +508,95 @@ export const CadastrosHub: React.FC<Props> = ({
     }
   };
 
-  const handleSalvarProduto = async (e: React.FormEvent) => {
-    e.preventDefault();
-    if (!produtoModal?.nome) return;
+  const abrirExtratoCliente = async (cli: Cliente) => {
+    setClienteExtratoModal(cli);
+    setCarregandoExtratoCliente(true);
+    setExtratoCashback([]);
     try {
-      setSalvando(true);
-      const prodSalvo = await onSalvarProduto(produtoModal);
-      const targetId = produtoModal.id || (prodSalvo as Produto | undefined)?.id;
-
-      // Se for produto final e módulo produção ativo, salvar a receita
-      if (temProducao && targetId && produtoModal.tipoItem === 'PRODUTO_FINAL') {
-        const resEst = await fetch(`/api/produtos/${targetId}/estrutura`, {
-          method: 'POST',
-          headers: {
-            'Content-Type': 'application/json',
-          },
-          body: JSON.stringify({ itens: itensEstrutura }),
-        });
-        if (!resEst.ok) {
-          throw new Error('Produto salvo, mas houve erro ao gravar a Ficha Técnica.');
-        }
+      const resCash = await fetch(`/api/clientes/${cli.id}/cashback-extrato`);
+      if (resCash.ok) {
+        const dCash = await resCash.json().catch(() => []);
+        setExtratoCashback(Array.isArray(dCash) ? dCash : []);
       }
-
-      setProdutoModal(null);
-      setItensEstrutura([]);
-      exibirNotificacao(
-        'sucesso',
-        temProducao && produtoModal.tipoItem === 'PRODUTO_FINAL'
-          ? 'Produto e Ficha Técnica salvos com sucesso!'
-          : 'Produto salvo com sucesso!'
-      );
-    } catch (e: any) {
-      exibirNotificacao('erro', e.message || 'Erro ao salvar produto');
+    } catch {
+      // ignora silenciosamente mantendo vazio
     } finally {
-      setSalvando(false);
+      setCarregandoExtratoCliente(false);
+    }
+  };
+
+  const abrirLoteImagensCatalogo = async () => {
+    const semFoto = produtos
+      .filter((p) => p.tipoItem !== 'INSUMO_MATERIA_PRIMA' && p.exibirNoCatalogo !== false && !p.imagemUrl)
+      .slice(0, 15);
+    if (semFoto.length === 0) {
+      toast.sucesso('Todos os produtos do catálogo já possuem imagem!');
+      return;
+    }
+    setModalLoteImagensAberto(true);
+    setCarregandoLoteImagens(true);
+    setLoteImagens(semFoto.map((p) => ({ produto: p, candidatas: [], selecionadaUrl: null })));
+
+    const resultados: Array<{ produto: Produto; candidatas: any[]; selecionadaUrl: string | null }> = [];
+    for (let i = 0; i < semFoto.length; i += 3) {
+      const fatia = semFoto.slice(i, i + 3);
+      const bloco = await Promise.all(
+        fatia.map(async (p) => {
+          try {
+            const res = await fetch('/api/produtos/buscar-imagens', {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({
+                nome: p.nome,
+                marca: p.marca,
+                categoria: p.categoria,
+                descricao: p.descricao,
+              }),
+            });
+            const data = await res.json().catch(() => ({}));
+            const cands = Array.isArray(data.imagens) ? data.imagens.slice(0, 5) : [];
+            return {
+              produto: p,
+              candidatas: cands,
+              selecionadaUrl: cands[0]?.url || null,
+            };
+          } catch {
+            return { produto: p, candidatas: [], selecionadaUrl: null };
+          }
+        })
+      );
+      resultados.push(...bloco);
+    }
+    setLoteImagens(resultados);
+    setCarregandoLoteImagens(false);
+  };
+
+  const aplicarLoteImagens = async () => {
+    const escolhidos = loteImagens.filter((item) => item.selecionadaUrl);
+    if (escolhidos.length === 0) {
+      toast.aviso('Selecione ao menos uma imagem para aplicar.');
+      return;
+    }
+    setSalvandoLoteImagens(true);
+    let salvos = 0;
+    try {
+      for (const item of escolhidos) {
+        const impRes = await fetch('/api/produtos/importar-imagem', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ url: item.selecionadaUrl, produtoId: item.produto.id }),
+        });
+        const impData = await impRes.json().catch(() => ({}));
+        const urlFinal = impRes.ok && impData.imagemUrl ? impData.imagemUrl : item.selecionadaUrl!;
+        await onSalvarProduto({ ...item.produto, imagemUrl: urlFinal });
+        salvos += 1;
+      }
+      setModalLoteImagensAberto(false);
+      toast.sucesso(`${salvos} produto(s) atualizados com foto no catálogo!`);
+    } catch (err: any) {
+      toast.erro(err?.message || 'Erro ao aplicar fotos em lote.');
+    } finally {
+      setSalvandoLoteImagens(false);
     }
   };
 
@@ -522,10 +605,23 @@ export const CadastrosHub: React.FC<Props> = ({
   // --------------------------------------------------------------------------
   const handleSalvarCliente = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!clienteModal?.nome || !clienteModal?.telefone) return;
+    if (!clienteModal?.nome || !clienteModal?.telefone) {
+      setAbaCliente('cadastro');
+      toast.aviso('Informe nome e telefone na guia Cadastro.');
+      return;
+    }
+    const erroDoc = validarCpfCnpjOpcional(clienteModal.cpfCnpj);
+    if (erroDoc) {
+      exibirNotificacao('erro', erroDoc);
+      return;
+    }
     try {
       setSalvando(true);
-      await onSalvarCliente(clienteModal);
+      await onSalvarCliente({
+        ...clienteModal,
+        cidade: clienteModal.cidade || cidadePadraoEmpresa,
+        estado: clienteModal.estado || ufPadraoEmpresa,
+      });
       setClienteModal(null);
       exibirNotificacao('sucesso', 'Cliente salvo com sucesso!');
     } catch (e: any) {
@@ -577,20 +673,15 @@ export const CadastrosHub: React.FC<Props> = ({
   const produtosFiltrados = useMemo(() => {
     const termo = busca.toLowerCase();
     return produtos.filter((p) => {
-      if (temProducao) {
-        if (filtroTipoProduto === 'PRODUTO_FINAL' && p.tipoItem !== 'PRODUTO_FINAL') return false;
-        if (filtroTipoProduto === 'INSUMO' && p.tipoItem !== 'INSUMO_MATERIA_PRIMA') return false;
-        if (filtroTipoProduto === 'REVENDA' && p.tipoItem !== 'REVENDA' && p.tipoItem !== undefined) return false;
-      }
-
       if (!termo) return true;
       return (
         p.nome.toLowerCase().includes(termo) ||
         (p.marca || '').toLowerCase().includes(termo) ||
+        (p.categoria || '').toLowerCase().includes(termo) ||
         (p.codigo || '').toLowerCase().includes(termo)
       );
     });
-  }, [produtos, busca, filtroTipoProduto, temProducao]);
+  }, [produtos, busca]);
 
   const clientesFiltrados = useMemo(() => {
     const termo = busca.toLowerCase();
@@ -618,70 +709,86 @@ export const CadastrosHub: React.FC<Props> = ({
   const bairrosFiltrados = useMemo(() => {
     const termo = busca.toLowerCase();
     if (!termo) return bairros;
-    return bairros.filter((b) => b.nome.toLowerCase().includes(termo));
+    return bairros.filter((b) => (b.nome || '').toLowerCase().includes(termo));
   }, [bairros, busca]);
 
-  const podeGerenciarUsuarios = Boolean(
-    isSuperAdmin || usuarioLogado?.perfil === 'ADMIN' || usuarioLogado?.permissoes?.gerenciarUsuarios
+  useEffect(() => {
+    setAbaAtiva(secao);
+    setBusca('');
+  }, [secao]);
+
+  useEffect(() => {
+    if (subSecao) setSubAbaEquipe(subSecao);
+  }, [subSecao]);
+
+  const ultimoPedidoCliente = useMemo(() => {
+    const mapa = new Map<string, string>();
+    for (const pedido of pedidos) {
+      if (!pedido.clienteId || !pedido.criadoEm) continue;
+      const atual = mapa.get(pedido.clienteId);
+      if (!atual || pedido.criadoEm > atual) mapa.set(pedido.clienteId, pedido.criadoEm);
+    }
+    return mapa;
+  }, [pedidos]);
+
+  const excelProdutosGetters = useMemo(() => {
+    const base: Record<string, (p: Produto) => string | number | boolean | null | undefined> = {
+      favorito: (p) => (p.maisUtilizado ? 'Sim' : 'Não'),
+      codigo: (p) => p.codigo,
+      nome: (p) => p.nome,
+      categoria: (p) => p.categoria || 'OUTROS',
+      casco: (p) => (p.tipoVasilhame && p.tipoVasilhame !== 'NENHUM' ? p.tipoVasilhame : 'Nenhum'),
+      custo: (p) => (p.precoCusto ? Number(p.precoCusto) : null),
+      completo: (p) => (p.permiteVendaCasco ? Number(p.precoCompleto) : null),
+    };
+    for (const tab of tabelasPreco) {
+      base[`tabela_${tab.id}`] = (p) => {
+        const val = obterPrecoProdutoTabela(p, tab.id);
+        return val != null ? Number(val) : null;
+      };
+    }
+    return base;
+  }, [tabelasPreco]);
+
+  const excelProdutosTypes = useMemo(() => {
+    const types: Record<string, 'text' | 'number' | 'currency' | 'date' | 'boolean'> = {
+      custo: 'currency',
+      completo: 'currency',
+    };
+    for (const tab of tabelasPreco) {
+      types[`tabela_${tab.id}`] = 'currency';
+    }
+    return types;
+  }, [tabelasPreco]);
+
+  const excelProdutos = useExcelGrid(produtosFiltrados, excelProdutosGetters, {
+    columnTypes: excelProdutosTypes,
+    defaultPageSize: 25,
+  });
+
+  const excelClientes = useExcelGrid(
+    clientesFiltrados,
+    {
+      nome: (c) => c.nome,
+      telefone: (c) => c.telefone,
+      endereco: (c) => `${c.endereco || ''}${c.numero ? `, ${c.numero}` : ''}`.trim(),
+      bairro: (c) => c.bairroNome || '',
+      cascos: (c) => textoSaldoCasco(unificarSaldoCasco(c.vasilhamesComCliente, c.vasilhamesPendentes)),
+      pedidos: (c) => c.totalPedidos || 0,
+    },
+    { columnTypes: { pedidos: 'number' }, defaultPageSize: 25 }
   );
 
-  const subTabsEquipe = useMemo<TabItem<SubAbaEquipe>[]>(() => {
-    const subs: TabItem<SubAbaEquipe>[] = [];
-    if (temFrota) {
-      subs.push({ id: 'COLABORADORES', label: 'Colaboradores (RH)', badge: colaboradores.length, icon: UserCheck });
-    }
-    if (podeGerenciarUsuarios) {
-      subs.push({ id: 'USUARIOS', label: 'Usuários & Permissões', badge: usuarios.length, icon: ShieldCheck });
-      subs.push({ id: 'CARGOS', label: 'Cargos & Ocupação', icon: Briefcase });
-    }
-    return subs;
-  }, [temFrota, podeGerenciarUsuarios, colaboradores.length, usuarios.length]);
-
-  const tabsCadastros = useMemo<TabItem<AbaCadastro>[]>(() => {
-    const tabs: TabItem<AbaCadastro>[] = [
-      { id: 'PRODUTOS', label: 'Produtos & Estoque', badge: produtos.length, icon: Package },
-      { id: 'CLIENTES', label: 'Clientes & Fiados', badge: clientes.length, icon: Users },
-    ];
-    if (subTabsEquipe.length > 0) {
-      const equipeBadge = temFrota
-        ? colaboradores.length
-        : podeGerenciarUsuarios
-        ? usuarios.length
-        : entregadores.length;
-      tabs.push({ id: 'EQUIPE', label: 'Equipe & Acessos', badge: equipeBadge, icon: UserCheck });
-    }
-    if (temFrota) {
-      tabs.push({ id: 'VEICULOS', label: 'Frota de Veículos', badge: veiculos.length, icon: Car });
-    }
-    if (temDelivery) {
-      tabs.push({ id: 'BAIRROS', label: 'Bairros & Taxas', badge: bairros.length, icon: MapPin });
-    }
-    return tabs;
-  }, [
-    produtos.length,
-    clientes.length,
-    subTabsEquipe.length,
-    colaboradores.length,
-    usuarios.length,
-    entregadores.length,
-    veiculos.length,
-    bairros.length,
-    temDelivery,
-    temFrota,
-    podeGerenciarUsuarios,
-  ]);
-
-  useEffect(() => {
-    if (!tabsCadastros.some((t) => t.id === abaAtiva)) {
-      setAbaAtiva('PRODUTOS');
-    }
-  }, [tabsCadastros, abaAtiva]);
-
-  useEffect(() => {
-    if (subTabsEquipe.length > 0 && !subTabsEquipe.some((s) => s.id === subAbaEquipe)) {
-      setSubAbaEquipe(subTabsEquipe[0].id);
-    }
-  }, [subTabsEquipe, subAbaEquipe]);
+  const excelBairros = useExcelGrid(
+    bairrosFiltrados,
+    {
+      nome: (b) => b.nome,
+      tempoMedio: (b) => b.tempoMedioMin,
+      status: (b) => (b.ativo !== false ? 'Ativo' : 'Inativo'),
+      taxa: (b) => Number(b.taxaEntrega) || 0,
+    },
+    { columnTypes: { tempoMedio: 'number', taxa: 'currency' }, defaultPageSize: 25 }
+  );
 
   useEffect(() => {
     if (!temProducao && filtroTipoProduto !== 'TODOS') {
@@ -690,91 +797,16 @@ export const CadastrosHub: React.FC<Props> = ({
   }, [temProducao, filtroTipoProduto]);
 
   useEffect(() => {
-    setRegrasOperacao({
-      percentualCashback: empresa?.configuracoes?.percentualCashback ?? 0,
-      diasBloqueioFiado: empresa?.configuracoes?.diasBloqueioFiado ?? 30,
-      minutosAntecedenciaAgenda: empresa?.configuracoes?.minutosAntecedenciaAgenda ?? 40,
-      bloquearDespachoAcimaCapacidade: Boolean(empresa?.configuracoes?.bloquearDespachoAcimaCapacidade),
-    });
-  }, [empresa?.id, empresa?.configuracoes]);
-
-  const salvarRegrasOperacao = async () => {
-    if (!empresa?.id) return;
-    setSalvandoRegras(true);
-    try {
-      const res = await fetch(`/api/empresas/${empresa.id}`, {
-        method: 'PUT',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ configuracoes: regrasOperacao }),
-      });
-      if (!res.ok) {
-        const err = await res.json().catch(() => ({}));
-        throw new Error(err.error || 'Não foi possível salvar as regras.');
-      }
-      await refreshTenantContext();
-      toast.sucesso('Regras da operação salvas.');
-    } catch (err: any) {
-      toast.erro(err.message || 'Erro ao salvar regras.');
-    } finally {
-      setSalvandoRegras(false);
-    }
-  };
+    if (clienteModalAberto) setAbaCliente('cadastro');
+  }, [clienteModalAberto, clienteModal?.id]);
 
   const podeEditarRegras = usuarioLogado?.perfil === 'ADMIN' || usuarioLogado?.perfil === 'SUPER_ADMIN' || isSuperAdmin;
+  const podeGerenciarUsuarios = Boolean(
+    podeEditarRegras || usuarioLogado?.permissoes?.gerenciarUsuarios
+  );
 
   return (
     <div className="space-y-4 animate-fade-in">
-      {podeEditarRegras && empresa && (
-        <div className="p-3 rounded-2xl border border-slate-300 dark:border-slate-800 bg-[#eaecf0] dark:bg-slate-900/90 grid grid-cols-2 lg:grid-cols-5 gap-2 items-end text-xs">
-          <label className="font-bold text-slate-600 dark:text-slate-300">
-            Cashback (%)
-            <input
-              type="number"
-              min={0}
-              step="0.5"
-              value={regrasOperacao.percentualCashback}
-              onChange={(e) => setRegrasOperacao({ ...regrasOperacao, percentualCashback: Number(e.target.value) })}
-              className="mt-1 w-full p-2 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800"
-            />
-          </label>
-          <label className="font-bold text-slate-600 dark:text-slate-300">
-            Bloqueio do fiado (dias)
-            <input
-              type="number"
-              min={0}
-              value={regrasOperacao.diasBloqueioFiado}
-              onChange={(e) => setRegrasOperacao({ ...regrasOperacao, diasBloqueioFiado: Number(e.target.value) })}
-              className="mt-1 w-full p-2 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800"
-            />
-          </label>
-          <label className="font-bold text-slate-600 dark:text-slate-300">
-            Antecedência da agenda (min)
-            <input
-              type="number"
-              min={0}
-              value={regrasOperacao.minutosAntecedenciaAgenda}
-              onChange={(e) => setRegrasOperacao({ ...regrasOperacao, minutosAntecedenciaAgenda: Number(e.target.value) })}
-              className="mt-1 w-full p-2 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800"
-            />
-          </label>
-          <label className="font-bold text-slate-600 dark:text-slate-300 flex items-center gap-2 pb-2">
-            <input
-              type="checkbox"
-              checked={regrasOperacao.bloquearDespachoAcimaCapacidade}
-              onChange={(e) => setRegrasOperacao({ ...regrasOperacao, bloquearDespachoAcimaCapacidade: e.target.checked })}
-            />
-            Bloquear carga acima da capacidade
-          </label>
-          <button
-            type="button"
-            onClick={salvarRegrasOperacao}
-            disabled={salvandoRegras}
-            className="px-3 py-2 rounded-xl bg-blue-600 text-white font-black"
-          >
-            {salvandoRegras ? 'Salvando...' : 'Salvar regras'}
-          </button>
-        </div>
-      )}
       {/* Ações e Pesquisa Contextuais Montadas Diretamente na Barra Superior */}
       <TopBarActions>
         {/* Barra de Busca Compacta na TopBar */}
@@ -789,6 +821,8 @@ export const CadastrosHub: React.FC<Props> = ({
                 ? 'Buscar produto, marca, ref...'
                 : abaAtiva === 'CLIENTES'
                 ? 'Buscar cliente, tel, endereço...'
+                : abaAtiva === 'TABELAS'
+                ? 'Buscar produto na tabela...'
                 : abaAtiva === 'EQUIPE'
                 ? subAbaEquipe === 'CARGOS'
                   ? 'Buscar cargo, setor ou colaborador...'
@@ -823,30 +857,47 @@ export const CadastrosHub: React.FC<Props> = ({
 
         {abaAtiva === 'PRODUTOS' && (
           <button
-            onClick={() => {
-              setProdutoModal({
-                nome: '',
-                marca: '',
-                tipoItem: temProducao ? 'PRODUTO_FINAL' : 'REVENDA',
-                categoria: temVasilhames ? 'GAS' : 'OUTROS',
-                tipoVasilhame: 'NENHUM',
-                unidadeMedida: 'UN',
-                precoRecarga: 0,
-                precoCompleto: 0,
-                precoCusto: 0,
-                estoqueCheio: 10,
-                estoqueVazio: 0,
-                estoqueMinimo: 5,
-                permiteVendaCasco: false,
-                maisUtilizado: false,
-              });
-              setItensEstrutura([]);
-            }}
-            className="px-3 py-1.5 rounded-xl bg-blue-600 hover:bg-blue-500 text-white font-bold text-xs shadow-xs transition-all flex items-center gap-1.5 active:scale-95 shrink-0"
+            type="button"
+            onClick={abrirLoteImagensCatalogo}
+            className="px-3 py-1.5 rounded-xl bg-amber-500 hover:bg-amber-400 text-slate-950 font-black text-xs shadow-xs transition-all flex items-center gap-1.5 active:scale-95 shrink-0 cursor-pointer"
+            title="Buscar fotos na internet para produtos sem imagem"
           >
-            <Plus className="w-3.5 h-3.5" />
-            <span>Novo Produto</span>
+            <ImageIcon className="w-3.5 h-3.5" />
+            <span className="hidden sm:inline">Fotos Catálogo</span>
           </button>
+        )}
+
+        {abaAtiva === 'PRODUTOS' && (
+              <button
+                onClick={() => {
+                  setAbaProdutoModal('dados');
+                  setProdutoModal({
+                    nome: '',
+                    codigo: '',
+                    marca: '',
+                    codigoBarras: '',
+                    tipoItem: temProducao ? 'PRODUTO_FINAL' : 'REVENDA',
+                    categoria: temVasilhames ? 'GAS' : 'OUTROS',
+                    tipoVasilhame: 'NENHUM',
+                    unidadeMedida: 'UN',
+                    precoRecarga: 0,
+                    precoCompleto: 0,
+                    precoCusto: 0,
+                    estoqueCheio: 10,
+                    estoqueVazio: 0,
+                    estoqueMinimo: 5,
+                    permiteVendaCasco: false,
+                    maisUtilizado: false,
+                    geraOpAutomatica: false,
+                    ehCombo: false,
+                    itensCombo: [],
+                  });
+                }}
+                className="px-3 py-1.5 rounded-xl bg-blue-600 hover:bg-blue-500 text-white font-bold text-xs shadow-xs transition-all flex items-center gap-1.5 active:scale-95 shrink-0"
+              >
+                <Plus className="w-3.5 h-3.5" />
+                <span>Novo Produto</span>
+              </button>
         )}
 
         {abaAtiva === 'CLIENTES' && (
@@ -859,9 +910,12 @@ export const CadastrosHub: React.FC<Props> = ({
                 numero: '',
                 complemento: '',
                 referencia: '',
+                cidade: cidadePadraoEmpresa,
+                estado: ufPadraoEmpresa,
                 bairroId: bairros[0]?.id || 'b1',
                 saldoDevedor: 0,
                 vasilhamesPendentes: { P13: 0, P20L: 0 },
+                pedidoRecorrente: null,
               })
             }
             className="px-3 py-1.5 rounded-xl bg-blue-600 hover:bg-blue-500 text-white font-bold text-xs shadow-xs transition-all flex items-center gap-1.5 active:scale-95 shrink-0"
@@ -908,74 +962,48 @@ export const CadastrosHub: React.FC<Props> = ({
         )}
       </TopBarActions>
 
-      {/* Sub-Navegação Oficial em Pílulas na Barra Superior */}
-      <TopBarTabs>
-        <SegmentedTabs
-          tabs={tabsCadastros}
-          activeTab={abaAtiva}
-          onChange={(tab) => {
-            setAbaAtiva(tab);
-            setBusca('');
-          }}
-          variant="topbar"
-          size="sm"
+      {abaAtiva === 'EQUIPE' && (
+        <TopBarTabs>
+          <SegmentedTabs
+            tabs={[
+              { id: 'COLABORADORES', label: 'Colaboradores', badge: colaboradores.length },
+              ...(podeGerenciarUsuarios
+                ? [
+                    { id: 'USUARIOS' as const, label: 'Usuários', badge: usuarios.length },
+                    { id: 'CARGOS' as const, label: 'Cargos' },
+                  ]
+                : []),
+            ]}
+            activeTab={podeGerenciarUsuarios ? subAbaEquipe : 'COLABORADORES'}
+            onChange={(tab) => {
+              if (!podeGerenciarUsuarios && tab !== 'COLABORADORES') return;
+              setSubAbaEquipe(tab);
+              const destino =
+                tab === 'USUARIOS' ? 'cad_usuarios' : tab === 'CARGOS' ? 'cad_cargos' : 'cad_colaboradores';
+              if (activeTab !== destino) setActiveTab(destino);
+            }}
+            variant="topbar"
+            size="sm"
+          />
+        </TopBarTabs>
+      )}
+
+      {abaAtiva === 'TABELAS' && (
+        <TabelasPrecoCadastro
+          produtos={produtos}
+          podeEditar={podeEditarRegras}
+          busca={busca}
+          empresaAtual={empresaRef}
+          onAtualizarEmpresa={onAtualizarEmpresa}
+          onSalvarProduto={onSalvarProduto}
         />
-      </TopBarTabs>
+      )}
 
       {/* ========================================================================= */}
-      {/* ABA 1: PRODUTOS & ESTOQUE                                                */}
+      {/* ABA 1: PRODUTOS                                                          */}
       {/* ========================================================================= */}
       {abaAtiva === 'PRODUTOS' && (
         <div className="space-y-3">
-          {/* Barra de Filtros por Tipo de Item (apenas quando Produção está ativo) */}
-          {temProducao && (
-            <div className="flex flex-wrap items-center gap-2 p-2 bg-[#eaecf0] dark:bg-slate-900/90 rounded-2xl border border-slate-300 dark:border-slate-800">
-              <button
-                onClick={() => setFiltroTipoProduto('TODOS')}
-                className={`px-3 py-1 rounded-xl text-xs font-bold transition-all ${
-                  filtroTipoProduto === 'TODOS'
-                    ? 'bg-slate-900 text-white shadow-xs'
-                    : 'bg-white/80 dark:bg-slate-800 text-slate-700 dark:text-slate-300 hover:bg-white'
-                }`}
-              >
-                Todos ({produtos.length})
-              </button>
-              <button
-                onClick={() => setFiltroTipoProduto('PRODUTO_FINAL')}
-                className={`px-3 py-1 rounded-xl text-xs font-bold transition-all flex items-center gap-1.5 ${
-                  filtroTipoProduto === 'PRODUTO_FINAL'
-                    ? 'bg-amber-500 text-slate-950 shadow-xs'
-                    : 'bg-white/80 dark:bg-slate-800 text-slate-700 dark:text-slate-300 hover:bg-white'
-                }`}
-              >
-                <ChefHat className="w-3.5 h-3.5" />
-                <span>Produtos Finais ({produtos.filter((p) => p.tipoItem === 'PRODUTO_FINAL').length})</span>
-              </button>
-              <button
-                onClick={() => setFiltroTipoProduto('INSUMO')}
-                className={`px-3 py-1 rounded-xl text-xs font-bold transition-all flex items-center gap-1.5 ${
-                  filtroTipoProduto === 'INSUMO'
-                    ? 'bg-amber-500 text-slate-950 shadow-xs'
-                    : 'bg-white/80 dark:bg-slate-800 text-slate-700 dark:text-slate-300 hover:bg-white'
-                }`}
-              >
-                <Boxes className="w-3.5 h-3.5" />
-                <span>Insumos & Matérias-Primas ({produtos.filter((p) => p.tipoItem === 'INSUMO_MATERIA_PRIMA').length})</span>
-              </button>
-              <button
-                onClick={() => setFiltroTipoProduto('REVENDA')}
-                className={`px-3 py-1 rounded-xl text-xs font-bold transition-all flex items-center gap-1.5 ${
-                  filtroTipoProduto === 'REVENDA'
-                    ? 'bg-amber-500 text-slate-950 shadow-xs'
-                    : 'bg-white/80 dark:bg-slate-800 text-slate-700 dark:text-slate-300 hover:bg-white'
-                }`}
-              >
-                <Package className="w-3.5 h-3.5" />
-                <span>Revenda Direta ({produtos.filter((p) => p.tipoItem === 'REVENDA' || !p.tipoItem).length})</span>
-              </button>
-            </div>
-          )}
-
           {produtosFiltrados.length === 0 ? (
             <div className="text-center py-12 bg-[#eaecf0] dark:bg-slate-900/90 rounded-2xl border border-slate-300 dark:border-slate-800 p-8 shadow-xs">
               <Package className="w-12 h-12 text-slate-300 dark:text-slate-600 mx-auto mb-3" />
@@ -984,31 +1012,80 @@ export const CadastrosHub: React.FC<Props> = ({
             </div>
           ) : (
             <div className="bg-[#eaecf0] dark:bg-slate-900/90 border border-slate-300 dark:border-slate-800 rounded-2xl shadow-xs overflow-hidden">
+              <div className="p-2 empty:hidden">
+                <ExcelFilterBadgeBar grid={excelProdutos} />
+              </div>
               <div className="overflow-x-auto">
                 <table className="w-full text-left border-collapse text-xs">
-                  <thead>
-                    <tr className="border-b border-slate-200 dark:border-slate-800 bg-slate-50/80 dark:bg-slate-800/60 text-[11px] font-bold uppercase tracking-wider text-slate-500 dark:text-slate-400 select-none">
-                      <th className="py-2 px-3 text-center w-10">★</th>
-                      <th className="py-2 px-3">{temProducao ? 'Cód / Tipo' : 'Código'}</th>
-                      <th className="py-2 px-3">Produto & Marca</th>
-                      <th className="py-2 px-3">{temVasilhames ? 'Unidade / Casco' : 'Unidade'}</th>
-                      <th className="py-2 px-3 text-center">Saldo</th>
-                      <th className="py-2 px-3 text-right">Preço Venda</th>
-                      <th className="py-2 px-3 text-right">{temVasilhames ? 'Custo / Completo' : 'Custo'}</th>
-                      <th className="py-2 px-3 text-right">Ações</th>
+                  <thead className={TABLE_THEAD_CLASS}>
+                    <tr>
+                      <ExcelTh label="★" colKey="favorito" grid={excelProdutos} align="center" />
+                      <ExcelTh label="Código" colKey="codigo" grid={excelProdutos} />
+                      <ExcelTh label="Produto" colKey="nome" grid={excelProdutos} />
+                      <ExcelTh label="Categoria" colKey="categoria" grid={excelProdutos} />
+                      {temVasilhames && <ExcelTh label="Casco" colKey="casco" grid={excelProdutos} />}
+                      {tabelasPreco.map((tab) => (
+                        <React.Fragment key={tab.id}>
+                          <ExcelTh
+                            label={tab.nome}
+                            colKey={`tabela_${tab.id}`}
+                            grid={excelProdutos}
+                            align="right"
+                          />
+                        </React.Fragment>
+                      ))}
+                      <ExcelTh label="Custo" colKey="custo" grid={excelProdutos} align="right" />
+                      {temVasilhames && (
+                        <ExcelTh label="Completo" colKey="completo" grid={excelProdutos} align="right" />
+                      )}
+                      <th scope="col" className={`${TABLE_TH_CLASS} text-right`}>Ações</th>
                     </tr>
                   </thead>
                   <tbody className="divide-y divide-slate-100 dark:divide-slate-800/80 font-medium">
-                    {produtosFiltrados.map((prod) => (
+                    {excelProdutos.pagedRows.length === 0 ? (
+                      <TableEmptyRow
+                        colSpan={6 + tabelasPreco.length + (temVasilhames ? 2 : 0)}
+                        hasActiveFilters={excelProdutos.hasActiveFilters}
+                        onClearFilters={excelProdutos.clearAllFilters}
+                        emptyMessage="Nenhum produto encontrado."
+                      />
+                    ) : excelProdutos.pagedRows.map((prod) => {
+                      const acoesProd: RowActionItem[] = [];
+                      if (temProducao && prod.tipoItem === 'PRODUTO_FINAL') {
+                        acoesProd.push({
+                          label: 'Receita / Ficha Técnica',
+                          icon: <ChefHat className="w-3.5 h-3.5" />,
+                          variant: 'warning',
+                          onClick: () => {
+                            setAbaProdutoModal('composicao');
+                            setProdutoModal({ ...prod, tipoItem: 'PRODUTO_FINAL' });
+                          },
+                        });
+                      }
+                      acoesProd.push({
+                        label: 'Excluir Produto',
+                        icon: <Trash2 className="w-3.5 h-3.5" />,
+                        variant: 'danger',
+                        onClick: async () => {
+                          const ok = await confirmDialog({
+                            titulo: 'Excluir Produto?',
+                            mensagem: `Deseja realmente excluir o produto "${prod.nome}"?`,
+                            textoConfirmar: 'Excluir',
+                            variante: 'perigo',
+                          });
+                          if (ok) onExcluirProduto(prod.id);
+                        },
+                      });
+                      return (
                       <tr
                         key={prod.id}
-                        className="hover:bg-blue-50/40 dark:hover:bg-slate-800/40 transition-colors group"
+                        className={`${TABLE_TR_CLASS} group`}
                       >
-                        <td className="py-1.5 px-3 text-center">
+                        <td className={`${TABLE_TD_CLASS} text-center`}>
                           <button
                             type="button"
                             onClick={() => handleToggleMaisUtilizado(prod)}
-                            className={`p-1 rounded-md transition-colors ${
+                            className={`p-0.5 rounded transition-colors ${
                               prod.maisUtilizado
                                 ? 'text-amber-500 hover:text-amber-600'
                                 : 'text-slate-300 dark:text-slate-600 hover:text-amber-400'
@@ -1018,127 +1095,105 @@ export const CadastrosHub: React.FC<Props> = ({
                             <Star className={`w-3.5 h-3.5 ${prod.maisUtilizado ? 'fill-amber-400' : ''}`} />
                           </button>
                         </td>
-                        <td className="py-1.5 px-3">
-                          <div className="flex flex-col gap-0.5">
-                            <span className="font-mono text-[11px] px-1.5 py-0.5 rounded bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300 font-semibold w-fit">
-                              {prod.codigo}
-                            </span>
-                            {temProducao && (
-                              <span
-                                className={`text-[9px] font-extrabold uppercase px-1.5 py-0.2 rounded w-fit ${
-                                  prod.tipoItem === 'PRODUTO_FINAL'
-                                    ? 'bg-amber-100 text-amber-900 border border-amber-300'
-                                    : prod.tipoItem === 'INSUMO_MATERIA_PRIMA'
-                                    ? 'bg-blue-100 text-blue-900 border border-blue-300'
-                                    : 'bg-slate-200 text-slate-700'
-                                }`}
-                              >
-                                {prod.tipoItem === 'PRODUTO_FINAL'
-                                  ? 'Final'
-                                  : prod.tipoItem === 'INSUMO_MATERIA_PRIMA'
-                                  ? 'Insumo'
-                                  : 'Revenda'}
-                              </span>
-                            )}
-                          </div>
-                        </td>
-                        <td className="py-1.5 px-3">
-                          <div>
-                            <span className="font-bold text-slate-900 dark:text-white text-xs block">
-                              {prod.nome}
-                            </span>
-                            {prod.marca && (
-                              <span className="inline-block mt-0.5 px-1.5 py-0.2 rounded bg-blue-50 dark:bg-blue-950/60 text-blue-600 dark:text-blue-400 font-bold text-[10px]">
-                                {prod.marca}
-                              </span>
-                            )}
-                          </div>
-                        </td>
-                        <td className="py-1.5 px-3">
-                          <div className="flex flex-col gap-0.5">
-                            <span className="text-slate-700 dark:text-slate-300 font-semibold">{prod.unidadeMedida}</span>
-                            {temVasilhames && prod.tipoVasilhame && prod.tipoVasilhame !== 'NENHUM' && (
-                              <span className="text-[10px] text-slate-400">Casco: {prod.tipoVasilhame}</span>
-                            )}
-                          </div>
-                        </td>
-                        <td className="py-1.5 px-3 text-center">
-                          <span className="inline-block px-2 py-0.5 rounded-lg bg-emerald-50 dark:bg-emerald-950/40 border border-emerald-200 dark:border-emerald-800 text-emerald-700 dark:text-emerald-300 font-black text-xs">
-                            {prod.estoqueCheio ?? 0}
+                        <td className={TABLE_TD_CLASS}>
+                          <span className="font-mono text-[11px] px-1.5 py-0.5 rounded bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300 font-semibold">
+                            {prod.codigo}
                           </span>
                         </td>
-                        <td className="py-1.5 px-3 text-right">
-                          <span className="font-black text-emerald-600 dark:text-emerald-400 text-xs">
-                            {formatarMoeda(prod.precoRecarga)}
+                        <td className={TABLE_TD_CLASS}>
+                          <span className="font-bold text-slate-900 dark:text-white text-xs truncate max-w-[200px] block" title={prod.nome}>
+                            {prod.nome}
                           </span>
                         </td>
-                        <td className="py-1.5 px-3 text-right">
-                          {prod.precoCusto ? (
+                        <td className={TABLE_TD_CLASS}>
+                          <span className="inline-block px-2 py-0.5 rounded-md bg-slate-100 dark:bg-slate-800 text-slate-700 dark:text-slate-300 font-bold text-[10px] uppercase">
+                            {prod.categoria || 'OUTROS'}
+                          </span>
+                        </td>
+                        {temVasilhames && (
+                          <td className={`${TABLE_TD_CLASS} text-slate-500 dark:text-slate-400 text-[11px]`}>
+                            {prod.tipoVasilhame && prod.tipoVasilhame !== 'NENHUM' ? prod.tipoVasilhame : '—'}
+                          </td>
+                        )}
+                        {tabelasPreco.map((tab) => {
+                          const val = obterPrecoProdutoTabela(prod, tab.id);
+                          return (
+                            <td key={tab.id} className={`${TABLE_TD_CLASS} text-right tabular-nums`}>
+                              {val != null && (tab.id === 'DELIVERY' || Number(val) > 0) ? (
+                                <span
+                                  className={`font-black text-xs ${
+                                    tab.id === 'DELIVERY'
+                                      ? 'text-emerald-600 dark:text-emerald-400'
+                                      : tab.id === 'BALCAO'
+                                      ? 'text-blue-600 dark:text-blue-400'
+                                      : tab.id === 'ATACADO'
+                                      ? 'text-amber-600 dark:text-amber-400'
+                                      : 'text-purple-600 dark:text-purple-400'
+                                  }`}
+                                >
+                                  {formatarMoeda(Number(val))}
+                                </span>
+                              ) : (
+                                <span className="text-slate-400 text-[11px]">—</span>
+                              )}
+                            </td>
+                          );
+                        })}
+                        <td className={`${TABLE_TD_CLASS} text-right tabular-nums`}>
+                          {podeEditarRegras && prod.precoCusto ? (
                             <span className="font-bold text-slate-600 dark:text-slate-400 text-xs">
-                              Custo: {formatarMoeda(prod.precoCusto)}
-                            </span>
-                          ) : temVasilhames && prod.permiteVendaCasco ? (
-                            <span className="font-black text-blue-600 dark:text-blue-400 text-xs">
-                              {formatarMoeda(prod.precoCompleto)}
+                              {formatarMoeda(prod.precoCusto)}
                             </span>
                           ) : (
                             <span className="text-slate-400 text-[11px]">—</span>
                           )}
                         </td>
-                        <td className="py-1.5 px-3 text-right">
-                          <div className="flex items-center justify-end gap-1">
-                            {temProducao && prod.tipoItem === 'PRODUTO_FINAL' && (
-                              <button
-                                onClick={() => {
-                                  setProdutoModal({ ...prod, tipoItem: 'PRODUTO_FINAL' });
-                                  if (prod.id) carregarEstruturaProduto(prod.id);
-                                }}
-                                title="Editar Receita / Ficha Técnica"
-                                className="px-2 py-1 rounded-lg text-amber-700 bg-amber-50 hover:bg-amber-100 border border-amber-200 transition-colors text-[10px] font-bold flex items-center gap-1"
-                              >
-                                <ChefHat className="w-3 h-3" />
-                                <span>Receita</span>
-                              </button>
+                        {temVasilhames && (
+                          <td className={`${TABLE_TD_CLASS} text-right tabular-nums`}>
+                            {prod.permiteVendaCasco ? (
+                              <span className="font-black text-blue-600 dark:text-blue-400 text-xs">
+                                {formatarMoeda(prod.precoCompleto)}
+                              </span>
+                            ) : (
+                              <span className="text-slate-400 text-[11px]">—</span>
                             )}
-                            <button
-                              onClick={() => {
+                          </td>
+                        )}
+                        <td className={`${TABLE_TD_CLASS} text-right`}>
+                          <RowActionMenu
+                            primary={{
+                              label: 'Editar',
+                              icon: <Edit className="w-3 h-3" />,
+                              onClick: () => {
+                                setAbaProdutoModal('dados');
                                 setProdutoModal({ ...prod, tipoItem: prod.tipoItem || 'REVENDA' });
-                                if (temProducao && prod.id) carregarEstruturaProduto(prod.id);
-                              }}
-                              title="Editar produto"
-                              className="p-1 rounded-lg text-blue-600 hover:bg-blue-50 dark:hover:bg-blue-950/40 transition-colors"
-                            >
-                              <Edit className="w-3.5 h-3.5" />
-                            </button>
-                            <button
-                              onClick={async () => {
-                                const ok = await confirmDialog({
-                                  titulo: 'Excluir Produto?',
-                                  mensagem: `Deseja realmente excluir o produto "${prod.nome}"?`,
-                                  textoConfirmar: 'Excluir',
-                                  variante: 'perigo',
-                                });
-                                if (ok) onExcluirProduto(prod.id);
-                              }}
-                            title="Excluir produto"
-                            className="p-1 rounded-lg text-rose-500 hover:bg-rose-50 dark:hover:bg-rose-950/40 transition-colors"
-                          >
-                            <Trash2 className="w-3.5 h-3.5" />
-                          </button>
-                        </div>
-                      </td>
-                    </tr>
-                  ))}
-                </tbody>
-              </table>
-            </div>
+                              },
+                            }}
+                            items={acoesProd}
+                          />
+                        </td>
+                      </tr>
+                    );})}
+                  </tbody>
+                </table>
+              </div>
+            <DataTableFooter
+              grid={excelProdutos}
+              exportFilename="produtos"
+              exportColumns={[
+                { label: 'Código', colKey: 'codigo' },
+                { label: 'Produto', colKey: 'nome' },
+                { label: 'Categoria', colKey: 'categoria' },
+                { label: 'Custo', colKey: 'custo' },
+              ]}
+            />
           </div>
         )}
       </div>
     )}
 
       {/* ========================================================================= */}
-      {/* ABA 2: CLIENTES & FIADOS                                                 */}
+      {/* ABA 2: CLIENTES                                                           */}
       {/* ========================================================================= */}
       {abaAtiva === 'CLIENTES' && (
         clientesFiltrados.length === 0 ? (
@@ -1149,132 +1204,120 @@ export const CadastrosHub: React.FC<Props> = ({
           </div>
         ) : (
           <div className="bg-[#eaecf0] dark:bg-slate-900/90 border border-slate-300 dark:border-slate-800 rounded-2xl shadow-xs overflow-hidden">
+            <div className="p-2 empty:hidden">
+              <ExcelFilterBadgeBar grid={excelClientes} />
+            </div>
             <div className="overflow-x-auto">
               <table className="w-full text-left border-collapse text-xs">
-                <thead>
-                  <tr className="border-b border-slate-200 dark:border-slate-800 bg-slate-50/80 dark:bg-slate-800/60 text-[11px] font-bold uppercase tracking-wider text-slate-500 dark:text-slate-400 select-none">
-                    <th className="py-2 px-3">Cliente / Razão</th>
-                    <th className="py-2 px-3">Telefone / WhatsApp</th>
-                    <th className="py-2 px-3">Endereço & Bairro</th>
-                    {temVasilhames && <th className="py-2 px-3 text-center">Cascos Pendentes</th>}
-                    <th className="py-2 px-3 text-right">Saldo Devedor (Fiado)</th>
-                    <th className="py-2 px-3 text-center">Pedidos</th>
-                    <th className="py-2 px-3 text-right">Ações</th>
+                <thead className={TABLE_THEAD_CLASS}>
+                  <tr>
+                    <ExcelTh label="Cliente" colKey="nome" grid={excelClientes} />
+                    <ExcelTh label="Telefone" colKey="telefone" grid={excelClientes} />
+                    <ExcelTh label="Endereço" colKey="endereco" grid={excelClientes} />
+                    <ExcelTh label="Bairro" colKey="bairro" grid={excelClientes} />
+                    {temVasilhames && <ExcelTh label="Cascos" colKey="cascos" grid={excelClientes} align="center" />}
+                    <ExcelTh label="Pedidos" colKey="pedidos" grid={excelClientes} align="center" />
+                    <th scope="col" className={`${TABLE_TH_CLASS} text-right`}>Ações</th>
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-slate-100 dark:divide-slate-800/80 font-medium">
-                  {clientesFiltrados.map((cli) => (
+                  {excelClientes.pagedRows.length === 0 ? (
+                    <TableEmptyRow
+                      colSpan={6 + (temVasilhames ? 1 : 0)}
+                      hasActiveFilters={excelClientes.hasActiveFilters}
+                      onClearFilters={excelClientes.clearAllFilters}
+                      emptyMessage="Nenhum cliente encontrado."
+                    />
+                  ) : excelClientes.pagedRows.map((cli) => (
                     <tr
                       key={cli.id}
-                      className="hover:bg-blue-50/40 dark:hover:bg-slate-800/40 transition-colors group"
+                      className={`${TABLE_TR_CLASS} group`}
                     >
-                      <td className="py-1.5 px-3">
-                        <div>
-                          <span className="font-bold text-slate-900 dark:text-white text-xs block">
-                            {cli.nome}
-                          </span>
-                          {cli.pedidoRecorrente?.ativo && (
-                            <span className="block text-[10px] font-bold text-amber-700 dark:text-amber-300">
-                              {textoPedidoRecorrente(cli.pedidoRecorrente)}
-                            </span>
-                          )}
-                          {cli.cpfCnpj && (
-                            <span className="inline-block mt-0.5 px-1.5 py-0.2 rounded bg-slate-100 dark:bg-slate-800 text-slate-500 dark:text-slate-400 font-mono text-[10px]">
-                              {cli.cpfCnpj}
-                            </span>
-                          )}
-                        </div>
+                      <td className={TABLE_TD_CLASS}>
+                        <span className="font-bold text-slate-900 dark:text-white text-xs truncate max-w-[180px] block" title={cli.nome}>
+                          {cli.nome}
+                        </span>
                       </td>
-                      <td className="py-1.5 px-3">
-                        <span className="text-blue-600 dark:text-blue-400 font-bold flex items-center gap-1">
-                          <Phone className="w-3.5 h-3.5 shrink-0" />
+                      <td className={TABLE_TD_CLASS}>
+                        <span className="text-blue-600 dark:text-blue-400 font-bold inline-flex items-center gap-1">
+                          <Phone className="w-3 h-3 shrink-0" />
                           <span>{cli.telefone}</span>
                         </span>
                       </td>
-                      <td className="py-1.5 px-3 max-w-xs">
-                        <div>
-                          <span className="text-slate-800 dark:text-slate-200 block truncate">
-                            {cli.endereco}, {cli.numero}
-                            {cli.complemento ? ` (${cli.complemento})` : ''}
-                          </span>
-                          <span className="text-[10px] text-slate-400 block font-semibold">
-                            {cli.bairroNome}
-                            {cli.cidade ? ` • ${cli.cidade}/${cli.estado || 'SP'}` : ''}
-                            {cli.referencia ? ` (Ref: ${cli.referencia})` : ''}
-                          </span>
-                        </div>
+                      <td className={`${TABLE_TD_CLASS} max-w-[200px] truncate`}>
+                        <span className="text-slate-800 dark:text-slate-200" title={`${cli.endereco || ''}${cli.numero ? `, ${cli.numero}` : ''}`}>
+                          {cli.endereco}{cli.numero ? `, ${cli.numero}` : ''}
+                        </span>
+                      </td>
+                      <td className={`${TABLE_TD_CLASS} text-slate-600 dark:text-slate-300 font-semibold`}>
+                        {cli.bairroNome || '—'}
                       </td>
                       {temVasilhames && (
-                        <td className="py-1.5 px-3 text-center">
-                          <div className="inline-flex items-center gap-1.5 px-2 py-0.5 rounded-lg bg-amber-50 dark:bg-amber-950/40 border border-amber-200 dark:border-amber-800/60 text-amber-700 dark:text-amber-300 font-bold text-[11px]">
-                            <span>{textoSaldoCasco(unificarSaldoCasco(cli.vasilhamesComCliente, cli.vasilhamesPendentes))}</span>
-                          </div>
+                        <td className={`${TABLE_TD_CLASS} text-center`}>
+                          <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-lg bg-amber-50 dark:bg-amber-950/40 border border-amber-200 dark:border-amber-800/60 text-amber-700 dark:text-amber-300 font-bold text-[10px]">
+                            {textoSaldoCasco(unificarSaldoCasco(cli.vasilhamesComCliente, cli.vasilhamesPendentes))}
+                          </span>
                         </td>
                       )}
-                      <td className="py-1.5 px-3 text-right">
-                        {(cli.saldoDevedor || 0) > 0 ? (
-                          <div className="inline-flex items-center gap-1.5">
-                            <span className="inline-block px-2 py-0.5 rounded bg-rose-50 dark:bg-rose-950/50 border border-rose-200 dark:border-rose-800 text-rose-600 dark:text-rose-400 font-black text-xs">
-                              {formatarMoeda(cli.saldoDevedor || 0)}
-                              <span className="block text-[9px] font-bold">
-                                {faixaFiado(diasDividaFiado(pedidos, cli.id, cli.saldoDevedor || 0), cli.saldoDevedor || 0)}
-                              </span>
-                            </span>
-                            <button
-                              type="button"
-                              onClick={() => {
-                                setFiadoModalCliente(cli);
-                                setValorReceberFiado(Number(cli.saldoDevedor || 0).toFixed(2));
-                              }}
-                              title="Receber pagamento de fiado"
-                              className="px-2 py-0.5 rounded bg-emerald-600 hover:bg-emerald-700 text-white font-bold text-[11px] transition-colors shadow-2xs cursor-pointer"
-                            >
-                              Receber
-                            </button>
-                          </div>
-                        ) : (
-                          <span className="text-slate-400 font-medium text-xs">R$ 0,00</span>
-                        )}
-                      </td>
-                      <td className="py-1.5 px-3 text-center">
+                      <td className={`${TABLE_TD_CLASS} text-center tabular-nums`}>
                         <span className="text-slate-500 dark:text-slate-400 font-semibold text-xs">
                           {cli.totalPedidos || 0}
                         </span>
                       </td>
-                      <td className="py-1.5 px-3 text-right">
-                        <div className="flex items-center justify-end gap-1">
-                          <button
-                            onClick={() => {
+                      <td className={`${TABLE_TD_CLASS} text-right`}>
+                        <RowActionMenu
+                          primary={{
+                            label: 'Editar',
+                            icon: <Edit className="w-3 h-3" />,
+                            onClick: () => {
                               setStatusCnpjInfo(null);
-                              setClienteModal({ ...cli });
-                            }}
-                            title="Editar cliente"
-                            className="p-1 rounded-lg text-blue-600 hover:bg-blue-50 dark:hover:bg-blue-950/40 transition-colors"
-                          >
-                            <Edit className="w-3.5 h-3.5" />
-                          </button>
-                          <button
-                            onClick={async () => {
-                              const ok = await confirmDialog({
-                                titulo: 'Excluir Cliente?',
-                                mensagem: `Deseja realmente excluir o cliente "${cli.nome}"?`,
-                                textoConfirmar: 'Excluir',
-                                variante: 'perigo',
+                              setClienteModal({
+                                ...cli,
+                                cidade: cli.cidade || cidadePadraoEmpresa,
+                                estado: cli.estado || ufPadraoEmpresa,
                               });
-                              if (ok) onExcluirCliente(cli.id);
-                            }}
-                            title="Excluir cliente"
-                            className="p-1 rounded-lg text-rose-500 hover:bg-rose-50 dark:hover:bg-rose-950/40 transition-colors"
-                          >
-                            <Trash2 className="w-3.5 h-3.5" />
-                          </button>
-                        </div>
+                            },
+                          }}
+                          items={[
+                            {
+                              label: 'Extrato de Cashback',
+                              icon: <History className="w-3.5 h-3.5" />,
+                              variant: 'success',
+                              onClick: () => abrirExtratoCliente(cli),
+                            },
+                            {
+                              label: 'Excluir Cliente',
+                              icon: <Trash2 className="w-3.5 h-3.5" />,
+                              variant: 'danger',
+                              onClick: async () => {
+                                const ok = await confirmDialog({
+                                  titulo: 'Excluir Cliente?',
+                                  mensagem: `Deseja realmente excluir o cliente "${cli.nome}"?`,
+                                  textoConfirmar: 'Excluir',
+                                  variante: 'perigo',
+                                });
+                                if (ok) onExcluirCliente(cli.id);
+                              },
+                            },
+                          ]}
+                        />
                       </td>
                     </tr>
                   ))}
                 </tbody>
               </table>
             </div>
+            <DataTableFooter
+              grid={excelClientes}
+              exportFilename="clientes"
+              exportColumns={[
+                { label: 'Cliente', colKey: 'nome' },
+                { label: 'Telefone', colKey: 'telefone' },
+                { label: 'Endereço', colKey: 'endereco' },
+                { label: 'Bairro', colKey: 'bairro' },
+                { label: 'Pedidos', colKey: 'pedidos' },
+              ]}
+            />
           </div>
         )
       )}
@@ -1284,20 +1327,6 @@ export const CadastrosHub: React.FC<Props> = ({
       {/* ========================================================================= */}
       {abaAtiva === 'EQUIPE' && (
         <div className="space-y-3">
-          {subTabsEquipe.length > 1 && (
-            <div className="flex flex-wrap items-center justify-between gap-2">
-              <SegmentedTabs
-                tabs={subTabsEquipe}
-                activeTab={subAbaEquipe}
-                onChange={(sub) => {
-                  setSubAbaEquipe(sub);
-                  setBusca('');
-                }}
-                size="sm"
-              />
-            </div>
-          )}
-
           {subAbaEquipe === 'COLABORADORES' && (
             <GestaoColaboradores
               colaboradores={colaboradores}
@@ -1308,7 +1337,7 @@ export const CadastrosHub: React.FC<Props> = ({
             />
           )}
 
-          {subAbaEquipe === 'USUARIOS' && usuarioLogado && (
+          {subAbaEquipe === 'USUARIOS' && podeGerenciarUsuarios && usuarioLogado && (
             <GestaoUsuarios
               usuarios={usuarios}
               colaboradores={colaboradores}
@@ -1328,7 +1357,7 @@ export const CadastrosHub: React.FC<Props> = ({
             />
           )}
 
-          {subAbaEquipe === 'CARGOS' && usuarioLogado && (
+          {subAbaEquipe === 'CARGOS' && podeGerenciarUsuarios && usuarioLogado && (
             <GestaoCargos
               usuarios={usuarios}
               usuarioLogado={usuarioLogado}
@@ -1351,22 +1380,32 @@ export const CadastrosHub: React.FC<Props> = ({
           </div>
         ) : (
           <div className="bg-[#eaecf0] dark:bg-slate-900/90 border border-slate-300 dark:border-slate-800 rounded-2xl shadow-xs overflow-hidden">
+            <div className="p-2 empty:hidden">
+              <ExcelFilterBadgeBar grid={excelBairros} />
+            </div>
             <div className="overflow-x-auto">
               <table className="w-full text-left border-collapse text-xs">
-                <thead>
-                  <tr className="border-b border-slate-200 dark:border-slate-800 bg-slate-50/80 dark:bg-slate-800/60 text-[11px] font-bold uppercase tracking-wider text-slate-500 dark:text-slate-400 select-none">
-                    <th className="py-2 px-3">Bairro Atendido</th>
-                    <th className="py-2 px-3 text-center">Tempo Médio</th>
-                    <th className="py-2 px-3 text-center">Status</th>
-                    <th className="py-2 px-3 text-right">Taxa de Entrega</th>
-                    <th className="py-2 px-3 text-right">Ações</th>
+                <thead className={TABLE_THEAD_CLASS}>
+                  <tr>
+                    <ExcelTh label="Bairro Atendido" colKey="nome" grid={excelBairros} />
+                    <ExcelTh label="Tempo Médio" colKey="tempoMedio" grid={excelBairros} align="center" />
+                    <ExcelTh label="Status" colKey="status" grid={excelBairros} align="center" />
+                    <ExcelTh label="Taxa de Entrega" colKey="taxa" grid={excelBairros} align="right" />
+                    <th scope="col" className={`${TABLE_TH_CLASS} text-right`}>Ações</th>
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-slate-100 dark:divide-slate-800/80 font-medium">
-                  {bairrosFiltrados.map((b) => (
+                  {excelBairros.pagedRows.length === 0 ? (
+                    <TableEmptyRow
+                      colSpan={5}
+                      hasActiveFilters={excelBairros.hasActiveFilters}
+                      onClearFilters={excelBairros.clearAllFilters}
+                      emptyMessage="Nenhum bairro encontrado."
+                    />
+                  ) : excelBairros.pagedRows.map((b) => (
                     <tr
                       key={b.id}
-                      className="hover:bg-blue-50/40 dark:hover:bg-slate-800/40 transition-colors group"
+                      className={`${TABLE_TR_CLASS} group`}
                     >
                       <td className="py-1.5 px-3">
                         <div className="flex items-center gap-2">
@@ -1429,6 +1468,16 @@ export const CadastrosHub: React.FC<Props> = ({
                 </tbody>
               </table>
             </div>
+            <DataTableFooter
+              grid={excelBairros}
+              exportFilename="bairros-e-taxas"
+              exportColumns={[
+                { label: 'Bairro', colKey: 'nome' },
+                { label: 'Tempo Médio (min)', colKey: 'tempoMedio' },
+                { label: 'Status', colKey: 'status' },
+                { label: 'Taxa de Entrega', colKey: 'taxa' },
+              ]}
+            />
           </div>
         )
       )}
@@ -1448,432 +1497,120 @@ export const CadastrosHub: React.FC<Props> = ({
       {/* ========================================================================= */}
       {/* MODAL PRODUTO                                                            */}
       {/* ========================================================================= */}
-      {produtoModal && (
-        <div className="fixed inset-0 bg-black/60 backdrop-blur-xs flex items-center justify-center p-3 sm:p-4 z-50 animate-fade-in">
-          <div className="bg-[#eaecf0] dark:bg-slate-900/90 border border-slate-300 dark:border-slate-800 rounded-2xl w-full max-w-lg overflow-hidden shadow-2xl flex flex-col max-h-[90vh]">
-            <div className="bg-slate-50 dark:bg-slate-800/80 p-4 border-b border-slate-200 dark:border-slate-700 flex items-center justify-between">
-              <h3 className="font-black text-sm sm:text-base text-slate-900 dark:text-white">
-                {produtoModal.id ? `Editar: ${produtoModal.nome}` : 'Cadastrar Novo Produto'}
-              </h3>
-              <button onClick={() => setProdutoModal(null)} className="text-slate-400 hover:text-white">
-                <X className="w-5 h-5" />
+      <ModalProduto
+        produto={produtoModal}
+        initialTab={abaProdutoModal}
+        produtos={produtos}
+        tabelasPreco={tabelasPreco}
+        rolesProducao={rolesProducao}
+        temProducao={temProducao}
+        temVasilhames={temVasilhames}
+        podeEditarRegras={podeEditarRegras}
+        onClose={() => setProdutoModal(null)}
+        onSave={onSalvarProduto}
+      />
+
+      {modalLoteImagensAberto && (
+        <div className="fixed inset-0 z-50 bg-slate-950/75 backdrop-blur-xs flex items-center justify-center p-3 sm:p-4">
+          <div className="bg-white dark:bg-slate-900 rounded-2xl border border-slate-200 dark:border-slate-700 shadow-2xl w-full max-w-3xl max-h-[88vh] flex flex-col overflow-hidden text-xs">
+            <div className="p-4 border-b border-slate-200 dark:border-slate-800 flex items-center justify-between">
+              <div>
+                <h3 className="font-black text-sm text-slate-900 dark:text-white flex items-center gap-2">
+                  <ImageIcon className="w-4 h-4 text-amber-500" />
+                  Preencher Fotos do Catálogo Online em Lote
+                </h3>
+                <p className="text-[11px] text-slate-500">
+                  Revise as imagens sugeridas pela descrição de cada produto antes de salvar.
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setModalLoteImagensAberto(false)}
+                className="p-1.5 rounded-lg text-slate-400 hover:text-slate-700"
+              >
+                <X className="w-4 h-4" />
               </button>
             </div>
 
-            <form onSubmit={handleSalvarProduto} className="p-4 sm:p-6 space-y-4 overflow-y-auto text-xs">
-              <div className="grid grid-cols-2 gap-3">
-                {/* Tipo de Item / Finalidade (apenas com Produção ativo) */}
-                {temProducao && (
-                  <div className="col-span-2">
-                    <label className="block font-bold text-slate-700 dark:text-slate-300 mb-1">
-                      Tipo de Item / Finalidade *
-                    </label>
-                    <div className="grid grid-cols-3 gap-2">
-                      <button
-                        type="button"
-                        onClick={() => setProdutoModal({ ...produtoModal, tipoItem: 'PRODUTO_FINAL', unidadeMedida: produtoModal.unidadeMedida || 'CENTO' })}
-                        className={`p-2 rounded-xl border text-center text-xs font-bold transition-all ${
-                          produtoModal.tipoItem === 'PRODUTO_FINAL'
-                            ? 'bg-amber-100 border-amber-500 text-amber-950 ring-2 ring-amber-400/40'
-                            : 'bg-white dark:bg-slate-800 border-slate-200 dark:border-slate-700 text-slate-600 dark:text-slate-300'
-                        }`}
-                      >
-                        Produto Final
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => setProdutoModal({ ...produtoModal, tipoItem: 'INSUMO_MATERIA_PRIMA', unidadeMedida: produtoModal.unidadeMedida || 'KG' })}
-                        className={`p-2 rounded-xl border text-center text-xs font-bold transition-all ${
-                          produtoModal.tipoItem === 'INSUMO_MATERIA_PRIMA'
-                            ? 'bg-amber-100 border-amber-500 text-amber-950 ring-2 ring-amber-400/40'
-                            : 'bg-white dark:bg-slate-800 border-slate-200 dark:border-slate-700 text-slate-600 dark:text-slate-300'
-                        }`}
-                      >
-                        Insumo / Matéria-Prima
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => setProdutoModal({ ...produtoModal, tipoItem: 'REVENDA' })}
-                        className={`p-2 rounded-xl border text-center text-xs font-bold transition-all ${
-                          produtoModal.tipoItem === 'REVENDA' || !produtoModal.tipoItem
-                            ? 'bg-amber-100 border-amber-500 text-amber-950 ring-2 ring-amber-400/40'
-                            : 'bg-white dark:bg-slate-800 border-slate-200 dark:border-slate-700 text-slate-600 dark:text-slate-300'
-                        }`}
-                      >
-                        Revenda Direta
-                      </button>
-                    </div>
-                  </div>
-                )}
-
-                <div className="col-span-2">
-                  <label className="block font-bold text-slate-700 dark:text-slate-300 mb-1">
-                    Nome do Produto / Insumo *
-                  </label>
-                  <input
-                    type="text"
-                    required
-                    value={produtoModal.nome || ''}
-                    onChange={(e) => setProdutoModal({ ...produtoModal, nome: e.target.value.toUpperCase() })}
-                    placeholder={
-                      produtoModal.tipoItem === 'PRODUTO_FINAL'
-                        ? 'Ex: Coxinha de Frango com Catupiry (Cento)'
-                        : produtoModal.tipoItem === 'INSUMO_MATERIA_PRIMA'
-                        ? 'Ex: Farinha de Trigo Especial 1kg'
-                        : 'Ex: Gás de Cozinha P13'
-                    }
-                    className="w-full p-2.5 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 text-slate-900 dark:text-white"
-                  />
-                </div>
-
-                <div>
-                  <label className="block font-bold text-slate-700 dark:text-slate-300 mb-1">Marca / Fornecedor</label>
-                  <input
-                    type="text"
-                    value={produtoModal.marca || ''}
-                    onChange={(e) => setProdutoModal({ ...produtoModal, marca: e.target.value })}
-                    placeholder="Ex: Dona Benta, Sadia, Ultragaz"
-                    className="w-full p-2.5 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 text-slate-900 dark:text-white"
-                  />
-                </div>
-
-                <div>
-                  <label className="block font-bold text-slate-700 dark:text-slate-300 mb-1">
-                    Unidade de Medida
-                  </label>
-                  <select
-                    value={produtoModal.unidadeMedida || (produtoModal.tipoItem === 'PRODUTO_FINAL' ? 'CENTO' : 'UN')}
-                    onChange={(e) => setProdutoModal({ ...produtoModal, unidadeMedida: e.target.value })}
-                    className="w-full p-2.5 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 text-slate-900 dark:text-white"
-                  >
-                    <option value="CENTO">CENTO (100 un)</option>
-                    <option value="UN">UN (Unidade)</option>
-                    <option value="KG">KG (Quilo)</option>
-                    <option value="G">G (Grama)</option>
-                    <option value="L">L (Litro)</option>
-                    <option value="ML">ML (Mililitro)</option>
-                    <option value="PACOTE">PACOTE</option>
-                    <option value="CX">CX (Caixa)</option>
-                    <option value="GL">GL (Galão)</option>
-                  </select>
-                </div>
-
-                <div>
-                  <label className="block font-bold text-slate-700 dark:text-slate-300 mb-1">
-                    Categoria *
-                  </label>
-                  <select
-                    value={produtoModal.categoria || 'CONVENIENCIA'}
-                    onChange={(e) => setProdutoModal({ ...produtoModal, categoria: e.target.value as any })}
-                    className="w-full p-2.5 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 text-slate-900 dark:text-white"
-                  >
-                    <option value="GAS">🔥 Gás GLP</option>
-                    <option value="AGUA">💧 Água Mineral</option>
-                    <option value="BEBIDAS">🍺 Bebidas</option>
-                    <option value="CONVENIENCIA">🛒 Conveniência</option>
-                    <option value="SALGADOS">🥟 Salgados</option>
-                    <option value="ALIMENTOS">🍽️ Alimentos</option>
-                    <option value="INSUMOS">🌾 Insumos</option>
-                    <option value="OUTROS">📦 Outros</option>
-                  </select>
-                </div>
-
-                {temVasilhames && (
-                  <div>
-                    <label className="block font-bold text-slate-700 dark:text-slate-300 mb-1">
-                      Vasilhame / Casco Retornável
-                    </label>
-                    <select
-                      value={produtoModal.tipoVasilhame || 'NENHUM'}
-                      onChange={(e) => {
-                        const novoVasilhame = e.target.value as TipoVasilhame;
-                        const usaCasco = novoVasilhame !== 'NENHUM';
-                        setProdutoModal({
-                          ...produtoModal,
-                          tipoVasilhame: novoVasilhame,
-                          permiteVendaCasco: usaCasco ? true : Boolean(produtoModal.permiteVendaCasco),
-                        });
-                      }}
-                      className="w-full p-2.5 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 text-slate-900 dark:text-white"
-                    >
-                      <option value="NENHUM">Nenhum (Sem casco retornável)</option>
-                      <option value="P13">Botijão P13 (GLP 13kg)</option>
-                      <option value="P20L">Galão 20L (Água Mineral)</option>
-                      <option value="P45">Cilindro P45 (GLP 45kg)</option>
-                    </select>
-                  </div>
-                )}
-
-                <div>
-                  <label className="block font-bold text-slate-700 dark:text-slate-300 mb-1">
-                    {temVasilhames ? 'Preço de Venda / Recarga (R$) *' : 'Preço de Venda (R$) *'}
-                  </label>
-                  <input
-                    type="number"
-                    step="0.01"
-                    required
-                    value={produtoModal.precoRecarga ?? ''}
-                    onChange={(e) =>
-                      setProdutoModal({ ...produtoModal, precoRecarga: parseFloat(e.target.value) || 0 })
-                    }
-                    className="w-full p-2.5 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 text-slate-900 dark:text-white font-bold"
-                  />
-                </div>
-
-                <div>
-                  <label className="block font-bold text-slate-700 dark:text-slate-300 mb-1">
-                    Custo Unitário Estimado (R$)
-                  </label>
-                  <input
-                    type="number"
-                    step="0.01"
-                    value={produtoModal.precoCusto ?? ''}
-                    onChange={(e) =>
-                      setProdutoModal({ ...produtoModal, precoCusto: parseFloat(e.target.value) || 0 })
-                    }
-                    placeholder="Ex: 35.00"
-                    className="w-full p-2.5 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 text-slate-900 dark:text-white font-bold"
-                  />
-                </div>
-
-                {temVasilhames && (
-                  <>
-                    <div className="col-span-2 flex items-center gap-2 pt-1">
-                      <input
-                        type="checkbox"
-                        id="permiteVendaCascoCheck"
-                        checked={Boolean(produtoModal.permiteVendaCasco)}
-                        onChange={(e) => setProdutoModal({ ...produtoModal, permiteVendaCasco: e.target.checked })}
-                        className="rounded text-blue-600 focus:ring-blue-500"
-                      />
-                      <label htmlFor="permiteVendaCascoCheck" className="font-bold text-slate-700 dark:text-slate-300">
-                        Permite venda completa com casco/vasilhame (Líquido + Casco)
-                      </label>
-                    </div>
-
-                    {((produtoModal.tipoVasilhame && produtoModal.tipoVasilhame !== 'NENHUM') || produtoModal.permiteVendaCasco) && (
-                      <>
-                        <div>
-                          <label className="block font-bold text-slate-700 dark:text-slate-300 mb-1">
-                            Preço Completo com Casco (R$)
-                          </label>
-                          <input
-                            type="number"
-                            step="0.01"
-                            value={produtoModal.precoCompleto ?? ''}
-                            onChange={(e) =>
-                              setProdutoModal({ ...produtoModal, precoCompleto: parseFloat(e.target.value) || 0 })
-                            }
-                            placeholder="Ex: 280.00"
-                            className="w-full p-2.5 rounded-xl border border-blue-200 dark:border-blue-800 bg-blue-50/40 dark:bg-slate-800 text-slate-900 dark:text-white font-bold"
-                          />
-                        </div>
-
-                        <div>
-                          <label className="block font-bold text-slate-700 dark:text-slate-300 mb-1">
-                            Estoque de Cascos Vazios
-                          </label>
-                          <input
-                            type="number"
-                            min="0"
-                            value={produtoModal.estoqueVazio ?? 0}
-                            onChange={(e) =>
-                              setProdutoModal({ ...produtoModal, estoqueVazio: parseInt(e.target.value) || 0 })
-                            }
-                            className="w-full p-2.5 rounded-xl border border-amber-200 dark:border-amber-800 bg-amber-50/40 dark:bg-slate-800 text-slate-900 dark:text-white font-bold"
-                          />
-                        </div>
-                      </>
-                    )}
-                  </>
-                )}
-
-                <div>
-                  <label className="block font-bold text-slate-700 dark:text-slate-300 mb-1">
-                    Estoque Atual (Cheio)
-                  </label>
-                  <input
-                    type="number"
-                    value={produtoModal.estoqueCheio ?? ''}
-                    onChange={(e) =>
-                      setProdutoModal({ ...produtoModal, estoqueCheio: parseInt(e.target.value) || 0 })
-                    }
-                    className="w-full p-2.5 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 text-slate-900 dark:text-white"
-                  />
-                </div>
-
-                <div>
-                  <label className="block font-bold text-slate-700 dark:text-slate-300 mb-1">
-                    Estoque Mínimo (Alerta)
-                  </label>
-                  <input
-                    type="number"
-                    value={produtoModal.estoqueMinimo ?? 5}
-                    onChange={(e) =>
-                      setProdutoModal({ ...produtoModal, estoqueMinimo: parseInt(e.target.value) || 5 })
-                    }
-                    className="w-full p-2.5 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 text-slate-900 dark:text-white"
-                  />
-                </div>
-              </div>
-
-              {/* Se for Produto Final e módulo produção ativo: Seção de Ficha Técnica / Receita */}
-              {temProducao && produtoModal.tipoItem === 'PRODUTO_FINAL' && (
-                <div className="p-3.5 bg-amber-50/70 dark:bg-amber-950/30 rounded-2xl border border-amber-200 dark:border-amber-800/80 space-y-3">
-                  <div className="flex items-center justify-between">
-                    <div className="flex items-center gap-1.5 text-amber-900 dark:text-amber-200 font-extrabold text-xs">
-                      <ChefHat className="w-4 h-4 text-amber-600" />
-                      <span>Ficha Técnica & Receita (Estrutura do Produto)</span>
-                    </div>
-                    {carregandoEstrutura && (
-                      <span className="text-[10px] text-amber-600 animate-pulse">Carregando insumos...</span>
-                    )}
-                  </div>
-
-                  <p className="text-[11px] text-slate-600 dark:text-slate-400">
-                    Defina quais matérias-primas e quantidades são necessárias para produzir 1 {produtoModal.unidadeMedida || 'CENTO'} deste produto.
-                  </p>
-
-                  {/* Lista de Insumos da Receita */}
-                  {itensEstrutura.length > 0 ? (
-                    <div className="space-y-1.5 max-h-36 overflow-y-auto">
-                      {itensEstrutura.map((item, index) => (
-                        <div
-                          key={item.id || index}
-                          className="flex items-center justify-between p-2 rounded-xl bg-white dark:bg-slate-800 border border-amber-200/80 dark:border-slate-700 text-xs"
-                        >
-                          <div>
-                            <span className="font-bold text-slate-900 dark:text-white">
-                              {item.insumoNome || produtos.find((p) => p.id === item.insumoId)?.nome || 'Insumo'}
-                            </span>
-                          </div>
-                          <div className="flex items-center gap-2">
-                            <span className="font-mono font-black text-amber-700 dark:text-amber-300">
-                              {item.quantidadeNecessaria} {item.unidadeMedida}
-                            </span>
-                            <button
-                              type="button"
-                              onClick={() => {
-                                setItensEstrutura(itensEstrutura.filter((_, idx) => idx !== index));
-                              }}
-                              className="text-rose-500 hover:text-rose-700 p-1"
-                              title="Remover insumo da receita"
-                            >
-                              <Trash2 className="w-3.5 h-3.5" />
-                            </button>
-                          </div>
-                        </div>
-                      ))}
-                    </div>
-                  ) : (
-                    <div className="text-center py-2 text-slate-400 italic text-[11px]">
-                      Nenhum insumo adicionado a esta receita ainda.
-                    </div>
-                  )}
-
-                  {/* Adicionar Novo Insumo à Receita */}
-                  <div className="pt-2 border-t border-amber-200/60 dark:border-amber-800/60 flex flex-wrap items-center gap-2">
-                    <select
-                      value={novoInsumoId}
-                      onChange={(e) => setNovoInsumoId(e.target.value)}
-                      className="flex-1 min-w-[130px] p-1.5 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 text-slate-900 dark:text-white text-xs"
-                    >
-                      <option value="">Selecione o Insumo...</option>
-                      {produtos
-                        .filter((p) => p.id !== produtoModal.id)
-                        .map((p) => (
-                          <option key={p.id} value={p.id}>
-                            {p.nome} ({p.unidadeMedida})
-                          </option>
-                        ))}
-                    </select>
-
-                    <input
-                      type="number"
-                      step="any"
-                      min="0.001"
-                      placeholder="Qtd"
-                      value={novaQtdInsumo}
-                      onChange={(e) => setNovaQtdInsumo(Number(e.target.value))}
-                      className="w-16 p-1.5 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 text-slate-900 dark:text-white text-xs font-bold"
-                    />
-
-                    <select
-                      value={novaUnidadeInsumo}
-                      onChange={(e) => setNovaUnidadeInsumo(e.target.value)}
-                      className="w-16 p-1.5 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 text-slate-900 dark:text-white text-xs"
-                    >
-                      <option value="KG">KG</option>
-                      <option value="G">G</option>
-                      <option value="L">L</option>
-                      <option value="ML">ML</option>
-                      <option value="UN">UN</option>
-                    </select>
-
-                    <button
-                      type="button"
-                      onClick={() => {
-                        if (!novoInsumoId) {
-                          toast.aviso('Selecione um insumo para adicionar.');
-                          return;
-                        }
-                        if (novaQtdInsumo <= 0) {
-                          toast.aviso('Informe uma quantidade válida.');
-                          return;
-                        }
-                        const prodInsumo = produtos.find((p) => p.id === novoInsumoId);
-                        const novoItem: ItemEstruturaProduto = {
-                          id: `est_${Date.now()}_${Math.random().toString(36).substring(2, 6)}`,
-                          produtoPaiId: produtoModal.id || '',
-                          insumoId: novoInsumoId,
-                          insumoNome: prodInsumo?.nome || 'Insumo',
-                          quantidadeNecessaria: novaQtdInsumo,
-                          unidadeMedida: novaUnidadeInsumo,
-                          custoEstimado: prodInsumo?.precoCusto ? prodInsumo.precoCusto * novaQtdInsumo : undefined,
-                        };
-                        setItensEstrutura([...itensEstrutura, novoItem]);
-                        setNovoInsumoId('');
-                      }}
-                      className="px-2.5 py-1.5 rounded-lg bg-amber-500 hover:bg-amber-400 text-slate-950 font-bold text-xs transition-colors flex items-center gap-1 shrink-0"
-                    >
-                      <Plus className="w-3.5 h-3.5 stroke-[3]" />
-                      <span>Adicionar</span>
-                    </button>
-                  </div>
+            <div className="p-4 overflow-y-auto flex-1 space-y-3">
+              {carregandoLoteImagens && (
+                <div className="p-3 rounded-xl bg-blue-50 text-blue-800 font-bold flex items-center gap-2">
+                  <Loader2 className="w-4 h-4 animate-spin" />
+                  <span>Buscando imagens na internet pela descrição dos produtos...</span>
                 </div>
               )}
 
-              <div className="pt-2 flex items-center gap-2">
-                <input
-                  type="checkbox"
-                  id="maisUtilizadoCheck"
-                  checked={Boolean(produtoModal.maisUtilizado)}
-                  onChange={(e) => setProdutoModal({ ...produtoModal, maisUtilizado: e.target.checked })}
-                  className="rounded text-blue-600 focus:ring-blue-500"
-                />
-                <label htmlFor="maisUtilizadoCheck" className="font-bold text-slate-700 dark:text-slate-300">
-                  Fixar nos Mais Utilizados do Catálogo ⭐
-                </label>
-              </div>
+              {loteImagens.map((item, idx) => (
+                <div key={item.produto.id} className="p-3 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800/50 space-y-2">
+                  <div className="flex items-center justify-between gap-2">
+                    <div>
+                      <span className="font-black text-slate-900 dark:text-white">{rotuloProduto(item.produto)}</span>
+                      {item.produto.descricao && (
+                        <p className="text-[11px] text-slate-500 truncate max-w-md">{item.produto.descricao}</p>
+                      )}
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() =>
+                        setLoteImagens((prev) =>
+                          prev.map((row, i) => (i === idx ? { ...row, selecionadaUrl: null } : row))
+                        )
+                      }
+                      className="text-[11px] font-bold text-slate-500 hover:text-rose-600 cursor-pointer"
+                    >
+                      Pular
+                    </button>
+                  </div>
 
-              <div className="pt-3 border-t border-slate-100 dark:border-slate-800 flex justify-end gap-2">
-                <button
-                  type="button"
-                  onClick={() => setProdutoModal(null)}
-                  className="px-4 py-2 rounded-xl bg-slate-100 dark:bg-slate-800 text-slate-700 dark:text-slate-300 font-bold"
-                >
-                  Cancelar
-                </button>
-                <button
-                  type="submit"
-                  disabled={salvando}
-                  className="px-5 py-2 rounded-xl bg-blue-600 text-white font-black shadow-md flex items-center gap-1.5"
-                >
-                  <Check className="w-4 h-4" />
-                  <span>{salvando ? 'Salvando...' : 'Salvar Produto'}</span>
-                </button>
-              </div>
-            </form>
+                  {item.candidatas.length > 0 ? (
+                    <div className="grid grid-cols-5 gap-2">
+                      {item.candidatas.map((cand, cIdx) => {
+                        const selecionada = item.selecionadaUrl === cand.url;
+                        return (
+                          <button
+                            key={cand.url + cIdx}
+                            type="button"
+                            onClick={() =>
+                              setLoteImagens((prev) =>
+                                prev.map((row, i) => (i === idx ? { ...row, selecionadaUrl: cand.url } : row))
+                              )
+                            }
+                            className={`rounded-lg overflow-hidden border bg-white cursor-pointer transition-all ${
+                              selecionada ? 'border-emerald-600 ring-2 ring-emerald-400' : 'border-slate-200 opacity-75 hover:opacity-100'
+                            }`}
+                          >
+                            <img src={cand.thumbUrl} alt={cand.title} className="w-full h-16 object-cover" />
+                          </button>
+                        );
+                      })}
+                    </div>
+                  ) : (
+                    !carregandoLoteImagens && (
+                      <p className="text-[11px] text-slate-400 italic">Nenhuma imagem encontrada automaticamente.</p>
+                    )
+                  )}
+                </div>
+              ))}
+            </div>
+
+            <div className="p-4 border-t border-slate-200 dark:border-slate-800 flex items-center justify-end gap-2">
+              <button
+                type="button"
+                onClick={() => setModalLoteImagensAberto(false)}
+                className="px-4 py-2 rounded-xl bg-slate-100 dark:bg-slate-800 text-slate-700 dark:text-slate-300 font-bold"
+              >
+                Fechar
+              </button>
+              <button
+                type="button"
+                disabled={salvandoLoteImagens || carregandoLoteImagens}
+                onClick={aplicarLoteImagens}
+                className="px-5 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-700 disabled:opacity-50 text-white font-black flex items-center gap-1.5 cursor-pointer"
+              >
+                {salvandoLoteImagens ? <Loader2 className="w-4 h-4 animate-spin" /> : <Check className="w-4 h-4" />}
+                <span>{salvandoLoteImagens ? 'Importando...' : 'Aplicar Selecionadas'}</span>
+              </button>
+            </div>
           </div>
         </div>
       )}
@@ -1883,7 +1620,7 @@ export const CadastrosHub: React.FC<Props> = ({
       {/* ========================================================================= */}
       {clienteModal && (
         <div className="fixed inset-0 bg-black/60 backdrop-blur-xs flex items-center justify-center p-3 sm:p-4 z-50 animate-fade-in">
-          <div className="bg-[#eaecf0] dark:bg-slate-900/90 border border-slate-300 dark:border-slate-800 rounded-2xl w-full max-w-4xl overflow-hidden shadow-2xl flex flex-col">
+          <div className="bg-[#eaecf0] dark:bg-slate-900/90 border border-slate-300 dark:border-slate-800 rounded-2xl w-full max-w-4xl overflow-hidden shadow-2xl flex flex-col max-h-[90vh]">
             <div className="bg-slate-50 dark:bg-slate-800/80 p-4 border-b border-slate-200 dark:border-slate-700 flex items-center justify-between">
               <div className="flex items-center gap-2">
                 <div className="p-1.5 rounded-lg bg-blue-100 dark:bg-blue-950/60 text-blue-600 dark:text-blue-400">
@@ -1903,14 +1640,32 @@ export const CadastrosHub: React.FC<Props> = ({
               </button>
             </div>
 
-            <form onSubmit={handleSalvarCliente} className="p-5 flex flex-col gap-4 text-xs">
+            <form onSubmit={handleSalvarCliente} className="p-5 flex flex-col gap-4 text-xs overflow-y-auto">
+              <div className="flex flex-wrap gap-1 p-1 rounded-xl bg-slate-200/80 dark:bg-slate-800">
+                {([
+                  ['cadastro', 'Cadastro'],
+                  ['endereco', 'Endereço'],
+                  ['recorrencia', 'Recorrência'],
+                ] as const).map(([id, label]) => (
+                  <button
+                    key={id}
+                    type="button"
+                    onClick={() => setAbaCliente(id)}
+                    className={`px-3 py-1.5 rounded-lg text-xs font-black ${
+                      abaCliente === id ? 'bg-slate-900 text-white' : 'text-slate-600 dark:text-slate-300'
+                    }`}
+                  >
+                    {label}
+                  </button>
+                ))}
+              </div>
               <div className="flex flex-col md:flex-row gap-5">
                 
                 {/* ESQUERDA: DADOS E ENDEREÇO (2/3) */}
-                <div className="w-full md:w-[60%] space-y-4">
+                <div className={`w-full space-y-4 ${abaCliente === 'endereco' ? 'md:w-[60%]' : ''}`}>
                   
                   {/* Bloco 1: Identificação */}
-                  <div className="p-3.5 rounded-2xl bg-gradient-to-r from-blue-50/90 to-indigo-50/60 dark:from-blue-950/40 dark:to-indigo-950/30 border border-blue-100 dark:border-blue-900/50 shadow-xs">
+                  <div className={`p-3.5 rounded-2xl bg-gradient-to-r from-blue-50/90 to-indigo-50/60 dark:from-blue-950/40 dark:to-indigo-950/30 border border-blue-100 dark:border-blue-900/50 shadow-xs ${abaCliente === 'cadastro' ? '' : 'hidden'}`}>
                     <label className="font-black text-blue-950 dark:text-blue-200 flex items-center gap-1.5 text-xs mb-2.5">
                       <Building2 className="w-4 h-4 text-blue-600 dark:text-blue-400" />
                       <span>Identificação do Cliente</span>
@@ -2008,8 +1763,8 @@ export const CadastrosHub: React.FC<Props> = ({
                   </div>
 
                   {/* Bloco 2: Endereço */}
-                  <div className="space-y-3">
-                    <div className="grid grid-cols-12 gap-2">
+                  <div className={`space-y-3 ${abaCliente === 'cadastro' ? 'hidden' : ''}`}>
+                    <div className={`grid grid-cols-12 gap-2 ${abaCliente === 'endereco' ? '' : 'hidden'}`}>
                       <div className="col-span-12 sm:col-span-4">
                         <label className="block font-bold text-slate-700 dark:text-slate-300 mb-1 flex items-center justify-between">
                           <span>CEP</span>
@@ -2104,14 +1859,14 @@ export const CadastrosHub: React.FC<Props> = ({
                         <div className="flex gap-1">
                           <input
                             type="text"
-                            value={clienteModal.cidade || 'São Paulo'}
+                            value={clienteModal.cidade ?? cidadePadraoEmpresa}
                             onChange={(e) => setClienteModal({ ...clienteModal, cidade: e.target.value.toUpperCase() })}
                             className="w-full px-2 py-2.5 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 text-slate-900 dark:text-white font-medium min-w-0"
                           />
                           <input
                             type="text"
                             maxLength={2}
-                            value={clienteModal.estado || 'SP'}
+                            value={clienteModal.estado ?? ufPadraoEmpresa}
                             onChange={(e) => setClienteModal({ ...clienteModal, estado: e.target.value.toUpperCase() })}
                             className="w-10 px-1 py-2.5 text-center rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 text-slate-900 dark:text-white uppercase font-bold shrink-0"
                           />
@@ -2120,24 +1875,7 @@ export const CadastrosHub: React.FC<Props> = ({
                     </div>
 
                     <div className="grid grid-cols-12 gap-2">
-                      <div className="col-span-12 sm:col-span-4">
-                        <label className="block font-bold text-slate-700 dark:text-slate-300 mb-1">Limite de fiado (R$)</label>
-                        <input
-                          type="number"
-                          min={0}
-                          step="0.01"
-                          value={clienteModal.limiteCredito ?? ''}
-                          onChange={(e) =>
-                            setClienteModal({
-                              ...clienteModal,
-                              limiteCredito: e.target.value === '' ? null : Number(e.target.value),
-                            })
-                          }
-                          placeholder="Vazio = sem teto"
-                          className="w-full p-2.5 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 text-slate-900 dark:text-white"
-                        />
-                      </div>
-                      <div className="col-span-12 sm:col-span-5">
+                      <div className="col-span-12 sm:col-span-7">
                         <label className="block font-bold text-slate-700 dark:text-slate-300 mb-1">Complemento</label>
                         <input
                           type="text"
@@ -2158,15 +1896,163 @@ export const CadastrosHub: React.FC<Props> = ({
                         />
                       </div>
                     </div>
+                    {/* Bloco 3: Pedido Recorrente (Assinatura / Entrega Programada) */}
+                    <div className={`p-3 rounded-xl bg-amber-50/70 dark:bg-amber-950/30 border border-amber-200 dark:border-amber-800/70 space-y-2 ${abaCliente === 'recorrencia' ? '' : 'hidden'}`}>
+                      <div className="flex items-center justify-between">
+                        <label className="font-bold text-amber-900 dark:text-amber-200 flex items-center gap-1.5">
+                          <Clock className="w-3.5 h-3.5 text-amber-600" />
+                          <span>Pedido Recorrente / Assinatura</span>
+                        </label>
+                        <div className="flex items-center gap-2">
+                          {clienteModal.pedidoRecorrente ? (
+                            <button
+                              type="button"
+                              onClick={() => setClienteModal({ ...clienteModal, pedidoRecorrente: null })}
+                              className="text-[11px] font-bold text-rose-600 hover:underline"
+                            >
+                              Remover Recorrência
+                            </button>
+                          ) : (
+                            <button
+                              type="button"
+                              onClick={() =>
+                                setClienteModal({
+                                  ...clienteModal,
+                                  pedidoRecorrente: {
+                                    ativo: true,
+                                    diaSemana: 1,
+                                    diasSemana: [1],
+                                    intervaloDias: 7,
+                                    hora: '09:00',
+                                    itens: produtos[0]
+                                      ? [{ produtoId: produtos[0].id, tipoVenda: 'RECARGA', quantidade: 1 }]
+                                      : [],
+                                    formaPagamento: 'DINHEIRO',
+                                  },
+                                })
+                              }
+                              className="text-[11px] font-bold text-amber-800 hover:underline"
+                            >
+                              + Configurar Recorrência
+                            </button>
+                          )}
+                        </div>
+                      </div>
+
+                      {clienteModal.pedidoRecorrente && (
+                        <div className="space-y-2 pt-1 text-[11px]">
+                          <div className="flex flex-wrap items-center gap-1">
+                            {['Dom', 'Seg', 'Ter', 'Qua', 'Qui', 'Sex', 'Sáb'].map((diaNome, dIdx) => {
+                              const rec = clienteModal.pedidoRecorrente as PedidoRecorrente;
+                              const dias = rec.diasSemana || [rec.diaSemana];
+                              const marcado = dias.includes(dIdx);
+                              return (
+                                <button
+                                  key={dIdx}
+                                  type="button"
+                                  onClick={() => {
+                                    const novosDias = marcado
+                                      ? dias.filter((d) => d !== dIdx)
+                                      : [...dias, dIdx].sort();
+                                    const finalDias = novosDias.length > 0 ? novosDias : [dIdx];
+                                    setClienteModal({
+                                      ...clienteModal,
+                                      pedidoRecorrente: {
+                                        ...rec,
+                                        diaSemana: finalDias[0],
+                                        diasSemana: finalDias,
+                                      },
+                                    });
+                                  }}
+                                  className={`px-2 py-0.5 rounded font-bold border ${
+                                    marcado
+                                      ? 'bg-amber-600 text-white border-amber-700'
+                                      : 'bg-white text-slate-600 border-slate-300'
+                                  }`}
+                                >
+                                  {diaNome}
+                                </button>
+                              );
+                            })}
+                          </div>
+
+                          <div className="grid grid-cols-3 gap-2">
+                            <div>
+                              <label className="block text-[10px] font-bold text-slate-600">Horário</label>
+                              <input
+                                type="time"
+                                value={clienteModal.pedidoRecorrente.hora || '09:00'}
+                                onChange={(e) =>
+                                  setClienteModal({
+                                    ...clienteModal,
+                                    pedidoRecorrente: { ...clienteModal.pedidoRecorrente!, hora: e.target.value },
+                                  })
+                                }
+                                className="w-full p-1.5 rounded-lg border border-slate-300 bg-white font-bold"
+                              />
+                            </div>
+                            <div>
+                              <label className="block text-[10px] font-bold text-slate-600">Intervalo (dias)</label>
+                              <input
+                                type="number"
+                                min="1"
+                                placeholder="Ex: 7, 15, 30"
+                                value={clienteModal.pedidoRecorrente.intervaloDias ?? ''}
+                                onChange={(e) =>
+                                  setClienteModal({
+                                    ...clienteModal,
+                                    pedidoRecorrente: {
+                                      ...clienteModal.pedidoRecorrente!,
+                                      intervaloDias: e.target.value ? Number(e.target.value) : undefined,
+                                    },
+                                  })
+                                }
+                                className="w-full p-1.5 rounded-lg border border-slate-300 bg-white font-bold"
+                              />
+                            </div>
+                            <div>
+                              <label className="block text-[10px] font-bold text-slate-600">Produto Padrão</label>
+                              <select
+                                value={clienteModal.pedidoRecorrente.itens?.[0]?.produtoId || ''}
+                                onChange={(e) =>
+                                  setClienteModal({
+                                    ...clienteModal,
+                                    pedidoRecorrente: {
+                                      ...clienteModal.pedidoRecorrente!,
+                                      itens: [{ produtoId: e.target.value, tipoVenda: 'RECARGA', quantidade: 1 }],
+                                    },
+                                  })
+                                }
+                                className="w-full p-1.5 rounded-lg border border-slate-300 bg-white font-bold"
+                              >
+                                {produtos
+                                  .filter((p) => p.tipoItem !== 'INSUMO_MATERIA_PRIMA')
+                                  .map((p) => (
+                                    <option key={p.id} value={p.id}>
+                                      {rotuloProduto(p)}
+                                    </option>
+                                  ))}
+                              </select>
+                            </div>
+                          </div>
+                        </div>
+                      )}
+                    </div>
                   </div>
 
                 </div>
                 
                 {/* DIREITA: MAPA E AVISOS (1/3) */}
-                <div className="w-full md:w-[40%] flex flex-col gap-3">
+                <div className={`w-full md:w-[40%] flex flex-col gap-3 ${abaCliente === 'endereco' ? '' : 'hidden'}`}>
                   
                   {/* Alertas CNPJ */}
-                  {clienteModal.cpfCnpj && isCnpj(clienteModal.cpfCnpj) && (
+                  {clienteModal.cpfCnpj && validarCpfCnpjOpcional(clienteModal.cpfCnpj) && (
+                    <div className="text-[10px] px-2.5 py-1.5 rounded-lg bg-rose-50 dark:bg-rose-950/40 text-rose-900 dark:text-rose-300 border border-rose-200 dark:border-rose-800 flex gap-2 items-start font-bold">
+                      <AlertTriangle className="w-3.5 h-3.5 text-rose-600 mt-0.5 shrink-0" />
+                      <span>{validarCpfCnpjOpcional(clienteModal.cpfCnpj)}</span>
+                    </div>
+                  )}
+                  {clienteModal.cpfCnpj && isCnpj(clienteModal.cpfCnpj) && !validarCpfCnpjOpcional(clienteModal.cpfCnpj) && (
                     <div className="text-[10px] px-2.5 py-1.5 rounded-lg bg-emerald-50 dark:bg-emerald-950/40 text-emerald-900 dark:text-emerald-300 border border-emerald-200 dark:border-emerald-800 flex gap-2 items-start">
                       <Sparkles className="w-3.5 h-3.5 text-emerald-600 dark:text-emerald-500 mt-0.5 shrink-0" />
                       <span><strong>CNPJ:</strong> Preenchimento da Receita.</span>
@@ -2224,6 +2110,7 @@ export const CadastrosHub: React.FC<Props> = ({
           </div>
         </div>
       )}
+
 
       {/* ========================================================================= */}
       {/* MODAL ENTREGADOR                                                         */}
@@ -2372,19 +2259,20 @@ export const CadastrosHub: React.FC<Props> = ({
         </div>
       )}
 
+
       {/* ========================================================================= */}
       {/* MODAL BAIRRO                                                             */}
       {/* ========================================================================= */}
       {bairroModal && (
         <div className="fixed inset-0 bg-black/60 backdrop-blur-xs flex items-center justify-center p-3 sm:p-4 z-50 animate-fade-in">
-          <div className="bg-[#eaecf0] dark:bg-slate-900/90 border border-slate-300 dark:border-slate-800 rounded-2xl w-full max-w-md overflow-hidden shadow-2xl flex flex-col">
+          <div className="bg-[#eaecf0] dark:bg-slate-900/90 border border-slate-300 dark:border-slate-800 rounded-2xl w-full max-w-4xl overflow-hidden shadow-2xl flex flex-col max-h-[92vh]">
             <div className="bg-slate-50 dark:bg-slate-800/80 p-4 border-b border-slate-200 dark:border-slate-700 flex items-center justify-between">
               <div>
                 <h3 className="font-black text-sm sm:text-base text-slate-900 dark:text-white">
                   {bairroModal.id ? `Editar: ${bairroModal.nome}` : 'Novo Bairro de Entrega'}
                 </h3>
                 <p className="text-[11px] text-slate-500 dark:text-slate-400">
-                  Defina o raio de atendimento e taxa de frete
+                  Taxa de entrega e extensão do bairro no mapa da cidade
                 </p>
               </div>
               <button onClick={() => setBairroModal(null)} className="text-slate-400 hover:text-white">
@@ -2392,7 +2280,9 @@ export const CadastrosHub: React.FC<Props> = ({
               </button>
             </div>
 
-            <form onSubmit={handleSalvarBairro} className="p-4 sm:p-6 space-y-4 text-xs">
+            <form onSubmit={handleSalvarBairro} className="p-4 sm:p-6 text-xs overflow-y-auto">
+              <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
+              <div className="space-y-4">
               {/* Assistente de busca de bairro por CEP */}
               <div className="p-2.5 rounded-xl bg-slate-50 dark:bg-slate-800/60 border border-slate-200 dark:border-slate-700 space-y-1.5">
                 <label className="font-bold text-slate-700 dark:text-slate-300 flex items-center justify-between">
@@ -2468,8 +2358,16 @@ export const CadastrosHub: React.FC<Props> = ({
                   />
                 </div>
               </div>
+              </div>
+              <MapaExtensaoBairros
+                cidade={cidadePadraoEmpresa}
+                estado={ufPadraoEmpresa}
+                nomeAtual={bairroModal.nome || ''}
+                outrosNomes={bairros.filter((bairro) => bairro.id !== bairroModal.id).map((bairro) => bairro.nome)}
+              />
+              </div>
 
-              <div className="pt-3 border-t border-slate-100 dark:border-slate-800 flex justify-end gap-2">
+              <div className="pt-3 mt-4 border-t border-slate-100 dark:border-slate-800 flex justify-end gap-2">
                 <button
                   type="button"
                   onClick={() => setBairroModal(null)}
@@ -2491,102 +2389,68 @@ export const CadastrosHub: React.FC<Props> = ({
         </div>
       )}
 
-      {/* Modal: Receber Fiado do Cliente */}
-      {fiadoModalCliente && (
+
+      {/* Modal: Extrato de Cashback do Cliente */}
+      {clienteExtratoModal && (
         <div className="fixed inset-0 z-50 bg-black/50 backdrop-blur-xs flex items-center justify-center p-4">
-          <div className="bg-white dark:bg-slate-900 rounded-2xl shadow-xl border border-slate-200 dark:border-slate-700 w-full max-w-md overflow-hidden">
-            <div className="px-5 py-3.5 border-b border-slate-200 dark:border-slate-800 flex items-center justify-between bg-emerald-50/70 dark:bg-emerald-950/30">
-              <div className="flex items-center gap-2">
-                <DollarSign className="w-5 h-5 text-emerald-600" />
-                <h3 className="font-bold text-sm text-slate-900 dark:text-white">
-                  Receber Fiado — {fiadoModalCliente.nome}
+          <div className="bg-white dark:bg-slate-900 rounded-2xl shadow-xl border border-slate-200 dark:border-slate-700 w-full max-w-2xl overflow-hidden flex flex-col max-h-[85vh]">
+            <div className="px-5 py-3.5 border-b border-slate-200 dark:border-slate-800 flex items-center justify-between bg-slate-50 dark:bg-slate-800/70">
+              <div>
+                <h3 className="font-black text-sm text-slate-900 dark:text-white">
+                  Extrato de Cashback — {clienteExtratoModal.nome}
                 </h3>
+                <p className="text-[11px] text-slate-500">
+                  Saldo Cashback: <strong className="text-emerald-600">{formatarMoeda(clienteExtratoModal.saldoCashback || 0)}</strong>
+                </p>
               </div>
-              <button
-                type="button"
-                onClick={() => setFiadoModalCliente(null)}
-                className="p-1 rounded-lg text-slate-400 hover:text-slate-600 dark:hover:text-slate-200"
-              >
-                <X className="w-4 h-4" />
+              <button type="button" onClick={() => setClienteExtratoModal(null)} className="text-slate-400 hover:text-slate-600">
+                <X className="w-5 h-5" />
               </button>
             </div>
-            <form onSubmit={handleConfirmarReceberFiado} className="p-5 space-y-4 text-xs">
-              <div className="p-3 rounded-xl bg-rose-50 dark:bg-rose-950/40 border border-rose-200 dark:border-rose-800 flex items-center justify-between">
-                <span className="font-bold text-rose-800 dark:text-rose-300">Saldo Devedor Atual</span>
-                <span className="text-base font-black text-rose-600 dark:text-rose-400">
-                  {formatarMoeda(fiadoModalCliente.saldoDevedor || 0)}
-                </span>
-              </div>
 
-              <div>
-                <div className="flex items-center justify-between mb-1">
-                  <label className="font-bold text-slate-700 dark:text-slate-300">
-                    Valor Recebido (R$) *
-                  </label>
-                  <button
-                    type="button"
-                    onClick={() => setValorReceberFiado(Number(fiadoModalCliente.saldoDevedor || 0).toFixed(2))}
-                    className="text-[11px] font-bold text-emerald-700 dark:text-emerald-400 hover:underline cursor-pointer"
-                  >
-                    Quitar Total
-                  </button>
+            <div className="p-5 overflow-y-auto space-y-4 text-xs">
+              {carregandoExtratoCliente ? (
+                <div className="py-8 text-center text-slate-500">Carregando histórico...</div>
+              ) : (
+                <div className="space-y-2">
+                  <h4 className="font-black text-slate-800 dark:text-slate-200 uppercase text-[11px]">
+                    Histórico de Cashback ({extratoCashback.length})
+                  </h4>
+                  {extratoCashback.length === 0 ? (
+                    <p className="text-slate-400 italic">Nenhum lançamento de cashback para este cliente.</p>
+                  ) : (
+                    <div className="border border-slate-200 dark:border-slate-700 rounded-xl overflow-x-auto">
+                      <table className="w-full text-left text-xs border-collapse">
+                        <thead className={TABLE_THEAD_CLASS}>
+                          <tr>
+                            <th scope="col" className={TABLE_TH_CLASS}>Data</th>
+                            <th scope="col" className={TABLE_TH_CLASS}>Tipo</th>
+                            <th scope="col" className={TABLE_TH_CLASS}>Descrição</th>
+                            <th scope="col" className={`${TABLE_TH_CLASS} text-right`}>Valor</th>
+                          </tr>
+                        </thead>
+                        <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
+                          {extratoCashback.map((ex) => (
+                            <tr key={ex.id} className={TABLE_TR_CLASS}>
+                              <td className="py-2 px-3 font-mono tabular-nums text-slate-500 dark:text-slate-400 whitespace-nowrap">{formatarDataHora(ex.criadoEm)}</td>
+                              <td className="py-2 px-3 font-bold">
+                                <span className={ex.tipo === 'CREDITO' ? 'text-emerald-700 dark:text-emerald-400' : 'text-rose-600 dark:text-rose-400'}>
+                                  {ex.tipo}
+                                </span>
+                              </td>
+                              <td className="py-2 px-3">{ex.descricao}</td>
+                              <td className="py-2 px-3 text-right font-mono tabular-nums font-bold whitespace-nowrap">
+                                {ex.tipo === 'CREDITO' ? '+' : '-'}{formatarMoeda(ex.valor)}
+                              </td>
+                            </tr>
+                          ))}
+                        </tbody>
+                      </table>
+                    </div>
+                  )}
                 </div>
-                <input
-                  type="number"
-                  step="0.01"
-                  min="0.01"
-                  max={fiadoModalCliente.saldoDevedor || undefined}
-                  required
-                  value={valorReceberFiado}
-                  onChange={(e) => setValorReceberFiado(e.target.value)}
-                  className="w-full p-2.5 rounded-xl border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 text-slate-900 dark:text-white font-black text-base"
-                />
-              </div>
-
-              <div>
-                <label className="block font-bold text-slate-700 dark:text-slate-300 mb-1">
-                  Forma de Pagamento Recebida:
-                </label>
-                <select
-                  value={formaReceberFiado}
-                  onChange={(e) => setFormaReceberFiado(e.target.value as FormaPagamento)}
-                  className="w-full p-2.5 rounded-xl border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 text-slate-900 dark:text-white font-bold text-xs"
-                >
-                  <option value="DINHEIRO">Dinheiro (Gaveta / Balcão)</option>
-                  <option value="PIX">PIX Instantâneo</option>
-                  <option value="CARTAO_DEBITO">Cartão de Débito</option>
-                  <option value="CARTAO_CREDITO">Cartão de Crédito</option>
-                </select>
-              </div>
-
-              <label className="flex items-center gap-2 text-xs font-semibold text-slate-700 dark:text-slate-300 cursor-pointer select-none">
-                <input
-                  type="checkbox"
-                  checked={imprimirReciboFiado}
-                  onChange={(e) => setImprimirReciboFiado(e.target.checked)}
-                  className="rounded border-slate-300 text-emerald-600 focus:ring-emerald-500"
-                />
-                <span>🖨️ Imprimir comprovante térmico de quitação</span>
-              </label>
-
-              <div className="pt-2 border-t border-slate-100 dark:border-slate-800 flex justify-end gap-2">
-                <button
-                  type="button"
-                  onClick={() => setFiadoModalCliente(null)}
-                  className="px-4 py-2 rounded-xl bg-slate-100 dark:bg-slate-800 text-slate-700 dark:text-slate-300 font-bold"
-                >
-                  Cancelar
-                </button>
-                <button
-                  type="submit"
-                  disabled={recebendoFiado}
-                  className="px-5 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white font-black shadow-md flex items-center gap-1.5 cursor-pointer disabled:opacity-60"
-                >
-                  <Check className="w-4 h-4" />
-                  <span>{recebendoFiado ? 'Registrando...' : 'Confirmar Recebimento'}</span>
-                </button>
-              </div>
-            </form>
+              )}
+            </div>
           </div>
         </div>
       )}
