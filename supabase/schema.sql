@@ -424,6 +424,7 @@ CREATE TABLE IF NOT EXISTS delivery.turnos_entregador (
     total_pix_vendas NUMERIC(10,2) DEFAULT 0.00,
     total_cartao_vendas NUMERIC(10,2) DEFAULT 0.00,
     total_prazo_vendas NUMERIC(10,2) DEFAULT 0.00,
+    total_dinheiro_sangrado NUMERIC(10,2) DEFAULT 0.00,
     total_dinheiro_esperado_com_troco NUMERIC(10,2) DEFAULT 0.00,
     total_dinheiro_informado NUMERIC(10,2) DEFAULT 0.00,
     diferenca_dinheiro NUMERIC(10,2) DEFAULT 0.00,

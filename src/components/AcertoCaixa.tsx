@@ -167,7 +167,8 @@ export const AcertoCaixa: React.FC<Props> = ({
       });
     } else {
       const forma = p.formaPagamentoRealizada || p.formaPagamentoPrevista || 'DINHEIRO';
-      const valor = p.valorRecebido ?? p.total;
+      // Usa o total do pedido (não valorRecebido/nota do cliente, que pode incluir troco)
+      const valor = Number(p.total) || 0;
       if (forma === 'DINHEIRO') totalDinheiroEsperado += valor;
       else if (forma === 'PIX') totalPixEsperado += valor;
       else if (forma === 'CARTAO_DEBITO') totalDebitoEsperado += valor;
@@ -255,55 +256,45 @@ export const AcertoCaixa: React.FC<Props> = ({
 
     setFechando(true);
     try {
-      // 1. Processa acerto de caixa (ou sangria parcial) dos pedidos selecionados
-      if (pedidosSelecionados.length > 0) {
-        const res = await fetch('/api/acerto/fechamento', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            entregadorId,
-            pedidosIds: pedidosSelecionados.map((p) => p.id),
-            totalDinheiroInformado: valorInformadoNum,
-            cascosP13Recolhidos: cascosP13Contados ? Number(cascosP13Contados) : totalCascosP13Calculados,
-            cascosP20LRecolhidos: cascosP20LContados ? Number(cascosP20LContados) : totalCascosP20LCalculados,
-            observacoes: observacoesFechamento,
-            acertoParcial: Boolean(turnoAtivo && !encerrarTurnoNoAcerto),
-          }),
-        });
+      const acertoParcial = Boolean(turnoAtivo && !encerrarTurnoNoAcerto);
+      const encerrarTurno = Boolean(turnoAtivo && encerrarTurnoNoAcerto);
+      const kmFinalNum = kmFinalInput ? Number(kmFinalInput) : turnoAtivo?.kmInicial;
 
-        if (!res.ok) throw new Error('Falha ao processar fechamento do caixa');
-        const data = await res.json();
-        setUltimoFechamento(data.fechamento);
+      // Acerto/sangria e (opcionalmente) fechamento do turno na mesma chamada — evita recontabilizar sangrias
+      const res = await fetch('/api/acerto/fechamento', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          entregadorId,
+          pedidosIds: pedidosSelecionados.map((p) => p.id),
+          totalDinheiroInformado: valorInformadoNum,
+          cascosP13Recolhidos: cascosP13Contados ? Number(cascosP13Contados) : totalCascosP13Calculados,
+          cascosP20LRecolhidos: cascosP20LContados ? Number(cascosP20LContados) : totalCascosP20LCalculados,
+          observacoes: observacoesFechamento,
+          acertoParcial,
+          encerrarTurno,
+          kmFinal: encerrarTurno ? kmFinalNum : undefined,
+        }),
+      });
+
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        throw new Error(data.error || data.erro || 'Falha ao processar fechamento do caixa');
       }
 
-      // 2. Se houver turno ativo e usuário optou por encerrar, fecha turno e devolve veículo com kmFinal
-      if (turnoAtivo && encerrarTurnoNoAcerto) {
-        const kmFinalNum = kmFinalInput ? Number(kmFinalInput) : turnoAtivo.kmInicial;
-        const resTurno = await fetch('/api/turnos/fechar', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            turnoId: turnoAtivo.id,
-            kmFinal: kmFinalNum,
-            totalDinheiroInformado: valorInformadoNum,
-            cascosP13Recolhidos: cascosP13Contados ? Number(cascosP13Contados) : totalCascosP13Calculados,
-            cascosP20LRecolhidos: cascosP20LContados ? Number(cascosP20LContados) : totalCascosP20LCalculados,
-            observacoes: observacoesFechamento,
-          }),
-        });
-
-        if (resTurno.ok) {
-          const dataTurno = await resTurno.json();
-          onTurnoFechado?.(dataTurno.turno);
-        }
-      }
+      if (data.fechamento) setUltimoFechamento(data.fechamento);
+      if (data.turno) onTurnoFechado?.(data.turno);
 
       setDinheiroContado('');
       setKmFinalInput('');
       setCascosP13Contados('');
       setCascosP20LContados('');
       setObservacoesFechamento('');
-      toast.sucesso('Fechamento de caixa registrado com sucesso!');
+      toast.sucesso(
+        acertoParcial
+          ? 'Sangria registrada. Turno permanece aberto.'
+          : 'Fechamento de caixa registrado com sucesso!'
+      );
       onAcertoConcluido();
       await carregarHistorico();
     } catch (err: any) {
@@ -739,6 +730,14 @@ export const AcertoCaixa: React.FC<Props> = ({
                     <span className="text-slate-500">KM Inicial:</span>{' '}
                     <strong className="font-mono">{turnoAtivo.kmInicial} km</strong>
                   </div>
+                  {Number(turnoAtivo.totalDinheiroSangrado || 0) > 0 && (
+                    <div className="col-span-2">
+                      <span className="text-slate-500">Já sangrado neste turno:</span>{' '}
+                      <strong className="text-sky-700 dark:text-sky-300">
+                        {formatarMoeda(Number(turnoAtivo.totalDinheiroSangrado || 0))}
+                      </strong>
+                    </div>
+                  )}
                 </div>
 
                 {pedidosEmRotaEntregador.length > 0 && (

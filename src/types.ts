@@ -591,7 +591,9 @@ export interface TurnoEntregador {
   totalPixVendas?: number;
   totalCartaoVendas?: number;
   totalPrazoVendas?: number;
-  totalDinheiroEsperadoComTroco?: number; // trocoInicial + totalDinheiroVendas
+  /** Soma do dinheiro já recolhido em sangrias/acertos parciais durante o turno. */
+  totalDinheiroSangrado?: number;
+  totalDinheiroEsperadoComTroco?: number; // conferência física na devolução (troco + vendas − sangrias)
   totalDinheiroInformado?: number;
   diferencaDinheiro?: number;
   

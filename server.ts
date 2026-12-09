@@ -1820,9 +1820,10 @@ function mapTurnoFromDb(r: any): TurnoEntregador {
     totalPixVendas: r.total_pix_vendas ? Number(r.total_pix_vendas) : undefined,
     totalCartaoVendas: r.total_cartao_vendas ? Number(r.total_cartao_vendas) : undefined,
     totalPrazoVendas: r.total_prazo_vendas ? Number(r.total_prazo_vendas) : undefined,
+    totalDinheiroSangrado: r.total_dinheiro_sangrado != null ? Number(r.total_dinheiro_sangrado) : undefined,
     totalDinheiroEsperadoComTroco: r.total_dinheiro_esperado_com_troco ? Number(r.total_dinheiro_esperado_com_troco) : undefined,
     totalDinheiroInformado: r.total_dinheiro_informado ? Number(r.total_dinheiro_informado) : undefined,
-    diferencaDinheiro: r.diferenca_dinheiro ? Number(r.diferenca_dinheiro) : undefined,
+    diferencaDinheiro: r.diferenca_dinheiro != null ? Number(r.diferenca_dinheiro) : undefined,
     cascosP13Recolhidos: r.cascos_p13_recolhidos ? Number(r.cascos_p13_recolhidos) : undefined,
     cascosP20LRecolhidos: r.cascos_p20l_recolhidos ? Number(r.cascos_p20l_recolhidos) : undefined,
     status: r.status || 'EM_ANDAMENTO',
@@ -1917,6 +1918,7 @@ function mapTurnoToDb(t: Partial<TurnoEntregador>) {
   if (t.totalPixVendas !== undefined) obj.total_pix_vendas = t.totalPixVendas;
   if (t.totalCartaoVendas !== undefined) obj.total_cartao_vendas = t.totalCartaoVendas;
   if (t.totalPrazoVendas !== undefined) obj.total_prazo_vendas = t.totalPrazoVendas;
+  if (t.totalDinheiroSangrado !== undefined) obj.total_dinheiro_sangrado = t.totalDinheiroSangrado;
   if (t.totalDinheiroEsperadoComTroco !== undefined) obj.total_dinheiro_esperado_com_troco = t.totalDinheiroEsperadoComTroco;
   if (t.totalDinheiroInformado !== undefined) obj.total_dinheiro_informado = t.totalDinheiroInformado;
   if (t.diferencaDinheiro !== undefined) obj.diferenca_dinheiro = t.diferencaDinheiro;
@@ -7070,6 +7072,190 @@ Se algum campo não for identificado no documento, retorne null para ele.`;
     return { valido: true };
   }
 
+  /** Timestamp preferencial para vincular pedido ao turno (entrega/despacho > criação). */
+  function timestampPedidoParaTurno(p: Pedido): number {
+    const iso = p.entregueEm || p.despachadoEm || p.criadoEm;
+    const ms = iso ? new Date(iso).getTime() : NaN;
+    return Number.isFinite(ms) ? ms : 0;
+  }
+
+  function pedidoNoPeriodoDoTurno(p: Pedido, turno: TurnoEntregador): boolean {
+    return timestampPedidoParaTurno(p) >= new Date(turno.dataHoraAbertura).getTime();
+  }
+
+  /** Extrai totais por forma. Fallback usa pedido.total (não valorRecebido/nota do cliente). */
+  function extrairTotaisPagamentoPedido(p: Pedido): {
+    dinheiro: number;
+    pix: number;
+    cartao: number;
+    fiado: number;
+  } {
+    const pagamentos: PagamentoItem[] =
+      p.pagamentosRealizados && p.pagamentosRealizados.length > 0
+        ? p.pagamentosRealizados
+        : p.pagamentosPrevistos && p.pagamentosPrevistos.length > 0
+          ? p.pagamentosPrevistos
+          : [
+              {
+                forma: p.formaPagamentoRealizada || p.formaPagamentoPrevista || 'DINHEIRO',
+                valor: Number(p.total) || 0,
+              },
+            ];
+
+    let dinheiro = 0;
+    let pix = 0;
+    let cartao = 0;
+    let fiado = 0;
+    pagamentos.forEach((pg) => {
+      const v = Number(pg.valor) || 0;
+      if (pg.forma === 'DINHEIRO') dinheiro += v;
+      else if (pg.forma === 'PIX') pix += v;
+      else if (pg.forma === 'CARTAO_DEBITO' || pg.forma === 'CARTAO_CREDITO') cartao += v;
+      else if (pg.forma === 'A_PRAZO_FIADO') fiado += v;
+    });
+    return { dinheiro, pix, cartao, fiado };
+  }
+
+  function agregarVendasDoTurno(turno: TurnoEntregador, empId: string) {
+    const pedidosDoTurno = pedidos.filter(
+      (p) =>
+        belongsToTenant(p.empresaId, turno.empresaId || empId) &&
+        p.entregadorId === turno.entregadorId &&
+        (p.status === 'ENTREGUE' || p.status === 'CONCLUIDO') &&
+        pedidoNoPeriodoDoTurno(p, turno)
+    );
+
+    let totalDinheiroVendas = 0;
+    let totalPixVendas = 0;
+    let totalCartaoVendas = 0;
+    let totalPrazoVendas = 0;
+    pedidosDoTurno.forEach((p) => {
+      const t = extrairTotaisPagamentoPedido(p);
+      totalDinheiroVendas += t.dinheiro;
+      totalPixVendas += t.pix;
+      totalCartaoVendas += t.cartao;
+      totalPrazoVendas += t.fiado;
+    });
+
+    return {
+      pedidosDoTurno,
+      totalDinheiroVendas,
+      totalPixVendas,
+      totalCartaoVendas,
+      totalPrazoVendas,
+    };
+  }
+
+  /**
+   * Dinheiro físico esperado na pochete ao devolver o caixa:
+   * trocoInicial + vendas em dinheiro − sangrias já recolhidas na base.
+   */
+  function dinheiroEsperadoNaPochete(
+    turno: TurnoEntregador,
+    totalDinheiroVendas: number
+  ): number {
+    const troco = Number(turno.trocoInicial || 0);
+    const sangrado = Number(turno.totalDinheiroSangrado || 0);
+    return Number((troco + totalDinheiroVendas - sangrado).toFixed(2));
+  }
+
+  async function persistirTurnoELiberarRecursos(turno: TurnoEntregador, ent?: Entregador, vec?: Veiculo) {
+    try {
+      const supabase = getSupabase();
+      if (supabase) {
+        await supabase.from('turnos_entregador').update(mapTurnoToDb(turno)).eq('id', turno.id);
+        if (vec) {
+          await supabase.from('veiculos').update(mapVeiculoToDb(vec)).eq('id', vec.id);
+        }
+        if (ent) {
+          await supabase.from('entregadores').update(mapEntregadorToDb(ent)).eq('id', ent.id);
+        }
+      }
+    } catch (err: any) {
+      console.warn('[Supabase] Erro ao sincronizar fechamento de turno:', err.message);
+    }
+  }
+
+  function aplicarFechamentoNoTurno(params: {
+    turno: TurnoEntregador;
+    empId: string;
+    kmFinal?: number;
+    totalDinheiroInformado?: number;
+    totalDinheiroEsperadoConferencia?: number;
+    diferencaConferencia?: number;
+    cascosP13Recolhidos?: number;
+    cascosP20LRecolhidos?: number;
+    observacoes?: string;
+    fechamentoCaixaId?: string;
+  }): TurnoEntregador {
+    const {
+      turno,
+      empId,
+      kmFinal,
+      totalDinheiroInformado,
+      totalDinheiroEsperadoConferencia,
+      diferencaConferencia,
+      cascosP13Recolhidos,
+      cascosP20LRecolhidos,
+      observacoes,
+      fechamentoCaixaId,
+    } = params;
+
+    const ent = entregadores.find((e) => e.id === turno.entregadorId);
+    const vec = veiculos.find((v) => v.id === turno.veiculoId);
+    const kmFinalNum = Number(kmFinal) || turno.kmInicial;
+    const kmRodados = Math.max(0, kmFinalNum - turno.kmInicial);
+
+    const {
+      pedidosDoTurno,
+      totalDinheiroVendas,
+      totalPixVendas,
+      totalCartaoVendas,
+      totalPrazoVendas,
+    } = agregarVendasDoTurno(turno, empId);
+
+    const esperadoConferencia =
+      totalDinheiroEsperadoConferencia !== undefined
+        ? Number(totalDinheiroEsperadoConferencia)
+        : dinheiroEsperadoNaPochete(turno, totalDinheiroVendas);
+    const dinheiroInformadoNum =
+      totalDinheiroInformado !== undefined ? Number(totalDinheiroInformado) : esperadoConferencia;
+    const diferencaDinheiro =
+      diferencaConferencia !== undefined
+        ? Number(diferencaConferencia)
+        : Number((dinheiroInformadoNum - esperadoConferencia).toFixed(2));
+
+    turno.dataHoraFechamento = new Date().toISOString();
+    turno.kmFinal = kmFinalNum;
+    turno.kmRodados = kmRodados;
+    turno.totalEntregasRealizadas = pedidosDoTurno.length;
+    turno.totalDinheiroVendas = totalDinheiroVendas;
+    turno.totalPixVendas = totalPixVendas;
+    turno.totalCartaoVendas = totalCartaoVendas;
+    turno.totalPrazoVendas = totalPrazoVendas;
+    turno.totalDinheiroEsperadoComTroco = esperadoConferencia;
+    turno.totalDinheiroInformado = dinheiroInformadoNum;
+    turno.diferencaDinheiro = diferencaDinheiro;
+    turno.cascosP13Recolhidos = cascosP13Recolhidos ? Number(cascosP13Recolhidos) : 0;
+    turno.cascosP20LRecolhidos = cascosP20LRecolhidos ? Number(cascosP20LRecolhidos) : 0;
+    turno.status = 'FECHADO';
+    if (fechamentoCaixaId) turno.fechamentoCaixaId = fechamentoCaixaId;
+    if (observacoes) turno.observacoes = (turno.observacoes ? `${turno.observacoes} | ` : '') + observacoes;
+
+    if (vec) {
+      vec.kmAtual = Math.max(vec.kmAtual, kmFinalNum);
+      vec.status = 'DISPONIVEL';
+    }
+    if (ent) {
+      ent.trocoInicialAtual = undefined;
+      ent.kmInicialAtual = undefined;
+      ent.turnoAtivoId = undefined;
+      ent.veiculoIdAtual = undefined;
+    }
+
+    return turno;
+  }
+
   app.get(['/api/turnos', '/api/turnos/historico'], requireModule('frota_jornadas'), async (req, res) => {
     await getFreshTurnos();
     const empId = getTargetEmpresaId(req);
@@ -7159,6 +7345,7 @@ Se algum campo não for identificado no documento, retorne null para ele.`;
       dataHoraAbertura: new Date().toISOString(),
       trocoInicial: trocoNum,
       kmInicial: kmInicialNum,
+      totalDinheiroSangrado: 0,
       status: 'EM_ANDAMENTO',
       observacoes: observacoes || `Início de turno com ${vec.modelo} (${vec.placa}) e troco de R$ ${trocoNum.toFixed(2)}`,
     };
@@ -7198,8 +7385,21 @@ Se algum campo não for identificado no documento, retorne null para ele.`;
   });
 
   app.post('/api/turnos/fechar', requireModule('frota_jornadas'), requirePermission('realizarAcertoCaixa', 'despacharPedidos', 'acessarCadastros'), async (req, res) => {
-    const { turnoId, entregadorId, kmFinal, totalDinheiroInformado, cascosP13Recolhidos, cascosP20LRecolhidos, observacoes } = req.body;
+    const {
+      turnoId,
+      entregadorId,
+      kmFinal,
+      totalDinheiroInformado,
+      totalDinheiroEsperadoConferencia,
+      diferencaConferencia,
+      cascosP13Recolhidos,
+      cascosP20LRecolhidos,
+      observacoes,
+      fechamentoCaixaId,
+    } = req.body;
     const empId = getTargetEmpresaId(req) || 'emp1';
+
+    await Promise.all([getFreshTurnos(), getFreshPedidos(), getFreshEntregadores(), getFreshVeiculos()]);
 
     let turno = turnos.find((t) => t.id === turnoId);
     if (!turno && entregadorId) {
@@ -7214,99 +7414,31 @@ Se algum campo não for identificado no documento, retorne null para ele.`;
     if (!belongsToTenant(turno.empresaId, empId)) {
       return res.status(403).json({ error: 'Acesso negado: este turno pertence a outra empresa.' });
     }
+    if (turno.status !== 'EM_ANDAMENTO') {
+      return res.status(400).json({ error: 'Este turno já está fechado.' });
+    }
 
-    const ent = entregadores.find((e) => e.id === turno.entregadorId);
-    const vec = veiculos.find((v) => v.id === turno.veiculoId);
+    const ent = entregadores.find((e) => e.id === turno!.entregadorId);
+    const vec = veiculos.find((v) => v.id === turno!.veiculoId);
 
-    const kmFinalNum = Number(kmFinal) || turno.kmInicial;
-    const kmRodados = Math.max(0, kmFinalNum - turno.kmInicial);
-
-    // Calcular entregas realizadas no turno
-    const pedidosDoTurno = pedidos.filter(
-      (p) =>
-        belongsToTenant(p.empresaId, turno!.empresaId || empId) &&
-        p.entregadorId === turno!.entregadorId &&
-        (p.status === 'ENTREGUE' || p.status === 'CONCLUIDO') &&
-        new Date(p.criadoEm || p.despachadoEm || Date.now()).getTime() >= new Date(turno!.dataHoraAbertura).getTime()
-    );
-
-    let totalDinheiroVendas = 0;
-    let totalPixVendas = 0;
-    let totalCartaoVendas = 0;
-    let totalPrazoVendas = 0;
-
-    pedidosDoTurno.forEach((p) => {
-      if (p.pagamentosRealizados && p.pagamentosRealizados.length > 0) {
-        p.pagamentosRealizados.forEach((pg) => {
-          const v = Number(pg.valor) || 0;
-          if (pg.forma === 'DINHEIRO') totalDinheiroVendas += v;
-          else if (pg.forma === 'PIX') totalPixVendas += v;
-          else if (pg.forma === 'CARTAO_DEBITO' || pg.forma === 'CARTAO_CREDITO') totalCartaoVendas += v;
-          else if (pg.forma === 'A_PRAZO_FIADO') totalPrazoVendas += v;
-        });
-      } else {
-        const forma = p.formaPagamentoRealizada || p.formaPagamentoPrevista;
-        const valor = p.valorRecebido ?? p.total;
-
-        if (forma === 'DINHEIRO') totalDinheiroVendas += valor;
-        else if (forma === 'PIX') totalPixVendas += valor;
-        else if (forma === 'CARTAO_DEBITO' || forma === 'CARTAO_CREDITO') totalCartaoVendas += valor;
-        else if (forma === 'A_PRAZO_FIADO') totalPrazoVendas += valor;
-      }
+    aplicarFechamentoNoTurno({
+      turno,
+      empId,
+      kmFinal,
+      totalDinheiroInformado,
+      totalDinheiroEsperadoConferencia,
+      diferencaConferencia,
+      cascosP13Recolhidos,
+      cascosP20LRecolhidos,
+      observacoes,
+      fechamentoCaixaId,
     });
 
-    const totalDinheiroEsperadoComTroco = turno.trocoInicial + totalDinheiroVendas;
-    const dinheiroInformadoNum = totalDinheiroInformado !== undefined ? Number(totalDinheiroInformado) : totalDinheiroEsperadoComTroco;
-    const diferencaDinheiro = dinheiroInformadoNum - totalDinheiroEsperadoComTroco;
-
-    turno.dataHoraFechamento = new Date().toISOString();
-    turno.kmFinal = kmFinalNum;
-    turno.kmRodados = kmRodados;
-    turno.totalEntregasRealizadas = pedidosDoTurno.length;
-    turno.totalDinheiroVendas = totalDinheiroVendas;
-    turno.totalPixVendas = totalPixVendas;
-    turno.totalCartaoVendas = totalCartaoVendas;
-    turno.totalPrazoVendas = totalPrazoVendas;
-    turno.totalDinheiroEsperadoComTroco = totalDinheiroEsperadoComTroco;
-    turno.totalDinheiroInformado = dinheiroInformadoNum;
-    turno.diferencaDinheiro = diferencaDinheiro;
-    turno.cascosP13Recolhidos = cascosP13Recolhidos ? Number(cascosP13Recolhidos) : 0;
-    turno.cascosP20LRecolhidos = cascosP20LRecolhidos ? Number(cascosP20LRecolhidos) : 0;
-    turno.status = 'FECHADO';
-    if (observacoes) turno.observacoes = (turno.observacoes ? `${turno.observacoes} | ` : '') + observacoes;
-
-    // Atualiza odômetro e status do veículo
-    if (vec) {
-      vec.kmAtual = Math.max(vec.kmAtual, kmFinalNum);
-      vec.status = 'DISPONIVEL';
-    }
-
-    // Libera o entregador
-    if (ent) {
-      ent.trocoInicialAtual = undefined;
-      ent.kmInicialAtual = undefined;
-      ent.turnoAtivoId = undefined;
-      ent.veiculoIdAtual = undefined;
-    }
-
-    try {
-      const supabase = getSupabase();
-      if (supabase) {
-        await supabase.from('turnos_entregador').update(mapTurnoToDb(turno)).eq('id', turno.id);
-        if (vec) {
-          await supabase.from('veiculos').update(mapVeiculoToDb(vec)).eq('id', vec.id);
-        }
-        if (ent) {
-          await supabase.from('entregadores').update(mapEntregadorToDb(ent)).eq('id', ent.id);
-        }
-      }
-    } catch (err: any) {
-      console.warn('[Supabase] Erro ao sincronizar fechamento de turno:', err.message);
-    }
+    await persistirTurnoELiberarRecursos(turno, ent, vec);
 
     res.json({
       sucesso: true,
-      mensagem: `Turno encerrado. Quilometragem percorrida: ${kmRodados} km. Diferença de caixa: R$ ${diferencaDinheiro.toFixed(2)}`,
+      mensagem: `Turno encerrado. Quilometragem percorrida: ${turno.kmRodados || 0} km. Diferença de caixa: R$ ${Number(turno.diferencaDinheiro || 0).toFixed(2)}`,
       turno,
     });
   });
@@ -10243,6 +10375,11 @@ Se algum campo não for identificado no documento, retorne null para ele.`;
     if (empId && pedido.empresaId && pedido.empresaId !== empId) {
       return res.status(403).json({ error: 'Acesso negado: este pedido pertence a outra empresa.' });
     }
+    if (pedido.status !== 'EM_ROTA') {
+      return res.status(400).json({
+        error: `Somente pedidos EM_ROTA podem receber baixa. Status atual: ${pedido.status}.`,
+      });
+    }
 
     const payload = req.body;
     const agoraIso = new Date().toISOString();
@@ -10268,7 +10405,7 @@ Se algum campo não for identificado no documento, retorne null para ele.`;
     const pagamentosProcessados =
       pedido.pagamentosRealizados && pedido.pagamentosRealizados.length > 0
         ? pedido.pagamentosRealizados
-        : [{ forma: pedido.formaPagamentoRealizada || pedido.formaPagamentoPrevista, valor: pedido.valorRecebido || pedido.total }];
+        : [{ forma: pedido.formaPagamentoRealizada || pedido.formaPagamentoPrevista, valor: Number(pedido.total) || 0 }];
 
     const valorFiado = pagamentosProcessados
       .filter((pg) => pg.forma === 'A_PRAZO_FIADO')
@@ -10602,19 +10739,40 @@ Se algum campo não for identificado no documento, retorne null para ele.`;
   app.post('/api/acerto/fechamento', requireModule('acerto_financeiro'), requirePermission('realizarAcertoCaixa'), async (req, res) => {
     const {
       entregadorId,
-      pedidosIds,
+      pedidosIds = [],
       totalDinheiroInformado,
       observacoes,
       cascosP13Recolhidos,
       cascosP20LRecolhidos,
       acertoParcial,
+      encerrarTurno,
+      kmFinal,
     } = req.body;
     const empId = getTargetEmpresaId(req);
+    const idsPedidos: string[] = Array.isArray(pedidosIds) ? pedidosIds : [];
+
+    await Promise.all([getFreshPedidos(), getFreshTurnos(), getFreshEntregadores(), getFreshVeiculos()]);
 
     const entregador = entregadores.find((e) => e.id === entregadorId && (!empId || (e.empresaId || 'emp1') === empId));
     if (!entregador) return res.status(404).json({ error: 'Entregador não encontrado' });
 
-    const pedidosFechamento = pedidos.filter((p) => pedidosIds.includes(p.id) && (!empId || (p.empresaId || 'emp1') === empId));
+    const deveEncerrarTurno = Boolean(encerrarTurno) && !acertoParcial;
+    if (idsPedidos.length === 0 && !deveEncerrarTurno) {
+      return res.status(400).json({ error: 'Selecione pedidos para acerto/sangria ou marque o encerramento do turno.' });
+    }
+
+    const pedidosFechamento = pedidos.filter(
+      (p) =>
+        idsPedidos.includes(p.id) &&
+        (!empId || (p.empresaId || 'emp1') === empId) &&
+        p.status === 'ENTREGUE'
+    );
+
+    if (idsPedidos.length > 0 && pedidosFechamento.length === 0) {
+      return res.status(400).json({
+        error: 'Nenhum dos pedidos informados está com status ENTREGUE aguardando acerto.',
+      });
+    }
 
     let totalDinheiroEsperado = 0;
     let totalPix = 0;
@@ -10629,34 +10787,26 @@ Se algum campo não for identificado no documento, retorne null para ele.`;
       p.status = 'CONCLUIDO';
       p.concluidoEm = new Date().toISOString();
 
+      const totais = extrairTotaisPagamentoPedido(p);
+      totalDinheiroEsperado += totais.dinheiro;
+      totalPix += totais.pix;
+      totalCartao += totais.cartao;
+      totalFiado += totais.fiado;
+
       const pagamentos: PagamentoItem[] =
         p.pagamentosRealizados && p.pagamentosRealizados.length > 0
           ? p.pagamentosRealizados
           : p.pagamentosPrevistos && p.pagamentosPrevistos.length > 0
-          ? p.pagamentosPrevistos
-          : [
-              {
-                forma: p.formaPagamentoRealizada || p.formaPagamentoPrevista,
-                valor: p.valorRecebido || p.total,
-              },
-            ];
-
+            ? p.pagamentosPrevistos
+            : [
+                {
+                  forma: p.formaPagamentoRealizada || p.formaPagamentoPrevista || 'DINHEIRO',
+                  valor: Number(p.total) || 0,
+                },
+              ];
       pagamentos.forEach((pg) => {
-        const f = pg.forma;
-        const v = Number(pg.valor) || 0;
-        if (f === 'DINHEIRO') {
-          totalDinheiroEsperado += v;
-        } else if (f === 'PIX') {
-          totalPix += v;
-        } else if (f === 'CARTAO_DEBITO') {
-          totalCartaoDebito += v;
-          totalCartao += v;
-        } else if (f === 'CARTAO_CREDITO') {
-          totalCartaoCredito += v;
-          totalCartao += v;
-        } else if (f === 'A_PRAZO_FIADO') {
-          totalFiado += v;
-        }
+        if (pg.forma === 'CARTAO_DEBITO') totalCartaoDebito += Number(pg.valor) || 0;
+        else if (pg.forma === 'CARTAO_CREDITO') totalCartaoCredito += Number(pg.valor) || 0;
       });
 
       p.itens.forEach((it) => {
@@ -10705,9 +10855,26 @@ Se algum campo não for identificado no documento, retorne null para ele.`;
         t.status === 'EM_ANDAMENTO' &&
         (!empId || (t.empresaId || 'emp1') === empId)
     );
+
+    if (deveEncerrarTurno && !turnoAtivo) {
+      return res.status(400).json({ error: 'Não há turno aberto para encerrar neste acerto.' });
+    }
+
+    const dinheiroLote = Number(totalDinheiroEsperado.toFixed(2));
     const trocoInicialTurno = turnoAtivo && !acertoParcial ? Number(turnoAtivo.trocoInicial || 0) : 0;
-    const totalDinheiroEsperadoComTroco = totalDinheiroEsperado + trocoInicialTurno;
-    const diferenca = (Number(totalDinheiroInformado) || 0) - totalDinheiroEsperadoComTroco;
+    const totalDinheiroEsperadoComTroco = Number((dinheiroLote + trocoInicialTurno).toFixed(2));
+    const diferenca = Number(((Number(totalDinheiroInformado) || 0) - totalDinheiroEsperadoComTroco).toFixed(2));
+
+    // Sangria: acumula dinheiro já recolhido para o fechamento não recontabilizar
+    if (turnoAtivo && acertoParcial && dinheiroLote > 0) {
+      turnoAtivo.totalDinheiroSangrado = Number(
+        (Number(turnoAtivo.totalDinheiroSangrado || 0) + dinheiroLote).toFixed(2)
+      );
+      const notaSangria = `[SANGRIA ${new Date().toLocaleTimeString('pt-BR', { hour: '2-digit', minute: '2-digit' })}] R$ ${dinheiroLote.toFixed(2)} (${pedidosFechamento.length} pedido(s))`;
+      turnoAtivo.observacoes = turnoAtivo.observacoes
+        ? `${turnoAtivo.observacoes} | ${notaSangria}`
+        : notaSangria;
+    }
 
     // Atualiza status e contagem ativa real do entregador (suporta Sangria Parcial com pedidos EM_ROTA)
     entregador.pedidosAtivosCount = pedidos.filter(
@@ -10718,13 +10885,18 @@ Se algum campo não for identificado no documento, retorne null para ele.`;
     }
     entregador.totalEntregasHoje += pedidosFechamento.length;
 
+    const obsFechamento =
+      acertoParcial
+        ? `${observacoes ? `${observacoes} | ` : ''}Sangria parcial (turno permanece aberto)`
+        : observacoes;
+
     const fechamento: FechamentoCaixaEntregador = {
-      id: `fech_${Date.now()}`,
+      id: `fech_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`,
       empresaId: empId || entregador.empresaId || 'emp1',
       entregadorId: entregador.id,
       entregadorNome: entregador.nome,
       data: new Date().toISOString(),
-      pedidosIds,
+      pedidosIds: pedidosFechamento.map((p) => p.id),
       totalDinheiroEsperado: totalDinheiroEsperadoComTroco,
       totalDinheiroInformado: Number(totalDinheiroInformado) || 0,
       totalPix,
@@ -10738,10 +10910,39 @@ Se algum campo não for identificado no documento, retorne null para ele.`;
       cascosP13Pendentes: 0,
       cascosP20LPendentes: 0,
       status: 'CONCLUIDO',
-      observacoes,
+      observacoes: obsFechamento,
     };
 
     fechamentos.push(fechamento);
+
+    let turnoFechado: TurnoEntregador | null = null;
+    if (turnoAtivo && deveEncerrarTurno) {
+      const entRef = entregadores.find((e) => e.id === turnoAtivo.entregadorId);
+      const vecRef = veiculos.find((v) => v.id === turnoAtivo.veiculoId);
+      aplicarFechamentoNoTurno({
+        turno: turnoAtivo,
+        empId: empId || turnoAtivo.empresaId || 'emp1',
+        kmFinal,
+        totalDinheiroInformado: fechamento.totalDinheiroInformado,
+        totalDinheiroEsperadoConferencia: fechamento.totalDinheiroEsperado,
+        diferencaConferencia: fechamento.diferenca,
+        cascosP13Recolhidos: p13Informado,
+        cascosP20LRecolhidos: p20Informado,
+        observacoes: observacoes,
+        fechamentoCaixaId: fechamento.id,
+      });
+      await persistirTurnoELiberarRecursos(turnoAtivo, entRef, vecRef);
+      turnoFechado = turnoAtivo;
+    } else if (turnoAtivo && acertoParcial) {
+      try {
+        const supabase = getSupabase();
+        if (supabase) {
+          await supabase.from('turnos_entregador').update(mapTurnoToDb(turnoAtivo)).eq('id', turnoAtivo.id);
+        }
+      } catch (e: any) {
+        console.warn('[Supabase Sangria Turno] Erro:', e?.message || e);
+      }
+    }
 
     // Tenta persistir no Supabase
     try {
@@ -10755,7 +10956,7 @@ Se algum campo não for identificado no documento, retorne null para ele.`;
           data_inicio: fechamento.data,
           data_fim: fechamento.data,
           pedidos_ids: fechamento.pedidosIds,
-          total_entregas: pedidosIds.length,
+          total_entregas: fechamento.pedidosIds.length,
           total_dinheiro_esperado: fechamento.totalDinheiroEsperado,
           total_dinheiro_informado: fechamento.totalDinheiroInformado,
           total_pix: fechamento.totalPix,
@@ -10773,7 +10974,6 @@ Se algum campo não for identificado no documento, retorne null para ele.`;
 
         const fechamentoPromises: Promise<any>[] = [];
 
-        // Atualiza todos os pedidos para CONCLUIDO no Supabase
         for (const p of pedidosFechamento) {
           fechamentoPromises.push(
             supabase.from('pedidos').update({
@@ -10783,7 +10983,6 @@ Se algum campo não for identificado no documento, retorne null para ele.`;
           );
         }
 
-        // Atualiza status do entregador no Supabase
         fechamentoPromises.push(
           supabase.from('entregadores').update({
             status: entregador.status,
@@ -10792,7 +10991,6 @@ Se algum campo não for identificado no documento, retorne null para ele.`;
           }).eq('id', entregador.id)
         );
 
-        // Atualiza vasilhames em estoque no Supabase
         if (p13Prod) {
           fechamentoPromises.push(
             supabase.from('produtos').update({ estoque_vazio: p13Prod.estoqueVazio }).eq('id', p13Prod.id)
@@ -10814,6 +11012,8 @@ Se algum campo não for identificado no documento, retorne null para ele.`;
       sucesso: true,
       fechamento,
       entregador,
+      turno: turnoFechado,
+      turnoAtualizado: turnoAtivo && !turnoFechado ? turnoAtivo : undefined,
     });
   });
 
