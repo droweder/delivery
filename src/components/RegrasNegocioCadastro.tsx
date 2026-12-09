@@ -34,6 +34,7 @@ interface RegrasForm extends RegrasOperacaoSistema {
   cobrarTaxaEntregaPadrao: number;
   bloquearDespachoAcimaCapacidade: boolean;
   bloquearVendaSemEstoque: boolean;
+  exibirProdutosSemEstoque: boolean;
   promocoes: PromocaoComercial[];
   limitesVenda: LimiteVendaProduto[];
   chavePix: string;
@@ -372,6 +373,7 @@ export const RegrasNegocioCadastro: React.FC<Props> = ({ produtos, podeEditar, b
       cobrarTaxaEntregaPadrao: cfg?.cobrarTaxaEntregaPadrao ?? 5,
       bloquearDespachoAcimaCapacidade: Boolean(cfg?.bloquearDespachoAcimaCapacidade),
       bloquearVendaSemEstoque: cfg?.bloquearVendaSemEstoque !== false,
+      exibirProdutosSemEstoque: cfg?.exibirProdutosSemEstoque !== false,
       promocoes: normalizarPromocoes(cfg?.promocoes),
       limitesVenda: normalizarLimitesVenda(cfg?.limitesVenda),
       chavePix: empresa?.chavePix || '',
@@ -484,6 +486,7 @@ export const RegrasNegocioCadastro: React.FC<Props> = ({ produtos, podeEditar, b
             cobrarTaxaEntregaPadrao: Math.max(0, Number(proximo.cobrarTaxaEntregaPadrao) || 0),
             bloquearDespachoAcimaCapacidade: Boolean(proximo.bloquearDespachoAcimaCapacidade),
             bloquearVendaSemEstoque: Boolean(proximo.bloquearVendaSemEstoque),
+            exibirProdutosSemEstoque: Boolean(proximo.exibirProdutosSemEstoque),
             aberturaCaixaBalcaoNoPdv: proximo.aberturaCaixaBalcaoNoPdv,
             turnoEntregadorNoPdvDelivery: proximo.turnoEntregadorNoPdvDelivery,
             fechamentoTurnoComEmRota: proximo.fechamentoTurnoComEmRota,
@@ -664,6 +667,21 @@ export const RegrasNegocioCadastro: React.FC<Props> = ({ produtos, podeEditar, b
               onChange={(e) => setForm({ ...form, bloquearVendaSemEstoque: e.target.checked })}
             />
             Bloquear venda sem estoque disponível
+          </label>
+          <label className="font-bold text-slate-700 dark:text-slate-300 flex items-start gap-2 cursor-pointer max-w-md">
+            <input
+              type="checkbox"
+              disabled={!podeEditar}
+              className="mt-0.5"
+              checked={form.exibirProdutosSemEstoque}
+              onChange={(e) => setForm({ ...form, exibirProdutosSemEstoque: e.target.checked })}
+            />
+            <span>
+              Exibir na loja produtos sem estoque
+              <span className="block font-medium text-slate-500 dark:text-slate-400 mt-0.5 text-[11px]">
+                Se desmarcado, o PDV oculta itens com saldo cheio zerado. Itens sem estoque continuam bloqueados para venda quando a regra acima estiver ativa.
+              </span>
+            </span>
           </label>
         </div>
         <p className="text-[11px] text-slate-500">

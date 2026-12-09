@@ -772,6 +772,14 @@ export const OrdensProducaoModulo: React.FC<Props> = ({
                     </div>
                   )}
 
+                  {!isConcluida &&
+                    !isCancelada &&
+                    (op.insumos || []).some((ins) => !ins.baixado && Number(ins.quantidadeNecessaria) > 0) && (
+                      <div className="px-2 py-1 rounded-lg bg-violet-50 border border-violet-200 text-violet-800 text-[10px] font-bold">
+                        Insumos comprometidos no estoque
+                      </div>
+                    )}
+
                   {op.insumos && op.insumos.length > 0 ? (
                     <div className="space-y-1 max-h-28 overflow-y-auto pr-1">
                       {op.insumos.map((insumo) => {

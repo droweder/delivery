@@ -4,10 +4,15 @@ import type {
   Entregador,
   ItemPedido,
   LimiteVendaProduto,
+  OrdemProducao,
   Pedido,
   PedidoRecorrente,
   PeriodoLimiteVenda,
+  Produto,
   PromocaoComercial,
+  ReservaCarrinho,
+  StatusOrdemProducao,
+  StatusPedido,
   TipoDescontoPromocao,
   TipoVasilhame,
 } from '../types';
@@ -540,6 +545,216 @@ export function sugerirEntregador(
 
 export function empresaPodeVender(status?: string | null): boolean {
   return !status || status === 'ATIVO';
+}
+
+/** Regra da loja: por padrão exibe itens sem estoque; a empresa pode ocultá-los. */
+export function empresaExibeProdutosSemEstoque(empresa?: Pick<Empresa, 'configuracoes'> | null): boolean {
+  return empresa?.configuracoes?.exibirProdutosSemEstoque !== false;
+}
+
+export function produtoTemEstoqueCheio(produto?: { estoqueCheio?: number | null } | null): boolean {
+  return Number(produto?.estoqueCheio || 0) > 0;
+}
+
+/**
+ * Status em que o pedido ainda não baixou o estoque físico, mas já compromete a disponibilidade
+ * (emissão no PDV / fila / devolvido para correção aguardando reenvio).
+ */
+export const STATUS_COMPROMETE_ESTOQUE: ReadonlySet<StatusPedido> = new Set([
+  'PENDENTE',
+  'DEVOLVIDO_CORRECAO',
+]);
+
+/** OPs abertas comprometem insumos da ficha técnica até concluir/cancelar. */
+export const STATUS_OP_COMPROMETE_INSUMO: ReadonlySet<StatusOrdemProducao> = new Set([
+  'PLANEJADA',
+  'EM_PREPARO',
+  'FRITURA',
+]);
+
+/** TTL padrão da reserva de carrinho entre caixas (3 minutos, renovável). */
+export const TTL_RESERVA_CARRINHO_MS = 3 * 60 * 1000;
+
+export function pedidoComprometeEstoque(pedido?: Pick<Pedido, 'status'> | null): boolean {
+  return Boolean(pedido && STATUS_COMPROMETE_ESTOQUE.has(pedido.status));
+}
+
+export function ordemComprometeInsumos(op?: Pick<OrdemProducao, 'status'> | null): boolean {
+  return Boolean(op && STATUS_OP_COMPROMETE_INSUMO.has(op.status));
+}
+
+export type ReservaCarrinhoCompromisso = Pick<
+  ReservaCarrinho,
+  'id' | 'empresaId' | 'sessionId' | 'expiresAt' | 'itens'
+>;
+
+export type OrdemProducaoCompromisso = Pick<OrdemProducao, 'id' | 'empresaId' | 'status'> & {
+  insumos?: Array<{
+    insumoId: string;
+    quantidadeNecessaria: number;
+    baixado?: boolean;
+  }>;
+};
+
+export interface FonteCompromissoEstoque {
+  empresaId?: string | null;
+  excluirPedidoId?: string | null;
+  excluirReservaId?: string | null;
+  excluirReservaSessionId?: string | null;
+  excluirOrdemId?: string | null;
+  agoraMs?: number;
+  pedidos?: Array<Pick<Pedido, 'id' | 'empresaId' | 'status' | 'itens'>>;
+  reservasCarrinho?: ReservaCarrinhoCompromisso[];
+  ordensProducao?: OrdemProducaoCompromisso[];
+}
+
+function reservaCarrinhoAtiva(
+  reserva: Pick<ReservaCarrinho, 'expiresAt'>,
+  agoraMs = Date.now()
+): boolean {
+  const expira = Date.parse(String(reserva.expiresAt || ''));
+  return Number.isFinite(expira) && expira > agoraMs;
+}
+
+export function quantidadeComprometidaProduto(
+  produtoId: string,
+  fonte: FonteCompromissoEstoque = {}
+): number {
+  if (!produtoId) return 0;
+  const empId = fonte.empresaId || null;
+  const agora = fonte.agoraMs ?? Date.now();
+  let total = 0;
+
+  for (const pedido of fonte.pedidos || []) {
+    if (!pedidoComprometeEstoque(pedido)) continue;
+    if (fonte.excluirPedidoId && pedido.id === fonte.excluirPedidoId) continue;
+    if (empId && pedido.empresaId && pedido.empresaId !== empId) continue;
+    for (const item of pedido.itens || []) {
+      if (item.produtoId !== produtoId) continue;
+      total += Math.max(0, Number(item.quantidade) || 0);
+    }
+  }
+
+  for (const reserva of fonte.reservasCarrinho || []) {
+    if (!reservaCarrinhoAtiva(reserva, agora)) continue;
+    if (fonte.excluirReservaId && reserva.id === fonte.excluirReservaId) continue;
+    if (fonte.excluirReservaSessionId && reserva.sessionId === fonte.excluirReservaSessionId) continue;
+    if (empId && reserva.empresaId && reserva.empresaId !== empId) continue;
+    for (const item of reserva.itens || []) {
+      if (item.produtoId !== produtoId) continue;
+      total += Math.max(0, Number(item.quantidade) || 0);
+    }
+  }
+
+  for (const op of fonte.ordensProducao || []) {
+    if (!ordemComprometeInsumos(op)) continue;
+    if (fonte.excluirOrdemId && op.id === fonte.excluirOrdemId) continue;
+    if (empId && op.empresaId && op.empresaId !== empId) continue;
+    for (const ins of op.insumos || []) {
+      if (ins.baixado) continue;
+      if (ins.insumoId !== produtoId) continue;
+      total += Math.max(0, Number(ins.quantidadeNecessaria) || 0);
+    }
+  }
+
+  return total;
+}
+
+/** Estoque físico menos pedidos em emissão, reservas de carrinho e insumos de OP abertas. */
+export function estoqueDisponivelProduto(
+  produto: Pick<Produto, 'id' | 'estoqueCheio' | 'empresaId'> | null | undefined,
+  fonte: FonteCompromissoEstoque = {}
+): number {
+  if (!produto) return 0;
+  const fisico = Math.max(0, Number(produto.estoqueCheio) || 0);
+  const comprometido = quantidadeComprometidaProduto(produto.id, {
+    ...fonte,
+    empresaId: fonte.empresaId || produto.empresaId || null,
+  });
+  return Math.max(0, fisico - comprometido);
+}
+
+export interface ItemValidacaoEstoque {
+  produtoId: string;
+  quantidade: number;
+  nomeProduto?: string;
+}
+
+export interface ResultadoValidacaoEstoque {
+  ok: boolean;
+  erros: string[];
+  detalhes: Array<{
+    produtoId: string;
+    nome: string;
+    solicitado: number;
+    fisico: number;
+    comprometido: number;
+    disponivel: number;
+  }>;
+}
+
+/** Valida se a quantidade solicitada cabe no disponível (físico − comprometido). */
+export function validarDisponibilidadeItens(
+  itens: ItemValidacaoEstoque[],
+  produtosCatalogo: Array<Pick<Produto, 'id' | 'nome' | 'estoqueCheio' | 'empresaId'>>,
+  fonte: FonteCompromissoEstoque = {}
+): ResultadoValidacaoEstoque {
+  const demanda = new Map<string, { quantidade: number; nome?: string }>();
+  for (const item of itens || []) {
+    const qtd = Math.max(0, Number(item.quantidade) || 0);
+    if (!item.produtoId || qtd <= 0) continue;
+    const atual = demanda.get(item.produtoId) || { quantidade: 0, nome: item.nomeProduto };
+    atual.quantidade += qtd;
+    if (item.nomeProduto) atual.nome = item.nomeProduto;
+    demanda.set(item.produtoId, atual);
+  }
+
+  const erros: string[] = [];
+  const detalhes: ResultadoValidacaoEstoque['detalhes'] = [];
+
+  for (const [produtoId, info] of demanda.entries()) {
+    const prod = produtosCatalogo.find((p) => p.id === produtoId);
+    const nome = info.nome || prod?.nome || produtoId;
+    const fisico = Math.max(0, Number(prod?.estoqueCheio) || 0);
+    const comprometido = quantidadeComprometidaProduto(produtoId, {
+      ...fonte,
+      empresaId: fonte.empresaId || prod?.empresaId || null,
+    });
+    const disponivel = Math.max(0, fisico - comprometido);
+    detalhes.push({
+      produtoId,
+      nome,
+      solicitado: info.quantidade,
+      fisico,
+      comprometido,
+      disponivel,
+    });
+    if (!prod) {
+      erros.push(`Produto inválido ou removido do catálogo (${nome}).`);
+      continue;
+    }
+    if (info.quantidade > disponivel) {
+      const extra =
+        comprometido > 0
+          ? ` (${comprometido} já comprometido(s) em emissão/reserva/OP; físico: ${fisico})`
+          : ` (físico: ${fisico})`;
+      erros.push(`"${nome}": solicitado ${info.quantidade}, disponível ${disponivel}${extra}.`);
+    }
+  }
+
+  return { ok: erros.length === 0, erros, detalhes };
+}
+
+/** Compat: monta fonte a partir da assinatura antiga baseada só em pedidos. */
+export function fonteCompromissoDePedidos(
+  pedidos: Array<Pick<Pedido, 'id' | 'empresaId' | 'status' | 'itens'>>,
+  opts?: { empresaId?: string | null; excluirPedidoId?: string | null }
+): FonteCompromissoEstoque {
+  return {
+    pedidos,
+    empresaId: opts?.empresaId,
+    excluirPedidoId: opts?.excluirPedidoId,
+  };
 }
 
 function dataIso(valor: unknown): string | undefined {

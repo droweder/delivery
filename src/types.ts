@@ -1,5 +1,24 @@
 export type CategoriaProduto = 'GAS' | 'AGUA' | 'BEBIDAS' | 'CONVENIENCIA' | 'ALIMENTOS' | 'SALGADOS' | 'INSUMOS' | 'OUTROS';
 
+/** Reserva temporária de itens do carrinho PDV entre caixas (TTL no servidor). */
+export interface ReservaCarrinhoItem {
+  produtoId: string;
+  quantidade: number;
+  nomeProduto?: string;
+}
+
+export interface ReservaCarrinho {
+  id: string;
+  empresaId: string;
+  usuarioId?: string;
+  usuarioNome?: string;
+  sessionId: string;
+  itens: ReservaCarrinhoItem[];
+  criadoEm: string;
+  atualizadoEm: string;
+  expiresAt: string;
+}
+
 export type TipoItemProduto = 'PRODUTO_FINAL' | 'INSUMO_MATERIA_PRIMA' | 'REVENDA';
 
 export type TipoVasilhame = 'P13' | 'P45' | 'P20L' | 'NENHUM';
@@ -261,6 +280,8 @@ export interface Empresa {
     minutosAntecedenciaAgenda?: number;
     bloquearDespachoAcimaCapacidade?: boolean;
     bloquearVendaSemEstoque?: boolean;
+    /** Quando false, a loja/PDV oculta produtos com estoque cheio zerado. */
+    exibirProdutosSemEstoque?: boolean;
     promocoes?: PromocaoComercial[];
     limitesVenda?: LimiteVendaProduto[];
     tabelasPreco?: TabelaPrecoConfig[];
@@ -727,7 +748,9 @@ export interface TurnoEntregador {
   totalPixVendas?: number;
   totalCartaoVendas?: number;
   totalPrazoVendas?: number;
-  totalDinheiroEsperadoComTroco?: number; // trocoInicial + totalDinheiroVendas
+  /** Soma do dinheiro já recolhido em sangrias/acertos parciais durante o turno. */
+  totalDinheiroSangrado?: number;
+  totalDinheiroEsperadoComTroco?: number; // conferência física na devolução (troco + vendas − sangrias)
   totalDinheiroInformado?: number;
   diferencaDinheiro?: number;
   

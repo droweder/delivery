@@ -11,9 +11,14 @@ const STATIC_ASSETS = ['/', '/manifest.json', '/favicon.svg'];
 self.addEventListener('install', (event) => {
   event.waitUntil(
     caches.open(CACHE_NAME).then((cache) => {
-      return cache.addAll(STATIC_ASSETS).catch((err) => {
-        console.warn('[Service Worker] Falha ao pré-carregar alguns assets:', err);
-      });
+      console.log('[Service Worker] Pré-carregando shell PWA para todas as telas');
+      return Promise.all(
+        STATIC_ASSETS.map((asset) =>
+          cache.add(asset).catch((err) => {
+            console.warn('[Service Worker] Falha ao pré-carregar', asset, err);
+          })
+        )
+      );
     })
   );
   self.skipWaiting();
@@ -27,6 +32,7 @@ self.addEventListener('activate', (event) => {
       return Promise.all(
         keys.map((key) => {
           if (!cachesValidos.has(key)) {
+            console.log('[Service Worker] Removendo cache antigo:', key);
             return caches.delete(key);
           }
         })
@@ -36,7 +42,16 @@ self.addEventListener('activate', (event) => {
   self.clients.claim();
 });
 
-// 3. FETCH INTERCEPTION
+async function respostaShellOffline() {
+  const cachedPath = await caches.match('/');
+  if (cachedPath) return cachedPath;
+  return new Response(
+    '<!doctype html><html lang="pt-BR"><head><meta charset="utf-8"/><meta name="viewport" content="width=device-width,initial-scale=1"/><title>MoveDelivery Offline</title></head><body style="font-family:sans-serif;padding:2rem;background:#0f172a;color:#f8fafc"><h1>Sem conexão</h1><p>O MoveDelivery está offline. Reconecte-se para continuar.</p></body></html>',
+    { headers: { 'Content-Type': 'text/html; charset=utf-8' } }
+  );
+}
+
+// 3. FETCH INTERCEPTION: Network-First para navegação/carga e Cache-First para assets buildados
 self.addEventListener('fetch', (event) => {
   const url = new URL(event.request.url);
 
@@ -88,7 +103,10 @@ self.addEventListener('fetch', (event) => {
           }
           return networkResponse;
         })
-        .catch(() => caches.match(event.request))
+        .catch(() => {
+          console.log('[Service Worker] Sem rede: buscando carga de pedidos do cache');
+          return caches.match(event.request);
+        })
     );
     return;
   }
@@ -98,24 +116,36 @@ self.addEventListener('fetch', (event) => {
     return;
   }
 
-  // Navegação HTML (SPA): Network-First para garantir bundle atualizado após deploys
+  // Navegação HTML (SPA em qualquer rota: /pdv, /estoque, /entregador...): Network-First
   if (event.request.mode === 'navigate') {
     event.respondWith(
       fetch(event.request)
         .then((networkResponse) => {
           if (networkResponse.ok) {
             const clone = networkResponse.clone();
-            caches.open(CACHE_NAME).then((cache) => cache.put('/', clone));
+            caches.open(CACHE_NAME).then((cache) => {
+              cache.put('/', clone);
+              cache.put(url.pathname, clone.clone()).catch(() => {});
+            });
           }
           return networkResponse;
         })
-        .catch(() => caches.match('/'))
+        .catch(async () => {
+          const rota = await caches.match(url.pathname);
+          if (rota) return rota;
+          return respostaShellOffline();
+        })
     );
     return;
   }
 
   // Assets estáticos (/assets/ com hash): Cache-First / Stale-While-Revalidate
-  if (url.pathname.startsWith('/assets/')) {
+  if (
+    url.pathname.startsWith('/assets/') ||
+    url.pathname === '/manifest.json' ||
+    url.pathname.endsWith('.js') ||
+    url.pathname.endsWith('.css')
+  ) {
     event.respondWith(
       caches.match(event.request).then((cachedResponse) => {
         if (cachedResponse) {
@@ -144,6 +174,7 @@ self.addEventListener('fetch', (event) => {
 // 4. BACKGROUND SYNC: Disparado pelo navegador quando a rede é restabelecida
 self.addEventListener('sync', (event) => {
   if (event.tag === 'sync-baixas-entregador') {
+    console.log('[Service Worker] Evento de Background Sync disparado! Notificando clientes...');
     event.waitUntil(
       self.clients.matchAll({ type: 'window', includeUncontrolled: true }).then((clients) => {
         clients.forEach((client) => {
@@ -182,8 +213,8 @@ self.addEventListener('push', (event) => {
 
   const options = {
     body: data.body || data.corpo,
-    icon: '/favicon.svg',
-    badge: '/favicon.svg',
+    icon: 'https://phofwpyxbeulodrzfdjq.supabase.co/storage/v1/object/public/imagens_app/movedelivery_favicom.png',
+    badge: 'https://phofwpyxbeulodrzfdjq.supabase.co/storage/v1/object/public/imagens_app/movedelivery_favicom.png',
     tag: `pedido-${data.pedidoId || Date.now()}`,
     vibrate: [300, 100, 300, 100, 400],
     data: {

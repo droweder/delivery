@@ -406,7 +406,7 @@ export const AberturaTurnoModal: React.FC<Props> = ({
         throw new Error(data.error || 'Erro ao assumir o turno');
       }
 
-      onTurnoIniciado(data.turno);
+      onTurnoIniciado(data.turnoDestino || data.turno);
       onClose();
     } catch (err: any) {
       setErrorMsg(err.message || 'Falha ao comunicar com o servidor');
