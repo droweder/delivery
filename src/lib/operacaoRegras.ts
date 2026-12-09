@@ -411,6 +411,31 @@ export function empresaExibeProdutosSemEstoque(empresa?: Pick<Empresa, 'configur
   return empresa?.configuracoes?.exibirProdutosSemEstoque !== false;
 }
 
+/** Default true: PDV exige caixa do balcão aberto para vender / receber fiado. */
+export function empresaExigeCaixaAbertoParaVender(empresa?: Pick<Empresa, 'configuracoes'> | null): boolean {
+  return empresa?.configuracoes?.exigirCaixaAbertoParaVender !== false;
+}
+
+export function valorFundoTrocoPadrao(empresa?: Pick<Empresa, 'configuracoes'> | null): number {
+  const v = Number(empresa?.configuracoes?.valorFundoTrocoPadrao);
+  return Number.isFinite(v) && v >= 0 ? v : 0;
+}
+
+/** Default true: sangria exige PIN de gerente/admin. */
+export function empresaExigeAutorizacaoSangria(empresa?: Pick<Empresa, 'configuracoes'> | null): boolean {
+  return empresa?.configuracoes?.exigirAutorizacaoSangria !== false;
+}
+
+export function toleranciaDiferencaFechamento(empresa?: Pick<Empresa, 'configuracoes'> | null): number {
+  const v = Number(empresa?.configuracoes?.toleranciaDiferencaFechamento);
+  return Number.isFinite(v) && v >= 0 ? v : 0;
+}
+
+/** Default false: não permite operar com caixa aberto de dia anterior. */
+export function empresaPermiteVendaComCaixaDivergente(empresa?: Pick<Empresa, 'configuracoes'> | null): boolean {
+  return Boolean(empresa?.configuracoes?.permitirVendaComCaixaDivergente);
+}
+
 export function produtoTemEstoqueCheio(produto?: { estoqueCheio?: number | null } | null): boolean {
   return Number(produto?.estoqueCheio || 0) > 0;
 }

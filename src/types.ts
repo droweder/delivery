@@ -233,6 +233,16 @@ export interface Empresa {
     bloquearDespachoAcimaCapacidade?: boolean;
     /** Quando false, a loja/PDV oculta produtos com estoque cheio zerado. */
     exibirProdutosSemEstoque?: boolean;
+    /** Exige sessão de caixa do balcão aberta para gravar venda/receber fiado no PDV. Default: true. */
+    exigirCaixaAbertoParaVender?: boolean;
+    /** Valor sugerido de fundo de troco na abertura do caixa. */
+    valorFundoTrocoPadrao?: number;
+    /** Exige PIN de gerente/admin para sangria. Default: true. */
+    exigirAutorizacaoSangria?: boolean;
+    /** Tolerância em R$ para considerar fechamento "bateu" por forma. */
+    toleranciaDiferencaFechamento?: number;
+    /** Se false, impede venda com caixa aberto de dia anterior. Default: false. */
+    permitirVendaComCaixaDivergente?: boolean;
   };
 }
 
@@ -468,6 +478,8 @@ export interface Pedido {
   emitidoPorPerfil?: PerfilUsuario;
   despachadoPor?: string;
   entreguePor?: string;
+  /** Sessão de caixa do balcão vinculada à venda (quando exigida). */
+  sessaoCaixaId?: string;
   
   // Devolução para Correção
   devolvidoParaCorrecao?: boolean;
@@ -585,6 +597,87 @@ export interface ExtratoCashback {
 }
 
 export type StatusTurno = 'EM_ANDAMENTO' | 'FECHADO';
+
+export type StatusCaixaBalcao = 'ABERTO' | 'FECHADO';
+
+export type TipoMovimentoCaixaBalcao = 'SANGRIA' | 'SUPRIMENTO';
+
+/** Sessão de caixa do balcão (turno do operador no PDV). */
+export interface SessaoCaixaBalcao {
+  id: string;
+  empresaId: string;
+  usuarioId: string;
+  usuarioNome: string;
+  status: StatusCaixaBalcao;
+  abertoEm: string;
+  fechadoEm?: string;
+  fundoTrocoInicial: number;
+  totalSangrias: number;
+  totalSuprimentos: number;
+  totalDinheiroEsperado?: number;
+  totalPixEsperado?: number;
+  totalCartaoDebitoEsperado?: number;
+  totalCartaoCreditoEsperado?: number;
+  totalFiadoLiquidadoEsperado?: number;
+  totalDinheiroInformado?: number;
+  totalPixInformado?: number;
+  totalCartaoDebitoInformado?: number;
+  totalCartaoCreditoInformado?: number;
+  totalFiadoLiquidadoInformado?: number;
+  diferencaDinheiro?: number;
+  diferencaPix?: number;
+  diferencaCartaoDebito?: number;
+  diferencaCartaoCredito?: number;
+  diferencaFiado?: number;
+  diferencaTotal?: number;
+  observacoes?: string;
+  autorizadoFechamentoPorId?: string;
+  autorizadoFechamentoPorNome?: string;
+}
+
+export interface MovimentoCaixaBalcao {
+  id: string;
+  empresaId: string;
+  sessaoCaixaId: string;
+  tipo: TipoMovimentoCaixaBalcao;
+  valor: number;
+  motivo?: string;
+  criadoEm: string;
+  criadoPorId?: string;
+  criadoPorNome?: string;
+  autorizadoPorId?: string;
+  autorizadoPorNome?: string;
+}
+
+export interface RecebimentoFiado {
+  id: string;
+  empresaId: string;
+  clienteId: string;
+  clienteNome: string;
+  valorAbatido: number;
+  saldoAnterior: number;
+  saldoAtual: number;
+  formaPagamento: FormaPagamento;
+  usuarioResponsavel: string;
+  usuarioId?: string;
+  sessaoCaixaId?: string;
+  criadoEm: string;
+}
+
+export interface TotaisEsperadosCaixaBalcao {
+  totalDinheiro: number;
+  totalPix: number;
+  totalCartaoDebito: number;
+  totalCartaoCredito: number;
+  totalFiadoLiquidado: number;
+  fundoTrocoInicial: number;
+  totalSangrias: number;
+  totalSuprimentos: number;
+  /** Dinheiro em gaveta esperado = fundo + vendas dinheiro + fiado dinheiro + suprimentos - sangrias */
+  dinheiroEmGaveta: number;
+  qtdPedidosBalcao: number;
+  qtdRecebimentosFiado: number;
+}
 
 export interface TurnoEntregador {
   id: string;

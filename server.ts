@@ -63,7 +63,20 @@ import {
   RoleHolderResolution,
   ReservaCarrinho,
   ReservaCarrinhoItem,
+  SessaoCaixaBalcao,
+  MovimentoCaixaBalcao,
+  RecebimentoFiado,
 } from './src/types.js';
+import {
+  calcularTotaisEsperadosCaixa,
+  mapRecebimentoFiadoFromDb,
+  mapRecebimentoFiadoToDb,
+  mapReservaCarrinhoToDb,
+  mapSessaoCaixaFromDb,
+  mapSessaoCaixaToDb,
+  movimentosFromSessaoRow,
+  sessaoCaixaEhDivergente,
+} from './src/lib/caixaBalcao.js';
 import {
   CATALOGO_MODULOS,
   DIAS_TRIAL_PADRAO,
@@ -86,6 +99,10 @@ import {
   diasBloqueioFiado,
   diasDividaFiado,
   empresaPodeVender,
+  empresaExigeCaixaAbertoParaVender,
+  empresaExigeAutorizacaoSangria,
+  valorFundoTrocoPadrao,
+  toleranciaDiferencaFechamento,
   excessoDeCapacidade,
   minutosAntecedenciaAgenda,
   normalizarPedidoRecorrente,
@@ -115,20 +132,12 @@ let pedidos: Pedido[] = [...INITIAL_PEDIDOS];
 let fechamentos: FechamentoCaixaEntregador[] = [];
 let solicitacoesUpgrade: SolicitacaoUpgrade[] = [];
 let billingEventos: BillingEvento[] = [];
-/** Reservas temporárias de carrinho PDV (TTL) — in-memory por empresa/sessão. */
+/** Reservas temporárias de carrinho PDV (TTL) — espelhadas no Supabase quando disponível. */
 let reservasCarrinho: ReservaCarrinho[] = [];
-let recebimentosFiado: Array<{
-  id: string;
-  empresaId: string;
-  clienteId: string;
-  clienteNome: string;
-  valorAbatido: number;
-  saldoAnterior: number;
-  saldoAtual: number;
-  formaPagamento: FormaPagamento;
-  usuarioResponsavel: string;
-  criadoEm: string;
-}> = [];
+let recebimentosFiado: RecebimentoFiado[] = [];
+/** Sessões de caixa do balcão (turno do operador PDV). */
+let sessoesCaixaBalcao: SessaoCaixaBalcao[] = [];
+let movimentosCaixaBalcao: MovimentoCaixaBalcao[] = [];
 let produtosEstruturas: ItemEstruturaProduto[] = [];
 let ordensProducao: OrdemProducao[] = [];
 let ordensProducaoInsumos: InsumoOrdemProducao[] = [];
@@ -1113,6 +1122,128 @@ function upsertReservaCarrinho(input: {
   };
   reservasCarrinho.push(nova);
   return nova;
+}
+
+async function persistirReservaCarrinho(reserva: ReservaCarrinho | null, sessionId?: string, empresaId?: string) {
+  try {
+    const supabase = getSupabase();
+    if (!supabase) return;
+    if (!reserva || !(reserva.itens || []).length) {
+      if (sessionId && empresaId) {
+        await supabase.from('reservas_carrinho').delete().eq('empresa_id', empresaId).eq('session_id', sessionId);
+      } else if (reserva?.id) {
+        await supabase.from('reservas_carrinho').delete().eq('id', reserva.id);
+      }
+      return;
+    }
+    await supabase.from('reservas_carrinho').upsert(mapReservaCarrinhoToDb(reserva));
+  } catch (err: any) {
+    console.warn('[Supabase Reserva Carrinho]', err?.message || err);
+  }
+}
+
+function encontrarSessaoCaixaAberta(empId: string, usuarioId?: string | null): SessaoCaixaBalcao | undefined {
+  return sessoesCaixaBalcao.find(
+    (s) =>
+      s.status === 'ABERTO' &&
+      belongsToTenant(s.empresaId, empId) &&
+      (!usuarioId || s.usuarioId === usuarioId)
+  );
+}
+
+async function garantirSessoesCaixaCarregadas(empId?: string | null) {
+  if (sessoesCaixaBalcao.length > 0) return;
+  try {
+    const supabase = getSupabase();
+    if (!supabase) return;
+    let q = supabase.from('caixas_balcao').select('*').order('aberto_em', { ascending: false }).limit(200);
+    if (empId) q = q.eq('empresa_id', empId);
+    const { data, error } = await q;
+    if (error || !data) return;
+    for (const row of data) {
+      const mapped = mapSessaoCaixaFromDb(row);
+      if (!sessoesCaixaBalcao.some((s) => s.id === mapped.id)) sessoesCaixaBalcao.push(mapped);
+      for (const mov of movimentosFromSessaoRow(row)) {
+        if (!movimentosCaixaBalcao.some((m) => m.id === mov.id)) movimentosCaixaBalcao.push(mov);
+      }
+    }
+  } catch (err: any) {
+    console.warn('[Supabase Caixa Balcão load]', err?.message || err);
+  }
+}
+
+async function persistirSessaoCaixa(sessao: SessaoCaixaBalcao) {
+  try {
+    const supabase = getSupabase();
+    if (!supabase) return;
+    const movs = movimentosCaixaBalcao.filter((m) => m.sessaoCaixaId === sessao.id);
+    await supabase.from('caixas_balcao').upsert(mapSessaoCaixaToDb(sessao, movs));
+  } catch (err: any) {
+    console.warn('[Supabase Caixa Persist]', err?.message || err);
+  }
+}
+
+async function garantirRecebimentosFiadoCarregados(empId?: string | null) {
+  if (recebimentosFiado.length > 0) return;
+  try {
+    const supabase = getSupabase();
+    if (!supabase) return;
+    let q = supabase.from('recebimentos_fiado').select('*').order('criado_em', { ascending: false }).limit(500);
+    if (empId) q = q.eq('empresa_id', empId);
+    const { data, error } = await q;
+    if (error || !data) return;
+    for (const row of data) {
+      const mapped = mapRecebimentoFiadoFromDb(row);
+      if (!recebimentosFiado.some((r) => r.id === mapped.id)) recebimentosFiado.push(mapped);
+    }
+  } catch (err: any) {
+    console.warn('[Supabase Recebimentos Fiado load]', err?.message || err);
+  }
+}
+
+function validarPinGerenteAutorizacao(
+  empId: string,
+  pin: string
+): { ok: true; usuario: Usuario } | { ok: false; error: string } {
+  const pinLimpo = String(pin || '').trim();
+  if (!pinLimpo) return { ok: false, error: 'Informe o PIN de autorização do gerente.' };
+  const user = usuarios.find(
+    (u) =>
+      u.ativo &&
+      belongsToTenant(u.empresaId, empId) &&
+      u.pinAcesso === pinLimpo &&
+      (u.perfil === 'ADMIN' ||
+        u.perfil === 'GERENTE' ||
+        u.perfil === 'SUPER_ADMIN' ||
+        Boolean(u.permissoes?.realizarAcertoCaixa))
+  );
+  if (!user) return { ok: false, error: 'PIN inválido ou sem permissão de gerente para autorizar.' };
+  return { ok: true, usuario: user };
+}
+
+function avaliarBloqueioCaixaParaVenda(
+  emp: Empresa | undefined,
+  empId: string,
+  usuarioId?: string | null
+): { ok: true; sessao?: SessaoCaixaBalcao } | { ok: false; error: string; codigo?: string } {
+  if (!empresaExigeCaixaAbertoParaVender(emp)) return { ok: true };
+  const sessao = encontrarSessaoCaixaAberta(empId, usuarioId);
+  if (!sessao) {
+    return {
+      ok: false,
+      error: 'Abra o caixa do balcão antes de registrar vendas ou receber fiado.',
+      codigo: 'CAIXA_FECHADO',
+    };
+  }
+  if (sessaoCaixaEhDivergente(sessao, emp)) {
+    return {
+      ok: false,
+      error:
+        'Há um caixa aberto de outro dia. Feche e reconcilie o caixa divergente antes de continuar vendendo.',
+      codigo: 'CAIXA_DIVERGENTE',
+    };
+  }
+  return { ok: true, sessao };
 }
 
 async function authMiddleware(req: any, res: express.Response, next: express.NextFunction) {
@@ -3855,6 +3986,26 @@ Se algum campo não for identificado no documento, retorne null para ele.`;
             ...(cfg.exibirProdutosSemEstoque !== undefined
               ? { exibirProdutosSemEstoque: Boolean(cfg.exibirProdutosSemEstoque) }
               : {}),
+            ...(cfg.exigirCaixaAbertoParaVender !== undefined
+              ? { exigirCaixaAbertoParaVender: Boolean(cfg.exigirCaixaAbertoParaVender) }
+              : {}),
+            ...(cfg.valorFundoTrocoPadrao !== undefined
+              ? { valorFundoTrocoPadrao: Math.max(0, Number(cfg.valorFundoTrocoPadrao) || 0) }
+              : {}),
+            ...(cfg.exigirAutorizacaoSangria !== undefined
+              ? { exigirAutorizacaoSangria: Boolean(cfg.exigirAutorizacaoSangria) }
+              : {}),
+            ...(cfg.toleranciaDiferencaFechamento !== undefined
+              ? {
+                  toleranciaDiferencaFechamento: Math.max(
+                    0,
+                    Number(cfg.toleranciaDiferencaFechamento) || 0
+                  ),
+                }
+              : {}),
+            ...(cfg.permitirVendaComCaixaDivergente !== undefined
+              ? { permitirVendaComCaixaDivergente: Boolean(cfg.permitirVendaComCaixaDivergente) }
+              : {}),
           };
       emp.configuracoes = { ...emp.configuracoes, ...cfgSegura };
     }
@@ -6069,13 +6220,20 @@ Se algum campo não for identificado no documento, retorne null para ele.`;
     res.json(cliente);
   });
 
-  app.post('/api/clientes/:id/liquidar-fiado', async (req, res) => {
+  app.post('/api/clientes/:id/liquidar-fiado', requirePermission('emitirPedidos', 'realizarAcertoCaixa', 'acessarCadastros'), async (req, res) => {
     const { id } = req.params;
-    const empId = getTargetEmpresaId(req);
+    const empId = getTargetEmpresaId(req) || (req as any).empresaId || 'emp1';
     const cliente = clientes.find((c) => c.id === id);
     if (!cliente) return res.status(404).json({ error: 'Cliente não encontrado' });
     if (empId && cliente.empresaId && cliente.empresaId !== empId) {
       return res.status(403).json({ error: 'Acesso negado: este cliente pertence a outra empresa.' });
+    }
+
+    await garantirSessoesCaixaCarregadas(empId);
+    const empAtual = empresas.find((e) => e.id === empId);
+    const bloqueioCaixa = avaliarBloqueioCaixaParaVenda(empAtual, empId, (req as any).user?.id);
+    if (bloqueioCaixa.ok === false) {
+      return res.status(409).json({ error: bloqueioCaixa.error, codigo: bloqueioCaixa.codigo });
     }
 
     const valorPago = Number(req.body?.valorPago ?? req.body?.valor ?? 0);
@@ -6101,7 +6259,7 @@ Se algum campo não for identificado no documento, retorne null para ele.`;
       }
     });
 
-    const recebimento = {
+    const recebimento: RecebimentoFiado = {
       id: `rec_fiado_${Date.now()}_${Math.random().toString(36).substring(2, 6)}`,
       empresaId: cliente.empresaId || empId || 'emp1',
       clienteId: cliente.id,
@@ -6111,6 +6269,8 @@ Se algum campo não for identificado no documento, retorne null para ele.`;
       saldoAtual: novoSaldo,
       formaPagamento,
       usuarioResponsavel,
+      usuarioId: (req as any).user?.id,
+      sessaoCaixaId: bloqueioCaixa.sessao?.id,
       criadoEm: new Date().toISOString(),
     };
     recebimentosFiado.unshift(recebimento);
@@ -6120,6 +6280,7 @@ Se algum campo não for identificado no documento, retorne null para ele.`;
       const supabase = getSupabase();
       if (supabase) {
         await supabase.from('clientes').update({ saldo_devedor: novoSaldo }).eq('id', cliente.id);
+        await supabase.from('recebimentos_fiado').upsert(mapRecebimentoFiadoToDb(recebimento));
       }
     } catch (err: any) {
       console.warn('[Supabase Liquidar Fiado] Erro:', err?.message || err);
@@ -6136,8 +6297,9 @@ Se algum campo não for identificado no documento, retorne null para ele.`;
     });
   });
 
-  app.get('/api/financeiro/recebimentos-fiado', (req, res) => {
+  app.get('/api/financeiro/recebimentos-fiado', async (req, res) => {
     const empId = getTargetEmpresaId(req);
+    await garantirRecebimentosFiadoCarregados(empId);
     const lista = empId
       ? recebimentosFiado.filter((r) => (r.empresaId || 'emp1') === empId)
       : recebimentosFiado;
@@ -9264,6 +9426,254 @@ Se algum campo não for identificado no documento, retorne null para ele.`;
     });
   });
 
+  // 6.8 Caixa do balcão (abrir / sangria / suprimento / fechar)
+  app.get('/api/pdv/caixa/ativo', requirePermission('emitirPedidos', 'realizarAcertoCaixa'), async (req: any, res) => {
+    const empId = getTargetEmpresaId(req) || req.empresaId || 'emp1';
+    await Promise.all([garantirSessoesCaixaCarregadas(empId), garantirRecebimentosFiadoCarregados(empId)]);
+    const usuarioId = req.user?.id;
+    const sessao = encontrarSessaoCaixaAberta(empId, usuarioId);
+    const emp = empresas.find((e) => e.id === empId);
+    if (!sessao) {
+      return res.json({
+        sessao: null,
+        divergente: false,
+        fundoPadrao: valorFundoTrocoPadrao(emp),
+        exigirCaixaAberto: empresaExigeCaixaAbertoParaVender(emp),
+        exigirAutorizacaoSangria: empresaExigeAutorizacaoSangria(emp),
+        tolerancia: toleranciaDiferencaFechamento(emp),
+      });
+    }
+    const totais = calcularTotaisEsperadosCaixa(sessao, pedidos, recebimentosFiado, movimentosCaixaBalcao);
+    const movimentos = movimentosCaixaBalcao.filter((m) => m.sessaoCaixaId === sessao.id);
+    res.json({
+      sessao,
+      totais,
+      movimentos,
+      divergente: sessaoCaixaEhDivergente(sessao, emp),
+      fundoPadrao: valorFundoTrocoPadrao(emp),
+      exigirCaixaAberto: empresaExigeCaixaAbertoParaVender(emp),
+      exigirAutorizacaoSangria: empresaExigeAutorizacaoSangria(emp),
+      tolerancia: toleranciaDiferencaFechamento(emp),
+    });
+  });
+
+  app.get('/api/pdv/caixa/historico', requirePermission('emitirPedidos', 'realizarAcertoCaixa'), async (req: any, res) => {
+    const empId = getTargetEmpresaId(req) || req.empresaId || 'emp1';
+    await garantirSessoesCaixaCarregadas(empId);
+    const lista = sessoesCaixaBalcao
+      .filter((s) => belongsToTenant(s.empresaId, empId))
+      .sort((a, b) => Date.parse(b.abertoEm) - Date.parse(a.abertoEm))
+      .slice(0, 50);
+    res.json(lista);
+  });
+
+  app.post('/api/pdv/caixa/abrir', requirePermission('emitirPedidos', 'realizarAcertoCaixa'), async (req: any, res) => {
+    const empId = getTargetEmpresaId(req) || req.empresaId || 'emp1';
+    const usuarioId = req.user?.id;
+    const usuarioNome = req.user?.nome || 'Operador PDV';
+    if (!usuarioId) return res.status(401).json({ error: 'Usuário não autenticado.' });
+
+    await garantirSessoesCaixaCarregadas(empId);
+    const jaAberto = encontrarSessaoCaixaAberta(empId, usuarioId);
+    if (jaAberto) {
+      return res.status(400).json({ error: 'Você já possui um caixa aberto.', sessao: jaAberto });
+    }
+
+    const emp = empresas.find((e) => e.id === empId);
+    const fundo = Number(req.body?.fundoTrocoInicial ?? valorFundoTrocoPadrao(emp));
+    if (!Number.isFinite(fundo) || fundo < 0) {
+      return res.status(400).json({ error: 'Informe um fundo de troco válido (>= 0).' });
+    }
+
+    const nova: SessaoCaixaBalcao = {
+      id: `cxb_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+      empresaId: empId,
+      usuarioId,
+      usuarioNome,
+      status: 'ABERTO',
+      abertoEm: new Date().toISOString(),
+      fundoTrocoInicial: Number(fundo.toFixed(2)),
+      totalSangrias: 0,
+      totalSuprimentos: 0,
+      observacoes: req.body?.observacoes || undefined,
+    };
+    sessoesCaixaBalcao.unshift(nova);
+
+    await persistirSessaoCaixa(nova);
+
+    res.status(201).json({ sucesso: true, sessao: nova });
+  });
+
+  app.post('/api/pdv/caixa/:id/sangria', requirePermission('emitirPedidos', 'realizarAcertoCaixa'), async (req: any, res) => {
+    const empId = getTargetEmpresaId(req) || req.empresaId || 'emp1';
+    await garantirSessoesCaixaCarregadas(empId);
+    const sessao = sessoesCaixaBalcao.find((s) => s.id === req.params.id && belongsToTenant(s.empresaId, empId));
+    if (!sessao || sessao.status !== 'ABERTO') {
+      return res.status(404).json({ error: 'Caixa aberto não encontrado.' });
+    }
+    if (req.user?.id && sessao.usuarioId !== req.user.id && req.user?.perfil !== 'ADMIN' && req.user?.perfil !== 'GERENTE') {
+      return res.status(403).json({ error: 'Só o operador do caixa (ou gerente) pode registrar sangria.' });
+    }
+
+    const valor = Number(req.body?.valor);
+    if (!Number.isFinite(valor) || valor <= 0) {
+      return res.status(400).json({ error: 'Informe um valor de sangria válido.' });
+    }
+
+    const emp = empresas.find((e) => e.id === empId);
+    let autorizadoPorId: string | undefined;
+    let autorizadoPorNome: string | undefined;
+    if (empresaExigeAutorizacaoSangria(emp)) {
+      const auth = validarPinGerenteAutorizacao(empId, req.body?.pinAutorizacao || req.body?.pin);
+      if (auth.ok === false) {
+        return res.status(403).json({ error: auth.error, codigo: 'PIN_GERENTE_OBRIGATORIO' });
+      }
+      autorizadoPorId = auth.usuario.id;
+      autorizadoPorNome = auth.usuario.nome;
+    }
+
+    const movimento: MovimentoCaixaBalcao = {
+      id: `mov_cx_${Date.now()}_${Math.random().toString(36).slice(2, 5)}`,
+      empresaId: empId,
+      sessaoCaixaId: sessao.id,
+      tipo: 'SANGRIA',
+      valor: Number(valor.toFixed(2)),
+      motivo: req.body?.motivo || 'Sangria de caixa',
+      criadoEm: new Date().toISOString(),
+      criadoPorId: req.user?.id,
+      criadoPorNome: req.user?.nome,
+      autorizadoPorId,
+      autorizadoPorNome,
+    };
+    movimentosCaixaBalcao.unshift(movimento);
+    sessao.totalSangrias = Number(((sessao.totalSangrias || 0) + movimento.valor).toFixed(2));
+    await persistirSessaoCaixa(sessao);
+
+    const totais = calcularTotaisEsperadosCaixa(sessao, pedidos, recebimentosFiado, movimentosCaixaBalcao);
+    res.status(201).json({ sucesso: true, movimento, sessao, totais });
+  });
+
+  app.post('/api/pdv/caixa/:id/suprimento', requirePermission('emitirPedidos', 'realizarAcertoCaixa'), async (req: any, res) => {
+    const empId = getTargetEmpresaId(req) || req.empresaId || 'emp1';
+    await garantirSessoesCaixaCarregadas(empId);
+    const sessao = sessoesCaixaBalcao.find((s) => s.id === req.params.id && belongsToTenant(s.empresaId, empId));
+    if (!sessao || sessao.status !== 'ABERTO') {
+      return res.status(404).json({ error: 'Caixa aberto não encontrado.' });
+    }
+    if (req.user?.id && sessao.usuarioId !== req.user.id && req.user?.perfil !== 'ADMIN' && req.user?.perfil !== 'GERENTE') {
+      return res.status(403).json({ error: 'Só o operador do caixa (ou gerente) pode registrar suprimento.' });
+    }
+
+    const valor = Number(req.body?.valor);
+    if (!Number.isFinite(valor) || valor <= 0) {
+      return res.status(400).json({ error: 'Informe um valor de suprimento válido.' });
+    }
+
+    const movimento: MovimentoCaixaBalcao = {
+      id: `mov_cx_${Date.now()}_${Math.random().toString(36).slice(2, 5)}`,
+      empresaId: empId,
+      sessaoCaixaId: sessao.id,
+      tipo: 'SUPRIMENTO',
+      valor: Number(valor.toFixed(2)),
+      motivo: req.body?.motivo || 'Suprimento de troco',
+      criadoEm: new Date().toISOString(),
+      criadoPorId: req.user?.id,
+      criadoPorNome: req.user?.nome,
+    };
+    movimentosCaixaBalcao.unshift(movimento);
+    sessao.totalSuprimentos = Number(((sessao.totalSuprimentos || 0) + movimento.valor).toFixed(2));
+    await persistirSessaoCaixa(sessao);
+
+    const totais = calcularTotaisEsperadosCaixa(sessao, pedidos, recebimentosFiado, movimentosCaixaBalcao);
+    res.status(201).json({ sucesso: true, movimento, sessao, totais });
+  });
+
+  app.get('/api/pdv/caixa/:id/resumo', requirePermission('emitirPedidos', 'realizarAcertoCaixa'), async (req: any, res) => {
+    const empId = getTargetEmpresaId(req) || req.empresaId || 'emp1';
+    await Promise.all([garantirSessoesCaixaCarregadas(empId), garantirRecebimentosFiadoCarregados(empId)]);
+    const sessao = sessoesCaixaBalcao.find((s) => s.id === req.params.id && belongsToTenant(s.empresaId, empId));
+    if (!sessao) return res.status(404).json({ error: 'Sessão de caixa não encontrada.' });
+    const emp = empresas.find((e) => e.id === empId);
+    const totais = calcularTotaisEsperadosCaixa(sessao, pedidos, recebimentosFiado, movimentosCaixaBalcao);
+    res.json({
+      sessao,
+      totais,
+      movimentos: movimentosCaixaBalcao.filter((m) => m.sessaoCaixaId === sessao.id),
+      divergente: sessaoCaixaEhDivergente(sessao, emp),
+      tolerancia: toleranciaDiferencaFechamento(emp),
+    });
+  });
+
+  app.post('/api/pdv/caixa/:id/fechar', requirePermission('emitirPedidos', 'realizarAcertoCaixa'), async (req: any, res) => {
+    const empId = getTargetEmpresaId(req) || req.empresaId || 'emp1';
+    await Promise.all([garantirSessoesCaixaCarregadas(empId), garantirRecebimentosFiadoCarregados(empId)]);
+    const sessao = sessoesCaixaBalcao.find((s) => s.id === req.params.id && belongsToTenant(s.empresaId, empId));
+    if (!sessao || sessao.status !== 'ABERTO') {
+      return res.status(404).json({ error: 'Caixa aberto não encontrado.' });
+    }
+    if (req.user?.id && sessao.usuarioId !== req.user.id && req.user?.perfil !== 'ADMIN' && req.user?.perfil !== 'GERENTE') {
+      return res.status(403).json({ error: 'Só o operador do caixa (ou gerente) pode fechar esta sessão.' });
+    }
+
+    const totais = calcularTotaisEsperadosCaixa(sessao, pedidos, recebimentosFiado, movimentosCaixaBalcao);
+    const informado = {
+      dinheiro: Number(req.body?.totalDinheiroInformado ?? req.body?.dinheiro),
+      pix: Number(req.body?.totalPixInformado ?? req.body?.pix),
+      debito: Number(req.body?.totalCartaoDebitoInformado ?? req.body?.cartaoDebito),
+      credito: Number(req.body?.totalCartaoCreditoInformado ?? req.body?.cartaoCredito),
+      fiado: Number(req.body?.totalFiadoLiquidadoInformado ?? req.body?.fiadoLiquidado),
+    };
+    for (const [chave, val] of Object.entries(informado)) {
+      if (!Number.isFinite(val) || val < 0) {
+        return res.status(400).json({ error: `Informe o valor contado válido para ${chave}.` });
+      }
+    }
+
+    const diff = (esp: number, inf: number) => Number((inf - esp).toFixed(2));
+    sessao.totalDinheiroEsperado = totais.dinheiroEmGaveta;
+    sessao.totalPixEsperado = totais.totalPix;
+    sessao.totalCartaoDebitoEsperado = totais.totalCartaoDebito;
+    sessao.totalCartaoCreditoEsperado = totais.totalCartaoCredito;
+    sessao.totalFiadoLiquidadoEsperado = totais.totalFiadoLiquidado;
+    sessao.totalDinheiroInformado = Number(informado.dinheiro.toFixed(2));
+    sessao.totalPixInformado = Number(informado.pix.toFixed(2));
+    sessao.totalCartaoDebitoInformado = Number(informado.debito.toFixed(2));
+    sessao.totalCartaoCreditoInformado = Number(informado.credito.toFixed(2));
+    sessao.totalFiadoLiquidadoInformado = Number(informado.fiado.toFixed(2));
+    sessao.diferencaDinheiro = diff(totais.dinheiroEmGaveta, informado.dinheiro);
+    sessao.diferencaPix = diff(totais.totalPix, informado.pix);
+    sessao.diferencaCartaoDebito = diff(totais.totalCartaoDebito, informado.debito);
+    sessao.diferencaCartaoCredito = diff(totais.totalCartaoCredito, informado.credito);
+    sessao.diferencaFiado = diff(totais.totalFiadoLiquidado, informado.fiado);
+    sessao.diferencaTotal = Number(
+      (
+        (sessao.diferencaDinheiro || 0) +
+        (sessao.diferencaPix || 0) +
+        (sessao.diferencaCartaoDebito || 0) +
+        (sessao.diferencaCartaoCredito || 0) +
+        (sessao.diferencaFiado || 0)
+      ).toFixed(2)
+    );
+    sessao.status = 'FECHADO';
+    sessao.fechadoEm = new Date().toISOString();
+    sessao.observacoes = req.body?.observacoes || sessao.observacoes;
+    sessao.autorizadoFechamentoPorId = req.user?.id;
+    sessao.autorizadoFechamentoPorNome = req.user?.nome;
+    await persistirSessaoCaixa(sessao);
+
+    const emp = empresas.find((e) => e.id === empId);
+    const tol = toleranciaDiferencaFechamento(emp);
+    const bateu = Math.abs(sessao.diferencaTotal || 0) <= tol;
+
+    res.json({
+      sucesso: true,
+      sessao,
+      totais,
+      bateu,
+      tolerancia: tol,
+    });
+  });
+
   // 6.9 Reservas temporárias de carrinho PDV (TTL entre caixas)
   app.get('/api/pdv/reservas-carrinho', requirePermission('emitirPedidos'), (req: any, res) => {
     const empId = getTargetEmpresaId(req) || req.empresaId || 'emp1';
@@ -9281,7 +9691,7 @@ Se algum campo não for identificado no documento, retorne null para ele.`;
     });
   });
 
-  app.put('/api/pdv/reservas-carrinho', requirePermission('emitirPedidos'), (req: any, res) => {
+  app.put('/api/pdv/reservas-carrinho', requirePermission('emitirPedidos'), async (req: any, res) => {
     const empId = getTargetEmpresaId(req) || req.empresaId || 'emp1';
     const sessionId = String(req.body.sessionId || req.headers['x-pdv-session'] || '').trim();
     if (!sessionId) {
@@ -9317,6 +9727,7 @@ Se algum campo não for identificado no documento, retorne null para ele.`;
           usuarioNome: req.user?.nome,
           itens: [],
         });
+        await persistirReservaCarrinho(null, sessionId, empId);
         return res.status(409).json({
           error: `Não foi possível reservar o carrinho: ${check.erros.join(' ')}`,
           codigo: 'ESTOQUE_INSUFICIENTE',
@@ -9325,6 +9736,12 @@ Se algum campo não for identificado no documento, retorne null para ele.`;
       }
     }
 
+    await persistirReservaCarrinho(
+      reserva.itens.length > 0 ? reserva : null,
+      sessionId,
+      empId
+    );
+
     res.json({
       reserva: reserva.itens.length > 0 ? reserva : null,
       liberada: reserva.itens.length === 0,
@@ -9332,7 +9749,7 @@ Se algum campo não for identificado no documento, retorne null para ele.`;
     });
   });
 
-  app.delete('/api/pdv/reservas-carrinho', requirePermission('emitirPedidos'), (req: any, res) => {
+  app.delete('/api/pdv/reservas-carrinho', requirePermission('emitirPedidos'), async (req: any, res) => {
     const empId = getTargetEmpresaId(req) || req.empresaId || 'emp1';
     const sessionId = String(req.body?.sessionId || req.query.sessionId || req.headers['x-pdv-session'] || '').trim();
     if (!sessionId) {
@@ -9342,6 +9759,7 @@ Se algum campo não for identificado no documento, retorne null para ele.`;
     reservasCarrinho = reservasCarrinho.filter(
       (r) => !(belongsToTenant(r.empresaId, empId) && r.sessionId === sessionId)
     );
+    await persistirReservaCarrinho(null, sessionId, empId);
     res.json({ liberada: true, removidas: antes - reservasCarrinho.length });
   });
 
@@ -9357,6 +9775,12 @@ Se algum campo não for identificado no documento, retorne null para ele.`;
           error: `Empresa ${empAtual.status}. Novos pedidos ficam suspensos até a situação voltar para ATIVO.`,
         });
       }
+      await garantirSessoesCaixaCarregadas(empId);
+      const bloqueioCaixa = avaliarBloqueioCaixaParaVenda(empAtual, empId, (req as any).user?.id);
+      if (bloqueioCaixa.ok === false) {
+        return res.status(409).json({ error: bloqueioCaixa.error, codigo: bloqueioCaixa.codigo });
+      }
+      const sessaoCaixaAtiva = bloqueioCaixa.sessao;
       if (empAtual && empAtual.limitePedidosMes > 0) {
         const mesAtual = new Date().toISOString().slice(0, 7);
         const qtdPedidosMes = pedidos.filter(
@@ -9567,6 +9991,7 @@ Se algum campo não for identificado no documento, retorne null para ele.`;
         emitidoPorId: (req as any).user?.id || emitidoPorId || 'u3',
         emitidoPorNome: (req as any).user?.nome || emitidoPorNome || 'Atendente PDV',
         emitidoPorPerfil: (req as any).user?.perfil || emitidoPorPerfil || 'ATENDENTE_PDV',
+        sessaoCaixaId: sessaoCaixaAtiva?.id,
         criadoEm: agoraIso,
         sincronizado: true,
         versao: 1,
@@ -9627,6 +10052,8 @@ Se algum campo não for identificado no documento, retorne null para ele.`;
             emitido_por_id: novoPedido.emitidoPorId || null,
             emitido_por_nome: novoPedido.emitidoPorNome || null,
             emitido_por_perfil: novoPedido.emitidoPorPerfil || null,
+            caixa_balcao_id: novoPedido.sessaoCaixaId || null,
+            sessao_caixa_id: novoPedido.sessaoCaixaId || null,
             tipo_entrega: novoPedido.tipoEntrega || 'IMEDIATA',
             data_hora_entrega_agendada: novoPedido.dataHoraEntregaAgendada || null,
             tempo_estimado_min: novoPedido.previsaoMinutos || 30,

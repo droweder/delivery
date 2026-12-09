@@ -136,5 +136,10 @@ USING (
   delivery.is_current_user_super_admin() OR empresa_id = delivery.get_current_user_empresa_id()
 );
 
+-- 4.11 CAIXA DO BALCÃO / FIADO / RESERVAS (ver também migration_caixa_balcao.sql)
+ALTER TABLE IF EXISTS delivery.caixas_balcao ENABLE ROW LEVEL SECURITY;
+ALTER TABLE IF EXISTS delivery.recebimentos_fiado ENABLE ROW LEVEL SECURITY;
+ALTER TABLE IF EXISTS delivery.reservas_carrinho ENABLE ROW LEVEL SECURITY;
+
 -- Tabelas posteriores (turnos, frota, produção, billing, cargos, push e histórico)
 -- e a revogação do papel anon estão em migration_etapa6_adequacao.sql.

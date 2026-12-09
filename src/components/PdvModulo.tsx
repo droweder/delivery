@@ -92,6 +92,7 @@ import {
   diasBloqueioFiado,
   diasDividaFiado,
   empresaExibeProdutosSemEstoque,
+  empresaExigeCaixaAbertoParaVender,
   empresaPodeVender,
   excessoDeCapacidade,
   faixaFiado,
@@ -111,6 +112,7 @@ import {
   unificarSaldoCasco,
   valorFiadoDePagamentos,
 } from '../lib/operacaoRegras';
+import { CaixaBalcaoPdv } from './CaixaBalcaoPdv';
 
 const PDV_SESSION_KEY = 'movedelivery_pdv_session_id';
 
@@ -183,8 +185,23 @@ export const PdvModulo: React.FC<Props> = ({
   const temProducao = hasModule('producao');
   const temImportadorErp = hasModule('importador_erp');
   const exibirSemEstoque = empresaExibeProdutosSemEstoque(empresa);
+  const exigirCaixaAberto = empresaExigeCaixaAbertoParaVender(empresa);
+  const podeCancelarPedidos =
+    Boolean(usuarioLogado?.permissoes?.cancelarPedidos) ||
+    usuarioLogado?.perfil === 'ADMIN' ||
+    usuarioLogado?.perfil === 'GERENTE' ||
+    usuarioLogado?.perfil === 'SUPER_ADMIN' ||
+    isSuperAdmin;
+  const podeDespacharPedidos =
+    Boolean(usuarioLogado?.permissoes?.despacharPedidos) ||
+    usuarioLogado?.perfil === 'ADMIN' ||
+    usuarioLogado?.perfil === 'GERENTE' ||
+    usuarioLogado?.perfil === 'SUPER_ADMIN' ||
+    isSuperAdmin;
 
   const { toast, confirmDialog, promptDialog, priorityAlert } = useFeedback();
+  const [caixaAberto, setCaixaAberto] = useState(!exigirCaixaAberto);
+  const [caixaDivergente, setCaixaDivergente] = useState(false);
   // Search & Client State
   const [buscaCliente, setBuscaCliente] = useState('');
   const [clienteSelecionado, setClienteSelecionado] = useState<Cliente | null>(null);
@@ -556,6 +573,10 @@ export const PdvModulo: React.FC<Props> = ({
   };
 
   const handleCancelarPedidoDevolvido = async (pedido: Pedido) => {
+    if (!podeCancelarPedidos) {
+      toast.aviso('Você não tem permissão para cancelar pedidos.');
+      return;
+    }
     const confirmado = await confirmDialog({
       titulo: `Cancelar Pedido ${pedido.codigo}?`,
       mensagem: `Deseja cancelar definitivamente o pedido ${pedido.codigo} de ${pedido.cliente?.nome}?`,
@@ -595,6 +616,14 @@ export const PdvModulo: React.FC<Props> = ({
   const handleConfirmarFiadoPdv = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!clienteSelecionado) return;
+    if (exigirCaixaAberto && (!caixaAberto || caixaDivergente)) {
+      toast.aviso(
+        caixaDivergente
+          ? 'Feche o caixa divergente antes de receber fiado.'
+          : 'Abra o caixa do balcão antes de receber fiado.'
+      );
+      return;
+    }
     const valorNum = Number(String(valorFiadoPdv).replace(',', '.'));
     if (!Number.isFinite(valorNum) || valorNum <= 0) {
       toast.aviso('Informe um valor válido maior que zero.');
@@ -681,6 +710,10 @@ export const PdvModulo: React.FC<Props> = ({
   };
 
   const handleDespacharKanban = async (imprimir: boolean) => {
+    if (!podeDespacharPedidos) {
+      toast.aviso('Você não tem permissão para despachar pedidos.');
+      return;
+    }
     if (!onDespacharPedidos || pedidosSelecionadosKanban.length === 0 || !entregadorDestinoKanban) return;
     const antecedencia = minutosAntecedenciaAgenda(empresa);
     const escolhidos = pedidos.filter((p) => pedidosSelecionadosKanban.includes(p.id));
@@ -1439,6 +1472,14 @@ export const PdvModulo: React.FC<Props> = ({
       toast.aviso(`Empresa ${empresa?.status}. Novos pedidos ficam suspensos até a situação voltar para ATIVO.`);
       return;
     }
+    if (exigirCaixaAberto && (!caixaAberto || caixaDivergente)) {
+      toast.aviso(
+        caixaDivergente
+          ? 'Feche o caixa divergente (aberto em outro dia) antes de gravar a venda.'
+          : 'Abra o caixa do balcão antes de gravar a venda.'
+      );
+      return;
+    }
 
     // Se estiver em modo múltiplo pagamento, valida se tem pagamentos preenchidos
     let pagamentosPrevistosPayload: PagamentoItem[] | undefined = undefined;
@@ -1708,6 +1749,13 @@ export const PdvModulo: React.FC<Props> = ({
           Uso mensal de pedidos em {quotas.percentualPedidos}% ({quotas.pedidosMesAtual}/{quotas.limitePedidosMes}).
         </div>
       )}
+      <CaixaBalcaoPdv
+        usuarioLogado={usuarioLogado}
+        onStatusChange={(aberto, div) => {
+          setCaixaAberto(aberto);
+          setCaixaDivergente(div);
+        }}
+      />
       {/* Banner de Pedidos Devolvidos pelo Entregador para Correção */}
       {pedidosDevolvidos.length > 0 && (
         <div className="p-3 rounded-2xl bg-rose-50 dark:bg-rose-950/50 border border-rose-300 dark:border-rose-800 shadow-xs space-y-2 animate-fade-in">
@@ -1747,6 +1795,7 @@ export const PdvModulo: React.FC<Props> = ({
                     <RefreshCw className="w-3 h-3" />
                     <span>Corrigir e Reenviar</span>
                   </button>
+                  {podeCancelarPedidos && (
                   <button
                     type="button"
                     disabled={processandoDevolvidoId === pDev.id}
@@ -1756,6 +1805,7 @@ export const PdvModulo: React.FC<Props> = ({
                     <Ban className="w-3 h-3" />
                     <span>Cancelar</span>
                   </button>
+                  )}
                 </div>
               </div>
             ))}
@@ -2645,9 +2695,21 @@ export const PdvModulo: React.FC<Props> = ({
               </label>
               <button
                 id="btn-finalizar-pedido"
-                disabled={salvando || !clienteSelecionado || carrinho.length === 0 || !carrinhoComEstoqueOk}
+                disabled={
+                  salvando ||
+                  !clienteSelecionado ||
+                  carrinho.length === 0 ||
+                  !carrinhoComEstoqueOk ||
+                  (exigirCaixaAberto && (!caixaAberto || caixaDivergente))
+                }
                 onClick={() => handleFinalizarPedido(imprimirAoGravar)}
-                title={!carrinhoComEstoqueOk ? 'Há itens sem estoque disponível no carrinho' : undefined}
+                title={
+                  !carrinhoComEstoqueOk
+                    ? 'Há itens sem estoque disponível no carrinho'
+                    : exigirCaixaAberto && (!caixaAberto || caixaDivergente)
+                      ? 'Abra (ou feche o caixa divergente) antes de gravar'
+                      : undefined
+                }
                 className="w-full flex items-center justify-center gap-1.5 py-3 rounded-xl bg-blue-600 hover:bg-blue-700 disabled:opacity-50 disabled:cursor-not-allowed text-white font-extrabold text-sm transition-all cursor-pointer"
               >
                 <CheckCircle2 className="w-4 h-4" />
@@ -3031,7 +3093,7 @@ export const PdvModulo: React.FC<Props> = ({
                 </div>
 
                 {/* Barra de despacho rápido se houver pedidos selecionados */}
-                {onDespacharPedidos && pedidosSelecionadosKanban.length > 0 && (
+                {podeDespacharPedidos && onDespacharPedidos && pedidosSelecionadosKanban.length > 0 && (
                   <div className="p-2 rounded-xl bg-blue-100/80 border border-blue-300 space-y-1.5 text-xs animate-fade-in">
                     <div className="text-[10px] font-bold text-blue-900 flex justify-between">
                       <span>{pedidosSelecionadosKanban.length} selecionado(s)</span>
@@ -3106,7 +3168,7 @@ export const PdvModulo: React.FC<Props> = ({
                         >
                           <div className="flex items-start justify-between">
                             <div className="flex items-center gap-1">
-                              {onDespacharPedidos && (
+                              {podeDespacharPedidos && onDespacharPedidos && (
                                 <input
                                   type="checkbox"
                                   checked={isSelected}

@@ -153,6 +153,11 @@ export const CadastrosHub: React.FC<Props> = ({
     minutosAntecedenciaAgenda: empresa?.configuracoes?.minutosAntecedenciaAgenda ?? 40,
     bloquearDespachoAcimaCapacidade: Boolean(empresa?.configuracoes?.bloquearDespachoAcimaCapacidade),
     exibirProdutosSemEstoque: empresa?.configuracoes?.exibirProdutosSemEstoque !== false,
+    exigirCaixaAbertoParaVender: empresa?.configuracoes?.exigirCaixaAbertoParaVender !== false,
+    valorFundoTrocoPadrao: empresa?.configuracoes?.valorFundoTrocoPadrao ?? 0,
+    exigirAutorizacaoSangria: empresa?.configuracoes?.exigirAutorizacaoSangria !== false,
+    toleranciaDiferencaFechamento: empresa?.configuracoes?.toleranciaDiferencaFechamento ?? 0,
+    permitirVendaComCaixaDivergente: Boolean(empresa?.configuracoes?.permitirVendaComCaixaDivergente),
   });
   const [salvandoRegras, setSalvandoRegras] = useState(false);
   const [abaAtiva, setAbaAtiva] = useState<AbaCadastro>('PRODUTOS');
@@ -697,6 +702,11 @@ export const CadastrosHub: React.FC<Props> = ({
       minutosAntecedenciaAgenda: empresa?.configuracoes?.minutosAntecedenciaAgenda ?? 40,
       bloquearDespachoAcimaCapacidade: Boolean(empresa?.configuracoes?.bloquearDespachoAcimaCapacidade),
       exibirProdutosSemEstoque: empresa?.configuracoes?.exibirProdutosSemEstoque !== false,
+      exigirCaixaAbertoParaVender: empresa?.configuracoes?.exigirCaixaAbertoParaVender !== false,
+      valorFundoTrocoPadrao: empresa?.configuracoes?.valorFundoTrocoPadrao ?? 0,
+      exigirAutorizacaoSangria: empresa?.configuracoes?.exigirAutorizacaoSangria !== false,
+      toleranciaDiferencaFechamento: empresa?.configuracoes?.toleranciaDiferencaFechamento ?? 0,
+      permitirVendaComCaixaDivergente: Boolean(empresa?.configuracoes?.permitirVendaComCaixaDivergente),
     });
   }, [empresa?.id, empresa?.configuracoes]);
 
@@ -791,6 +801,85 @@ export const CadastrosHub: React.FC<Props> = ({
               </span>
             </span>
           </label>
+          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2 pt-1 border-t border-slate-200 dark:border-slate-700">
+            <label className="font-bold text-slate-700 dark:text-slate-200 flex items-start gap-2 p-2.5 rounded-xl bg-white/70 dark:bg-slate-800/80 border border-slate-200 dark:border-slate-700">
+              <input
+                type="checkbox"
+                className="mt-0.5"
+                checked={regrasOperacao.exigirCaixaAbertoParaVender}
+                onChange={(e) =>
+                  setRegrasOperacao({ ...regrasOperacao, exigirCaixaAbertoParaVender: e.target.checked })
+                }
+              />
+              <span>
+                Exigir caixa aberto para vender
+                <span className="block font-medium text-slate-500 dark:text-slate-400 mt-0.5">
+                  Bloqueia gravar pedido e receber fiado no PDV sem sessão de caixa.
+                </span>
+              </span>
+            </label>
+            <label className="font-bold text-slate-700 dark:text-slate-200 flex items-start gap-2 p-2.5 rounded-xl bg-white/70 dark:bg-slate-800/80 border border-slate-200 dark:border-slate-700">
+              <input
+                type="checkbox"
+                className="mt-0.5"
+                checked={regrasOperacao.exigirAutorizacaoSangria}
+                onChange={(e) =>
+                  setRegrasOperacao({ ...regrasOperacao, exigirAutorizacaoSangria: e.target.checked })
+                }
+              />
+              <span>
+                Exigir PIN de gerente na sangria
+                <span className="block font-medium text-slate-500 dark:text-slate-400 mt-0.5">
+                  Admin/gerente com acerto de caixa autoriza a retirada.
+                </span>
+              </span>
+            </label>
+            <label className="font-bold text-slate-700 dark:text-slate-200 flex items-start gap-2 p-2.5 rounded-xl bg-white/70 dark:bg-slate-800/80 border border-slate-200 dark:border-slate-700">
+              <input
+                type="checkbox"
+                className="mt-0.5"
+                checked={regrasOperacao.permitirVendaComCaixaDivergente}
+                onChange={(e) =>
+                  setRegrasOperacao({ ...regrasOperacao, permitirVendaComCaixaDivergente: e.target.checked })
+                }
+              />
+              <span>
+                Permitir venda com caixa de outro dia
+                <span className="block font-medium text-slate-500 dark:text-slate-400 mt-0.5">
+                  Se desmarcado, força fechar caixa aberto em dia anterior.
+                </span>
+              </span>
+            </label>
+            <label className="font-bold text-slate-600 dark:text-slate-300">
+              Fundo de troco padrão (R$)
+              <input
+                type="number"
+                min={0}
+                step="0.01"
+                value={regrasOperacao.valorFundoTrocoPadrao}
+                onChange={(e) =>
+                  setRegrasOperacao({ ...regrasOperacao, valorFundoTrocoPadrao: Number(e.target.value) })
+                }
+                className="mt-1 w-full p-2 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800"
+              />
+            </label>
+            <label className="font-bold text-slate-600 dark:text-slate-300">
+              Tolerância no fechamento (R$)
+              <input
+                type="number"
+                min={0}
+                step="0.01"
+                value={regrasOperacao.toleranciaDiferencaFechamento}
+                onChange={(e) =>
+                  setRegrasOperacao({
+                    ...regrasOperacao,
+                    toleranciaDiferencaFechamento: Number(e.target.value),
+                  })
+                }
+                className="mt-1 w-full p-2 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800"
+              />
+            </label>
+          </div>
         </div>
       )}
       {/* Ações e Pesquisa Contextuais Montadas Diretamente na Barra Superior */}

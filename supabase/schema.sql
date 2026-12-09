@@ -552,6 +552,85 @@ CREATE TABLE IF NOT EXISTS delivery.billing_eventos (
 ALTER TABLE delivery.billing_eventos ADD COLUMN IF NOT EXISTS empresa_id VARCHAR(36) REFERENCES delivery.empresas(id) ON DELETE SET NULL;
 CREATE INDEX IF NOT EXISTS idx_billing_eventos_empresa ON delivery.billing_eventos(empresa_id);
 
+-- 2.20 CAIXA DO BALCÃO (sessão do operador no PDV)
+CREATE TABLE IF NOT EXISTS delivery.caixas_balcao (
+    id VARCHAR(50) PRIMARY KEY,
+    empresa_id VARCHAR(36) NOT NULL REFERENCES delivery.empresas(id) ON DELETE CASCADE,
+    operador_id VARCHAR(36),
+    operador_nome VARCHAR(150),
+    status VARCHAR(20) NOT NULL DEFAULT 'ABERTO',
+    saldo_inicial NUMERIC(10,2) NOT NULL DEFAULT 0.00,
+    total_suprimentos NUMERIC(10,2) NOT NULL DEFAULT 0.00,
+    total_sangrias NUMERIC(10,2) NOT NULL DEFAULT 0.00,
+    total_dinheiro_vendas NUMERIC(10,2) NOT NULL DEFAULT 0.00,
+    total_pix_vendas NUMERIC(10,2) NOT NULL DEFAULT 0.00,
+    total_cartao_vendas NUMERIC(10,2) NOT NULL DEFAULT 0.00,
+    total_cartao_debito_vendas NUMERIC(10,2) NOT NULL DEFAULT 0.00,
+    total_cartao_credito_vendas NUMERIC(10,2) NOT NULL DEFAULT 0.00,
+    total_fiado_recebido NUMERIC(10,2) NOT NULL DEFAULT 0.00,
+    saldo_esperado_dinheiro NUMERIC(10,2) NOT NULL DEFAULT 0.00,
+    saldo_informado_dinheiro NUMERIC(10,2),
+    total_pix_informado NUMERIC(10,2),
+    total_cartao_debito_informado NUMERIC(10,2),
+    total_cartao_credito_informado NUMERIC(10,2),
+    total_fiado_informado NUMERIC(10,2),
+    diferenca_dinheiro NUMERIC(10,2),
+    diferenca_pix NUMERIC(10,2),
+    diferenca_cartao_debito NUMERIC(10,2),
+    diferenca_cartao_credito NUMERIC(10,2),
+    diferenca_fiado NUMERIC(10,2),
+    diferenca_total NUMERIC(10,2),
+    justificativa_divergencia TEXT,
+    movimentacoes JSONB DEFAULT '[]'::jsonb,
+    aberto_em TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    fechado_em TIMESTAMPTZ,
+    fechado_por_nome VARCHAR(150),
+    autorizado_fechamento_por_id VARCHAR(36),
+    observacoes TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_caixas_balcao_empresa_status ON delivery.caixas_balcao(empresa_id, status);
+CREATE INDEX IF NOT EXISTS idx_caixas_balcao_operador ON delivery.caixas_balcao(operador_id, status);
+
+CREATE TABLE IF NOT EXISTS delivery.recebimentos_fiado (
+    id VARCHAR(50) PRIMARY KEY,
+    empresa_id VARCHAR(36) REFERENCES delivery.empresas(id) ON DELETE CASCADE,
+    cliente_id VARCHAR(36) NOT NULL,
+    cliente_nome VARCHAR(150),
+    pedido_id VARCHAR(36),
+    valor NUMERIC(10,2) NOT NULL DEFAULT 0.00,
+    valor_abatido NUMERIC(10,2),
+    saldo_anterior NUMERIC(10,2),
+    saldo_atual NUMERIC(10,2),
+    forma_pagamento VARCHAR(50) NOT NULL DEFAULT 'DINHEIRO',
+    observacao TEXT,
+    usuario_id VARCHAR(36),
+    usuario_nome VARCHAR(150),
+    usuario_responsavel VARCHAR(150),
+    caixa_balcao_id VARCHAR(50),
+    criado_em TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP
+);
+CREATE INDEX IF NOT EXISTS idx_recebimentos_fiado_empresa ON delivery.recebimentos_fiado(empresa_id);
+CREATE INDEX IF NOT EXISTS idx_recebimentos_fiado_cliente ON delivery.recebimentos_fiado(cliente_id);
+CREATE INDEX IF NOT EXISTS idx_recebimentos_fiado_caixa ON delivery.recebimentos_fiado(caixa_balcao_id);
+
+CREATE TABLE IF NOT EXISTS delivery.reservas_carrinho (
+    id VARCHAR(50) PRIMARY KEY,
+    empresa_id VARCHAR(36) NOT NULL REFERENCES delivery.empresas(id) ON DELETE CASCADE,
+    usuario_id VARCHAR(36),
+    usuario_nome VARCHAR(150),
+    session_id VARCHAR(80) NOT NULL,
+    itens JSONB NOT NULL DEFAULT '[]'::jsonb,
+    criado_em TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    atualizado_em TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    expires_at TIMESTAMPTZ NOT NULL
+);
+CREATE UNIQUE INDEX IF NOT EXISTS uq_reservas_carrinho_empresa_session ON delivery.reservas_carrinho(empresa_id, session_id);
+CREATE INDEX IF NOT EXISTS idx_reservas_carrinho_expires ON delivery.reservas_carrinho(expires_at);
+
+ALTER TABLE delivery.pedidos ADD COLUMN IF NOT EXISTS caixa_balcao_id VARCHAR(50);
+ALTER TABLE delivery.pedidos ADD COLUMN IF NOT EXISTS sessao_caixa_id VARCHAR(50);
+CREATE INDEX IF NOT EXISTS idx_pedidos_caixa_balcao ON delivery.pedidos(caixa_balcao_id);
+
 -- 3. REAPLICAÇÃO DE GRANTS APÓS CRIAÇÃO DAS TABELAS
 GRANT ALL ON ALL TABLES IN SCHEMA delivery TO anon, authenticated, service_role;
 GRANT ALL ON ALL SEQUENCES IN SCHEMA delivery TO anon, authenticated, service_role;
