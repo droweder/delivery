@@ -16,6 +16,25 @@ export type StatusOrdemProducao = 'PLANEJADA' | 'EM_PREPARO' | 'FRITURA' | 'CONC
 
 export type TipoOrigemOP = 'SOB_ENCOMENDA' | 'PARA_ESTOQUE';
 
+/** Reserva temporária de itens do carrinho PDV entre caixas (TTL no servidor). */
+export interface ReservaCarrinhoItem {
+  produtoId: string;
+  quantidade: number;
+  nomeProduto?: string;
+}
+
+export interface ReservaCarrinho {
+  id: string;
+  empresaId: string;
+  usuarioId?: string;
+  usuarioNome?: string;
+  sessionId: string;
+  itens: ReservaCarrinhoItem[];
+  criadoEm: string;
+  atualizadoEm: string;
+  expiresAt: string;
+}
+
 export interface ItemEstruturaProduto {
   id: string;
   empresaId?: string;

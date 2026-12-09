@@ -107,10 +107,21 @@ import {
   PERCENTUAL_AVISO_COTA,
   somarCarga,
   textoSaldoCasco,
+  TTL_RESERVA_CARRINHO_MS,
   unificarSaldoCasco,
-  validarDisponibilidadeItens,
   valorFiadoDePagamentos,
 } from '../lib/operacaoRegras';
+
+const PDV_SESSION_KEY = 'movedelivery_pdv_session_id';
+
+function obterOuCriarSessaoPdv(): string {
+  if (typeof window === 'undefined') return `pdv_${Date.now()}`;
+  const existente = localStorage.getItem(PDV_SESSION_KEY);
+  if (existente) return existente;
+  const nova = `pdv_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
+  localStorage.setItem(PDV_SESSION_KEY, nova);
+  return nova;
+}
 
 interface Props {
   clientes: Cliente[];
@@ -236,6 +247,14 @@ export const PdvModulo: React.FC<Props> = ({
   const [ordenacaoLoja, setOrdenacaoLoja] = useState<'NOME' | 'PRECO_ASC' | 'PRECO_DESC' | 'ESTOQUE'>('NOME');
   const [modalImportarErp, setModalImportarErp] = useState(false);
   const [carrinho, setCarrinho] = useState<ItemCarrinho[]>([]);
+  const [pdvSessionId] = useState(() => obterOuCriarSessaoPdv());
+  const [comprometidoExterno, setComprometidoExterno] = useState<
+    Record<string, { comprometido: number; fisico: number; disponivel: number }>
+  >({});
+  const [reservasOutrasCaixas, setReservasOutrasCaixas] = useState(0);
+  const [reservaExpiraEm, setReservaExpiraEm] = useState<string | null>(null);
+  const reservaSyncTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const reservaHeartbeatRef = useRef<ReturnType<typeof setInterval> | null>(null);
   
   // Pagamentos (Único ou Múltiplo)
   const [modoMultiploPagamento, setModoMultiploPagamento] = useState(false);
@@ -739,21 +758,127 @@ export const PdvModulo: React.FC<Props> = ({
     }
   };
 
+  const carregarComprometimentos = async () => {
+    try {
+      const res = await fetch(
+        `/api/estoque/comprometimentos?sessionId=${encodeURIComponent(pdvSessionId)}`
+      );
+      if (!res.ok) return;
+      const data = await res.json();
+      const mapa: Record<string, { comprometido: number; fisico: number; disponivel: number }> = {};
+      for (const [id, info] of Object.entries(data.porProduto || {})) {
+        const row = info as { comprometido: number; fisico: number; disponivel: number };
+        mapa[id] = {
+          comprometido: Number(row.comprometido) || 0,
+          fisico: Number(row.fisico) || 0,
+          disponivel: Number(row.disponivel) || 0,
+        };
+      }
+      setComprometidoExterno(mapa);
+      setReservasOutrasCaixas(Number(data.reservasAtivas) || 0);
+    } catch {
+      // silencioso — cai no cálculo local por pedidos
+    }
+  };
+
+  const sincronizarReservaCarrinho = async (itensCarrinho: ItemCarrinho[]) => {
+    try {
+      const res = await fetch('/api/pdv/reservas-carrinho', {
+        method: 'PUT',
+        headers: {
+          'Content-Type': 'application/json',
+          'x-pdv-session': pdvSessionId,
+        },
+        body: JSON.stringify({
+          sessionId: pdvSessionId,
+          itens: itensCarrinho.map((it) => ({
+            produtoId: it.produto.id,
+            quantidade: it.quantidade,
+            nomeProduto: it.produto.nome,
+          })),
+        }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        if (data.codigo === 'ESTOQUE_INSUFICIENTE') {
+          toast.aviso(data.error || 'Não foi possível reservar o estoque do carrinho.');
+          await carregarComprometimentos();
+        }
+        return;
+      }
+      setReservaExpiraEm(data.reserva?.expiresAt || null);
+      await carregarComprometimentos();
+    } catch {
+      // rede — a validação final no POST ainda protege
+    }
+  };
+
+  const liberarReservaCarrinho = async () => {
+    try {
+      await fetch(`/api/pdv/reservas-carrinho?sessionId=${encodeURIComponent(pdvSessionId)}`, {
+        method: 'DELETE',
+        headers: { 'x-pdv-session': pdvSessionId },
+      });
+      setReservaExpiraEm(null);
+    } catch {
+      // ignore
+    }
+  };
+
+  useEffect(() => {
+    void carregarComprometimentos();
+    const poll = window.setInterval(() => void carregarComprometimentos(), 20_000);
+    return () => window.clearInterval(poll);
+  }, [pdvSessionId, empresa?.id]);
+
+  useEffect(() => {
+    if (reservaSyncTimer.current) clearTimeout(reservaSyncTimer.current);
+    reservaSyncTimer.current = setTimeout(() => {
+      void sincronizarReservaCarrinho(carrinho);
+    }, 400);
+
+    if (reservaHeartbeatRef.current) {
+      clearInterval(reservaHeartbeatRef.current);
+      reservaHeartbeatRef.current = null;
+    }
+    if (carrinho.length > 0) {
+      reservaHeartbeatRef.current = setInterval(() => {
+        void sincronizarReservaCarrinho(carrinho);
+      }, Math.max(30_000, Math.floor(TTL_RESERVA_CARRINHO_MS / 2)));
+    }
+
+    return () => {
+      if (reservaSyncTimer.current) clearTimeout(reservaSyncTimer.current);
+      if (reservaHeartbeatRef.current) clearInterval(reservaHeartbeatRef.current);
+    };
+  }, [carrinho, pdvSessionId]);
+
+  useEffect(() => {
+    return () => {
+      void liberarReservaCarrinho();
+    };
+  }, [pdvSessionId]);
+
   const estoqueDisponivelMap = useMemo(() => {
     const mapa = new Map<string, { disponivel: number; comprometido: number; fisico: number }>();
     for (const p of produtos) {
-      const comprometido = quantidadeComprometidaProduto(pedidos, p.id, {
-        empresaId: empresa?.id || p.empresaId || null,
-      });
       const fisico = Math.max(0, Number(p.estoqueCheio) || 0);
+      const externo = comprometidoExterno[p.id];
+      // Snapshot do servidor (exclui esta sessão) + fallback local só com pedidos
+      const comprometido =
+        externo?.comprometido ??
+        quantidadeComprometidaProduto(p.id, {
+          pedidos,
+          empresaId: empresa?.id || p.empresaId || null,
+        });
       mapa.set(p.id, {
-        fisico,
+        fisico: externo?.fisico ?? fisico,
         comprometido,
-        disponivel: Math.max(0, fisico - comprometido),
+        disponivel: Math.max(0, (externo?.fisico ?? fisico) - comprometido),
       });
     }
     return mapa;
-  }, [produtos, pedidos, empresa?.id]);
+  }, [produtos, pedidos, empresa?.id, comprometidoExterno]);
 
   const obterDisponivel = (produtoId: string) =>
     estoqueDisponivelMap.get(produtoId)?.disponivel ?? 0;
@@ -856,20 +981,21 @@ export const PdvModulo: React.FC<Props> = ({
   const valorDesconto = Math.max(0, parseFloat(String(desconto).replace(',', '.')) || 0);
   const total = Math.max(0, subtotal + (clienteSelecionado ? valorTaxaEntrega : 0) - valorDesconto);
 
+  const qtdNoCarrinhoPorProduto = useMemo(() => {
+    const mapa = new Map<string, number>();
+    for (const it of carrinho) {
+      mapa.set(it.produto.id, (mapa.get(it.produto.id) || 0) + it.quantidade);
+    }
+    return mapa;
+  }, [carrinho]);
+
   const carrinhoComEstoqueOk = useMemo(() => {
     if (carrinho.length === 0) return false;
-    const check = validarDisponibilidadeItens(
-      carrinho.map((it) => ({
-        produtoId: it.produto.id,
-        quantidade: it.quantidade,
-        nomeProduto: it.produto.nome,
-      })),
-      produtos,
-      pedidos,
-      { empresaId: empresa?.id || null }
-    );
-    return check.ok;
-  }, [carrinho, produtos, pedidos, empresa?.id]);
+    for (const [produtoId, qtd] of qtdNoCarrinhoPorProduto.entries()) {
+      if (qtd > obterDisponivel(produtoId)) return false;
+    }
+    return true;
+  }, [carrinho.length, qtdNoCarrinhoPorProduto, estoqueDisponivelMap]);
 
   // Multi-Payment Helpers
   const somaPagamentosMultiplos = pagamentosMultiplos.reduce(
@@ -1392,21 +1518,26 @@ export const PdvModulo: React.FC<Props> = ({
       }
     }
 
-    // Pré-checagem de estoque disponível (físico − pedidos em emissão) antes de aceitar a venda
-    const checkCarrinho = validarDisponibilidadeItens(
-      carrinho.map((it) => ({
-        produtoId: it.produto.id,
-        quantidade: it.quantidade,
-        nomeProduto: it.produto.nome,
-      })),
-      produtos,
-      pedidos,
-      { empresaId: empresa?.id || null }
-    );
-    if (!checkCarrinho.ok) {
+    // Pré-checagem local (servidor revalida com reservas/OPs)
+    await carregarComprometimentos();
+    const estouro = carrinho.find((it) => {
+      const info = comprometidoExterno[it.produto.id];
+      const disponivel =
+        info?.disponivel ??
+        Math.max(
+          0,
+          Number(it.produto.estoqueCheio || 0) -
+            quantidadeComprometidaProduto(it.produto.id, {
+              pedidos,
+              empresaId: empresa?.id || null,
+            })
+        );
+      return qtdNoCarrinhoDoProduto(it.produto.id) > disponivel;
+    });
+    if (estouro) {
       await priorityAlert({
         titulo: 'Estoque insuficiente',
-        mensagem: checkCarrinho.erros.join('\n'),
+        mensagem: `"${estouro.produto.nome}" não tem saldo disponível (há itens em emissão, reserva de outro caixa ou OP).`,
         nivel: 'critico',
       });
       return;
@@ -1433,11 +1564,15 @@ export const PdvModulo: React.FC<Props> = ({
         emitidoPorId: usuarioLogado?.id || 'u_pdv1',
         emitidoPorNome: usuarioLogado?.nome || 'Operador PDV',
         emitidoPorPerfil: usuarioLogado?.perfil || 'ATENDENTE_PDV',
+        reservaSessionId: pdvSessionId,
       };
 
       const res = await fetch('/api/pdv/pedidos', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: {
+          'Content-Type': 'application/json',
+          'x-pdv-session': pdvSessionId,
+        },
         body: JSON.stringify(payload),
       });
 
@@ -1455,14 +1590,16 @@ export const PdvModulo: React.FC<Props> = ({
       setUltimoPedidoCriado(novoPedido);
       onPedidoCriado(novoPedido, imprimirDireto);
 
-      // Limpar formulário de pedido
+      // Limpar formulário de pedido (reserva é liberada no backend ao gravar)
       setCarrinho([]);
+      setReservaExpiraEm(null);
       setTrocoPara('');
       setDesconto('0');
       setObservacoes('');
       setModoMultiploPagamento(false);
       setPagamentosMultiplos([{ id: 'pg_1', forma: 'DINHEIRO', valor: 0 }]);
       setTipoEntrega(temDelivery ? 'IMEDIATA' : 'RETIRADA_BALCAO');
+      void carregarComprometimentos();
       setTimeout(() => {
         setSucessoFeedback(null);
         setUltimoPedidoCriado(null);
@@ -1474,6 +1611,7 @@ export const PdvModulo: React.FC<Props> = ({
         mensagem: err.message,
         nivel: 'critico',
       });
+      void carregarComprometimentos();
     } finally {
       setSalvando(false);
     }
@@ -2529,10 +2667,20 @@ export const PdvModulo: React.FC<Props> = ({
                 <Package className="w-4 h-4 text-blue-600" />
                 <h3 className="font-bold text-slate-900 text-xs sm:text-sm">2. Loja / Catálogo</h3>
               </div>
-              <div className="flex items-center gap-1.5">
+              <div className="flex items-center gap-1.5 flex-wrap justify-end">
                 {!exibirSemEstoque && (
                   <span className="px-2 py-0.5 rounded-full text-[10px] font-bold bg-amber-100 text-amber-800 border border-amber-200">
                     Ocultando sem estoque
+                  </span>
+                )}
+                {reservasOutrasCaixas > 0 && (
+                  <span className="px-2 py-0.5 rounded-full text-[10px] font-bold bg-violet-100 text-violet-800 border border-violet-200">
+                    {reservasOutrasCaixas} reserva(s) em outros caixas
+                  </span>
+                )}
+                {reservaExpiraEm && carrinho.length > 0 && (
+                  <span className="px-2 py-0.5 rounded-full text-[10px] font-bold bg-sky-100 text-sky-800 border border-sky-200">
+                    Carrinho reservado
                   </span>
                 )}
                 <span className="px-2 py-0.5 rounded-full text-[10px] font-black bg-blue-100 text-blue-800 border border-blue-200">

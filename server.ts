@@ -61,6 +61,8 @@ import {
   Role,
   UserRoleAssignment,
   RoleHolderResolution,
+  ReservaCarrinho,
+  ReservaCarrinhoItem,
 } from './src/types.js';
 import {
   CATALOGO_MODULOS,
@@ -91,6 +93,10 @@ import {
   somarCarga,
   unificarSaldoCasco,
   estoqueDisponivelProduto,
+  FonteCompromissoEstoque,
+  OrdemProducaoCompromisso,
+  quantidadeComprometidaProduto,
+  TTL_RESERVA_CARRINHO_MS,
   validarDisponibilidadeItens,
   valorFiadoDePagamentos,
 } from './src/lib/operacaoRegras.js';
@@ -109,6 +115,8 @@ let pedidos: Pedido[] = [...INITIAL_PEDIDOS];
 let fechamentos: FechamentoCaixaEntregador[] = [];
 let solicitacoesUpgrade: SolicitacaoUpgrade[] = [];
 let billingEventos: BillingEvento[] = [];
+/** Reservas temporárias de carrinho PDV (TTL) — in-memory por empresa/sessão. */
+let reservasCarrinho: ReservaCarrinho[] = [];
 let recebimentosFiado: Array<{
   id: string;
   empresaId: string;
@@ -996,6 +1004,115 @@ function belongsToTenant(
 ): boolean {
   if (!targetEmpresaId) return true;
   return (entityEmpresaId || 'emp1') === targetEmpresaId;
+}
+
+function limparReservasCarrinhoExpiradas(agoraMs = Date.now()): number {
+  const antes = reservasCarrinho.length;
+  reservasCarrinho = reservasCarrinho.filter((r) => Date.parse(r.expiresAt) > agoraMs);
+  return antes - reservasCarrinho.length;
+}
+
+function ordensComInsumosParaCompromisso(empId?: string | null): OrdemProducaoCompromisso[] {
+  return ordensProducao
+    .filter((op) => !empId || belongsToTenant(op.empresaId, empId))
+    .map((op) => ({
+      id: op.id,
+      empresaId: op.empresaId,
+      status: op.status,
+      insumos: ordensProducaoInsumos
+        .filter((ins) => ins.ordemProducaoId === op.id)
+        .map((ins) => ({
+          insumoId: ins.insumoId,
+          quantidadeNecessaria: ins.quantidadeNecessaria,
+          baixado: ins.baixado,
+        })),
+    }));
+}
+
+function montarFonteCompromisso(
+  empId?: string | null,
+  extras?: Partial<FonteCompromissoEstoque>
+): FonteCompromissoEstoque {
+  limparReservasCarrinhoExpiradas();
+  return {
+    empresaId: empId || null,
+    pedidos: pedidos.filter((p) => !empId || belongsToTenant(p.empresaId, empId)),
+    reservasCarrinho: reservasCarrinho.filter((r) => !empId || belongsToTenant(r.empresaId, empId)),
+    ordensProducao: ordensComInsumosParaCompromisso(empId),
+    ...extras,
+  };
+}
+
+function upsertReservaCarrinho(input: {
+  empresaId: string;
+  sessionId: string;
+  usuarioId?: string;
+  usuarioNome?: string;
+  itens: ReservaCarrinhoItem[];
+  ttlMs?: number;
+}): ReservaCarrinho {
+  limparReservasCarrinhoExpiradas();
+  const agora = Date.now();
+  const ttl = Math.max(30_000, Number(input.ttlMs) || TTL_RESERVA_CARRINHO_MS);
+  const itens = (input.itens || [])
+    .map((it) => ({
+      produtoId: String(it.produtoId || ''),
+      quantidade: Math.max(0, Number(it.quantidade) || 0),
+      nomeProduto: it.nomeProduto,
+    }))
+    .filter((it) => it.produtoId && it.quantidade > 0);
+
+  const idx = reservasCarrinho.findIndex(
+    (r) => r.empresaId === input.empresaId && r.sessionId === input.sessionId
+  );
+  const expiresAt = new Date(agora + ttl).toISOString();
+
+  if (itens.length === 0) {
+    if (idx >= 0) {
+      const removida = reservasCarrinho[idx];
+      reservasCarrinho.splice(idx, 1);
+      return { ...removida, itens: [], atualizadoEm: new Date(agora).toISOString(), expiresAt };
+    }
+    return {
+      id: `res_${agora}`,
+      empresaId: input.empresaId,
+      sessionId: input.sessionId,
+      usuarioId: input.usuarioId,
+      usuarioNome: input.usuarioNome,
+      itens: [],
+      criadoEm: new Date(agora).toISOString(),
+      atualizadoEm: new Date(agora).toISOString(),
+      expiresAt,
+    };
+  }
+
+  if (idx >= 0) {
+    const atual = reservasCarrinho[idx];
+    const atualizada: ReservaCarrinho = {
+      ...atual,
+      usuarioId: input.usuarioId || atual.usuarioId,
+      usuarioNome: input.usuarioNome || atual.usuarioNome,
+      itens,
+      atualizadoEm: new Date(agora).toISOString(),
+      expiresAt,
+    };
+    reservasCarrinho[idx] = atualizada;
+    return atualizada;
+  }
+
+  const nova: ReservaCarrinho = {
+    id: `res_${agora}_${Math.floor(Math.random() * 1000)}`,
+    empresaId: input.empresaId,
+    sessionId: input.sessionId,
+    usuarioId: input.usuarioId,
+    usuarioNome: input.usuarioNome,
+    itens,
+    criadoEm: new Date(agora).toISOString(),
+    atualizadoEm: new Date(agora).toISOString(),
+    expiresAt,
+  };
+  reservasCarrinho.push(nova);
+  return nova;
 }
 
 async function authMiddleware(req: any, res: express.Response, next: express.NextFunction) {
@@ -5528,6 +5645,26 @@ Se algum campo não for identificado no documento, retorne null para ele.`;
         };
       });
 
+      // Ao abrir a OP (PLANEJADA), insumos já ficam comprometidos — valida disponibilidade agora
+      if (insumosOp.length > 0) {
+        const checkInsumos = validarDisponibilidadeItens(
+          insumosOp.map((ins) => ({
+            produtoId: ins.insumoId,
+            quantidade: ins.quantidadeNecessaria,
+            nomeProduto: ins.insumoNome,
+          })),
+          produtos.filter((p) => belongsToTenant(p.empresaId, empId)),
+          montarFonteCompromisso(empId)
+        );
+        if (!checkInsumos.ok) {
+          return res.status(409).json({
+            error: `Insumos insuficientes para abrir a OP: ${checkInsumos.erros.join(' ')}`,
+            codigo: 'ESTOQUE_INSUFICIENTE',
+            detalhes: checkInsumos.detalhes,
+          });
+        }
+      }
+
       ordensProducao.unshift(novaOp);
       ordensProducaoInsumos.push(...insumosOp);
 
@@ -5589,26 +5726,18 @@ Se algum campo não for identificado no documento, retorne null para ele.`;
 
     if (!op) return res.status(404).json({ error: 'Ordem de Produção não encontrada' });
 
-    op.status = status;
-    op.executedByUserId = (req as any).user?.id || op.executedByUserId;
-    if (status === 'EM_PREPARO' && !op.iniciadoEm) {
-      op.iniciadoEm = new Date().toISOString();
-    }
+    const statusAnteriorOp = op.status;
+    const insumos = ordensProducaoInsumos.filter((ins) => ins.ordemProducaoId === op.id);
 
     if (status === 'CONCLUIDA') {
-      op.concluidoEm = new Date().toISOString();
-      op.quantidadeProduzida = Number(quantidadeProduzida) || op.quantidadePlanejada;
-
-      // 1. Dá baixa automática nos insumos e registra movimentação de consumo
-      const insumos = ordensProducaoInsumos.filter((ins) => ins.ordemProducaoId === op.id);
+      // Valida antes de mutar: esta OP deixa de comprometer (vira baixa física)
       const faltasInsumo: string[] = [];
       for (const ins of insumos) {
         if (ins.baixado) continue;
         const insProd = produtos.find((p) => p.id === ins.insumoId);
         const disponivel = estoqueDisponivelProduto(
           insProd,
-          pedidos.filter((p) => !empId || belongsToTenant(p.empresaId, empId)),
-          { empresaId: empId || op.empresaId || null }
+          montarFonteCompromisso(empId || op.empresaId || null, { excluirOrdemId: op.id })
         );
         if (!insProd || disponivel < ins.quantidadeNecessaria) {
           faltasInsumo.push(
@@ -5622,7 +5751,24 @@ Se algum campo não for identificado no documento, retorne null para ele.`;
           codigo: 'ESTOQUE_INSUFICIENTE',
         });
       }
+    }
 
+    // Cancelar libera o compromisso de insumos (sem baixa física)
+    if (status === 'CANCELADA' && statusAnteriorOp !== 'CONCLUIDA') {
+      // nada a estornar: compromisso era soft
+    }
+
+    op.status = status;
+    op.executedByUserId = (req as any).user?.id || op.executedByUserId;
+    if (status === 'EM_PREPARO' && !op.iniciadoEm) {
+      op.iniciadoEm = new Date().toISOString();
+    }
+
+    if (status === 'CONCLUIDA') {
+      op.concluidoEm = new Date().toISOString();
+      op.quantidadeProduzida = Number(quantidadeProduzida) || op.quantidadePlanejada;
+
+      // 1. Dá baixa automática nos insumos (compromisso → consumo físico)
       for (const ins of insumos) {
         if (!ins.baixado) {
           ins.baixado = true;
@@ -8758,8 +8904,7 @@ Se algum campo não for identificado no documento, retorne null para ele.`;
         const checkEdit = validarDisponibilidadeItens(
           itensNovosNorm,
           produtos.filter((p) => belongsToTenant(p.empresaId, empPedido)),
-          pedidos.filter((p) => belongsToTenant(p.empresaId, empPedido)),
-          { empresaId: empPedido, excluirPedidoId: pedido.id }
+          montarFonteCompromisso(empPedido, { excluirPedidoId: pedido.id })
         );
         if (!checkEdit.ok) {
           return res.status(409).json({
@@ -8788,8 +8933,7 @@ Se algum campo não for identificado no documento, retorne null para ele.`;
           const checkExtra = validarDisponibilidadeItens(
             extras,
             produtos.filter((p) => belongsToTenant(p.empresaId, empPedido)),
-            pedidos.filter((p) => belongsToTenant(p.empresaId, empPedido)),
-            { empresaId: empPedido }
+            montarFonteCompromisso(empPedido)
           );
           if (!checkExtra.ok) {
             return res.status(409).json({
@@ -9088,6 +9232,119 @@ Se algum campo não for identificado no documento, retorne null para ele.`;
     res.json({ sucesso: true, pedido: removido });
   });
 
+  // 6.8 Snapshot de comprometimentos de estoque (pedidos + reservas + OPs)
+  app.get('/api/estoque/comprometimentos', requirePermission('emitirPedidos', 'ajustarEstoque'), (req: any, res) => {
+    const empId = getTargetEmpresaId(req) || req.empresaId || 'emp1';
+    const sessionId = String(req.query.sessionId || req.headers['x-pdv-session'] || '').trim();
+    limparReservasCarrinhoExpiradas();
+    const fonte = montarFonteCompromisso(empId, {
+      excluirReservaSessionId: sessionId || null,
+    });
+    const porProduto: Record<
+      string,
+      { comprometido: number; fisico: number; disponivel: number; nome: string }
+    > = {};
+    for (const prod of produtos.filter((p) => belongsToTenant(p.empresaId, empId))) {
+      const fisico = Math.max(0, Number(prod.estoqueCheio) || 0);
+      const comprometido = quantidadeComprometidaProduto(prod.id, fonte);
+      porProduto[prod.id] = {
+        nome: prod.nome,
+        fisico,
+        comprometido,
+        disponivel: Math.max(0, fisico - comprometido),
+      };
+    }
+    res.json({
+      porProduto,
+      reservasAtivas: (fonte.reservasCarrinho || []).filter(
+        (r) => !sessionId || r.sessionId !== sessionId
+      ).length,
+      ttlMs: TTL_RESERVA_CARRINHO_MS,
+      agora: new Date().toISOString(),
+    });
+  });
+
+  // 6.9 Reservas temporárias de carrinho PDV (TTL entre caixas)
+  app.get('/api/pdv/reservas-carrinho', requirePermission('emitirPedidos'), (req: any, res) => {
+    const empId = getTargetEmpresaId(req) || req.empresaId || 'emp1';
+    limparReservasCarrinhoExpiradas();
+    const sessionId = String(req.query.sessionId || '').trim();
+    const lista = reservasCarrinho.filter(
+      (r) =>
+        belongsToTenant(r.empresaId, empId) &&
+        (!sessionId || r.sessionId === sessionId)
+    );
+    res.json({
+      reservas: lista,
+      ttlMs: TTL_RESERVA_CARRINHO_MS,
+      agora: new Date().toISOString(),
+    });
+  });
+
+  app.put('/api/pdv/reservas-carrinho', requirePermission('emitirPedidos'), (req: any, res) => {
+    const empId = getTargetEmpresaId(req) || req.empresaId || 'emp1';
+    const sessionId = String(req.body.sessionId || req.headers['x-pdv-session'] || '').trim();
+    if (!sessionId) {
+      return res.status(400).json({ error: 'sessionId da sessão PDV é obrigatório para reservar o carrinho.' });
+    }
+    const itens = Array.isArray(req.body.itens) ? req.body.itens : [];
+    const reserva = upsertReservaCarrinho({
+      empresaId: empId,
+      sessionId,
+      usuarioId: req.user?.id,
+      usuarioNome: req.user?.nome,
+      itens,
+      ttlMs: Number(req.body.ttlMs) || TTL_RESERVA_CARRINHO_MS,
+    });
+
+    // Valida se a própria reserva cabe no disponível (excluindo esta sessão)
+    if (reserva.itens.length > 0) {
+      const check = validarDisponibilidadeItens(
+        reserva.itens.map((it) => ({
+          produtoId: it.produtoId,
+          quantidade: it.quantidade,
+          nomeProduto: it.nomeProduto,
+        })),
+        produtos.filter((p) => belongsToTenant(p.empresaId, empId)),
+        montarFonteCompromisso(empId, { excluirReservaSessionId: sessionId })
+      );
+      if (!check.ok) {
+        // Remove/atualiza para vazio se não couber
+        upsertReservaCarrinho({
+          empresaId: empId,
+          sessionId,
+          usuarioId: req.user?.id,
+          usuarioNome: req.user?.nome,
+          itens: [],
+        });
+        return res.status(409).json({
+          error: `Não foi possível reservar o carrinho: ${check.erros.join(' ')}`,
+          codigo: 'ESTOQUE_INSUFICIENTE',
+          detalhes: check.detalhes,
+        });
+      }
+    }
+
+    res.json({
+      reserva: reserva.itens.length > 0 ? reserva : null,
+      liberada: reserva.itens.length === 0,
+      ttlMs: TTL_RESERVA_CARRINHO_MS,
+    });
+  });
+
+  app.delete('/api/pdv/reservas-carrinho', requirePermission('emitirPedidos'), (req: any, res) => {
+    const empId = getTargetEmpresaId(req) || req.empresaId || 'emp1';
+    const sessionId = String(req.body?.sessionId || req.query.sessionId || req.headers['x-pdv-session'] || '').trim();
+    if (!sessionId) {
+      return res.status(400).json({ error: 'sessionId obrigatório para liberar a reserva.' });
+    }
+    const antes = reservasCarrinho.length;
+    reservasCarrinho = reservasCarrinho.filter(
+      (r) => !(belongsToTenant(r.empresaId, empId) && r.sessionId === sessionId)
+    );
+    res.json({ liberada: true, removidas: antes - reservasCarrinho.length });
+  });
+
   // 7. PDV: Criar Novo Pedido
   app.post('/api/pdv/pedidos', requirePermission('emitirPedidos'), async (req, res) => {
     try {
@@ -9205,15 +9462,17 @@ Se algum campo não for identificado no documento, retorne null para ele.`;
         }
       }
 
-      // Estoque disponível = físico − comprometido por pedidos em emissão (PENDENTE / DEVOLVIDO_CORRECAO)
+      // Estoque disponível = físico − pedidos em emissão − reservas de carrinho − insumos de OP
+      const sessionReserva = String(req.body.reservaSessionId || req.headers['x-pdv-session'] || '').trim();
       const checkEstoque = validarDisponibilidadeItens(
         (itens || []).map((item: any) => ({
           produtoId: item.produtoId,
           quantidade: Number(item.quantidade) || 0,
         })),
         produtos.filter((p) => belongsToTenant(p.empresaId, empId)),
-        pedidos.filter((p) => belongsToTenant(p.empresaId, empId)),
-        { empresaId: empId }
+        montarFonteCompromisso(empId, {
+          excluirReservaSessionId: sessionReserva || null,
+        })
       );
       if (!checkEstoque.ok) {
         return res.status(409).json({
@@ -9412,6 +9671,13 @@ Se algum campo não for identificado no documento, retorne null para ele.`;
         novoPedido.sincronizado = false;
       }
 
+      // Libera reserva temporária desta sessão (já virou pedido em emissão ou baixa de balcão)
+      if (sessionReserva) {
+        reservasCarrinho = reservasCarrinho.filter(
+          (r) => !(belongsToTenant(r.empresaId, empId) && r.sessionId === sessionReserva)
+        );
+      }
+
       res.status(201).json(novoPedido);
     } catch (error: any) {
       console.error('Erro ao criar pedido:', error);
@@ -9561,8 +9827,7 @@ Se algum campo não for identificado no documento, retorne null para ele.`;
           nomeProduto: item.nomeProduto,
         })),
         produtos.filter((p) => belongsToTenant(p.empresaId, empPedido)),
-        pedidos.filter((p) => belongsToTenant(p.empresaId, empPedido)),
-        { empresaId: empPedido, excluirPedidoId: pedido.id }
+        montarFonteCompromisso(empPedido, { excluirPedidoId: pedido.id })
       );
       if (!checkCorrigir.ok) {
         return res.status(409).json({
@@ -9606,8 +9871,7 @@ Se algum campo não for identificado no documento, retorne null para ele.`;
           nomeProduto: it.nomeProduto,
         })),
         produtos.filter((p) => belongsToTenant(p.empresaId, empPedido)),
-        pedidos.filter((p) => belongsToTenant(p.empresaId, empPedido)),
-        { empresaId: empPedido, excluirPedidoId: pedido.id }
+        montarFonteCompromisso(empPedido, { excluirPedidoId: pedido.id })
       );
       if (!checkReenvio.ok) {
         return res.status(409).json({
@@ -9768,8 +10032,11 @@ Se algum campo não for identificado no documento, retorne null para ele.`;
       const checkDespacho = validarDisponibilidadeItens(
         itensDespacho,
         produtos.filter((p) => !empId || belongsToTenant(p.empresaId, empId)),
-        pedidos.filter((p) => (!empId || belongsToTenant(p.empresaId, empId)) && !idsExcluir.has(p.id)),
-        { empresaId: empId || entregador.empresaId || null }
+        montarFonteCompromisso(empId || entregador.empresaId || null, {
+          pedidos: pedidos.filter(
+            (p) => (!empId || belongsToTenant(p.empresaId, empId)) && !idsExcluir.has(p.id)
+          ),
+        })
       );
       // No despacho o estoque físico precisa cobrir a soma (comprometido já era desses pedidos).
       // Revalida contra o físico puro:

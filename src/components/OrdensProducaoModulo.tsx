@@ -467,6 +467,9 @@ export const OrdensProducaoModulo: React.FC<Props> = ({
             const isFritura = op.status === 'FRITURA';
             const isConcluida = op.status === 'CONCLUIDA';
             const isCancelada = op.status === 'CANCELADA';
+            const insumosComprometidos =
+              (isPlanejada || isPreparo || isFritura) &&
+              (op.insumos || []).some((ins) => !ins.baixado && Number(ins.quantidadeNecessaria) > 0);
 
             return (
               <div
@@ -517,6 +520,11 @@ export const OrdensProducaoModulo: React.FC<Props> = ({
                     <div className="text-xs font-bold text-slate-600 mt-0.5">
                       Lote: <span className="text-slate-900 font-extrabold">{op.quantidadePlanejada} {op.unidadeMedida}</span>
                     </div>
+                    {insumosComprometidos && (
+                      <div className="mt-1.5 inline-flex items-center gap-1 px-2 py-0.5 rounded-lg text-[10px] font-bold bg-violet-50 text-violet-800 border border-violet-200">
+                        Insumos comprometidos no estoque
+                      </div>
+                    )}
                   </div>
 
                   {/* Informações de Origem e Cliente */}
