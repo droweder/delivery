@@ -1,4 +1,14 @@
-import type { Cliente, Empresa, Entregador, ItemPedido, Pedido, PedidoRecorrente, TipoVasilhame } from '../types';
+import type {
+  Cliente,
+  Empresa,
+  Entregador,
+  ItemPedido,
+  Pedido,
+  PedidoRecorrente,
+  Produto,
+  StatusPedido,
+  TipoVasilhame,
+} from '../types';
 
 export const NOMES_DIA_SEMANA = ['domingo', 'segunda', 'terça', 'quarta', 'quinta', 'sexta', 'sábado'] as const;
 
@@ -400,4 +410,124 @@ export function empresaExibeProdutosSemEstoque(empresa?: Pick<Empresa, 'configur
 
 export function produtoTemEstoqueCheio(produto?: { estoqueCheio?: number | null } | null): boolean {
   return Number(produto?.estoqueCheio || 0) > 0;
+}
+
+/**
+ * Status em que o pedido ainda não baixou o estoque físico, mas já compromete a disponibilidade
+ * (emissão no PDV / fila / devolvido para correção aguardando reenvio).
+ */
+export const STATUS_COMPROMETE_ESTOQUE: ReadonlySet<StatusPedido> = new Set([
+  'PENDENTE',
+  'DEVOLVIDO_CORRECAO',
+]);
+
+export function pedidoComprometeEstoque(pedido?: Pick<Pedido, 'status'> | null): boolean {
+  return Boolean(pedido && STATUS_COMPROMETE_ESTOQUE.has(pedido.status));
+}
+
+export function quantidadeComprometidaProduto(
+  pedidos: Array<Pick<Pedido, 'id' | 'empresaId' | 'status' | 'itens'>>,
+  produtoId: string,
+  opts?: { empresaId?: string | null; excluirPedidoId?: string | null }
+): number {
+  if (!produtoId) return 0;
+  const empId = opts?.empresaId || null;
+  const excluir = opts?.excluirPedidoId || null;
+  let total = 0;
+  for (const pedido of pedidos || []) {
+    if (!pedidoComprometeEstoque(pedido)) continue;
+    if (excluir && pedido.id === excluir) continue;
+    if (empId && pedido.empresaId && pedido.empresaId !== empId) continue;
+    for (const item of pedido.itens || []) {
+      if (item.produtoId !== produtoId) continue;
+      total += Math.max(0, Number(item.quantidade) || 0);
+    }
+  }
+  return total;
+}
+
+/** Estoque físico menos o já comprometido por pedidos em emissão. */
+export function estoqueDisponivelProduto(
+  produto: Pick<Produto, 'id' | 'estoqueCheio' | 'empresaId'> | null | undefined,
+  pedidos: Array<Pick<Pedido, 'id' | 'empresaId' | 'status' | 'itens'>>,
+  opts?: { empresaId?: string | null; excluirPedidoId?: string | null }
+): number {
+  if (!produto) return 0;
+  const fisico = Math.max(0, Number(produto.estoqueCheio) || 0);
+  const comprometido = quantidadeComprometidaProduto(pedidos, produto.id, {
+    empresaId: opts?.empresaId || produto.empresaId || null,
+    excluirPedidoId: opts?.excluirPedidoId,
+  });
+  return Math.max(0, fisico - comprometido);
+}
+
+export interface ItemValidacaoEstoque {
+  produtoId: string;
+  quantidade: number;
+  nomeProduto?: string;
+}
+
+export interface ResultadoValidacaoEstoque {
+  ok: boolean;
+  erros: string[];
+  detalhes: Array<{
+    produtoId: string;
+    nome: string;
+    solicitado: number;
+    fisico: number;
+    comprometido: number;
+    disponivel: number;
+  }>;
+}
+
+/** Valida se a quantidade solicitada cabe no disponível (físico − comprometido). */
+export function validarDisponibilidadeItens(
+  itens: ItemValidacaoEstoque[],
+  produtosCatalogo: Array<Pick<Produto, 'id' | 'nome' | 'estoqueCheio' | 'empresaId'>>,
+  pedidos: Array<Pick<Pedido, 'id' | 'empresaId' | 'status' | 'itens'>>,
+  opts?: { empresaId?: string | null; excluirPedidoId?: string | null }
+): ResultadoValidacaoEstoque {
+  const demanda = new Map<string, { quantidade: number; nome?: string }>();
+  for (const item of itens || []) {
+    const qtd = Math.max(0, Number(item.quantidade) || 0);
+    if (!item.produtoId || qtd <= 0) continue;
+    const atual = demanda.get(item.produtoId) || { quantidade: 0, nome: item.nomeProduto };
+    atual.quantidade += qtd;
+    if (item.nomeProduto) atual.nome = item.nomeProduto;
+    demanda.set(item.produtoId, atual);
+  }
+
+  const erros: string[] = [];
+  const detalhes: ResultadoValidacaoEstoque['detalhes'] = [];
+
+  for (const [produtoId, info] of demanda.entries()) {
+    const prod = produtosCatalogo.find((p) => p.id === produtoId);
+    const nome = info.nome || prod?.nome || produtoId;
+    const fisico = Math.max(0, Number(prod?.estoqueCheio) || 0);
+    const comprometido = quantidadeComprometidaProduto(pedidos, produtoId, opts);
+    const disponivel = Math.max(0, fisico - comprometido);
+    detalhes.push({
+      produtoId,
+      nome,
+      solicitado: info.quantidade,
+      fisico,
+      comprometido,
+      disponivel,
+    });
+    if (!prod) {
+      erros.push(`Produto inválido ou removido do catálogo (${nome}).`);
+      continue;
+    }
+    if (info.quantidade > disponivel) {
+      const extra =
+        comprometido > 0
+          ? ` (${comprometido} já comprometido(s) em pedidos em emissão; físico: ${fisico})`
+          : ` (físico: ${fisico})`;
+      erros.push(
+        `"${nome}": solicitado ${info.quantidade}, disponível ${disponivel}${extra}.`
+      );
+    }
+  }
+
+  return { ok: erros.length === 0, erros, detalhes };
 }

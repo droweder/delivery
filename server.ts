@@ -90,6 +90,8 @@ import {
   pedidoDentroDaJanela,
   somarCarga,
   unificarSaldoCasco,
+  estoqueDisponivelProduto,
+  validarDisponibilidadeItens,
   valorFiadoDePagamentos,
 } from './src/lib/operacaoRegras.js';
 
@@ -5599,6 +5601,28 @@ Se algum campo não for identificado no documento, retorne null para ele.`;
 
       // 1. Dá baixa automática nos insumos e registra movimentação de consumo
       const insumos = ordensProducaoInsumos.filter((ins) => ins.ordemProducaoId === op.id);
+      const faltasInsumo: string[] = [];
+      for (const ins of insumos) {
+        if (ins.baixado) continue;
+        const insProd = produtos.find((p) => p.id === ins.insumoId);
+        const disponivel = estoqueDisponivelProduto(
+          insProd,
+          pedidos.filter((p) => !empId || belongsToTenant(p.empresaId, empId)),
+          { empresaId: empId || op.empresaId || null }
+        );
+        if (!insProd || disponivel < ins.quantidadeNecessaria) {
+          faltasInsumo.push(
+            `"${ins.insumoNome || insProd?.nome || ins.insumoId}": precisa ${ins.quantidadeNecessaria}, disponível ${disponivel}`
+          );
+        }
+      }
+      if (faltasInsumo.length > 0) {
+        return res.status(409).json({
+          error: `Insumos insuficientes para concluir a OP: ${faltasInsumo.join('; ')}`,
+          codigo: 'ESTOQUE_INSUFICIENTE',
+        });
+      }
+
       for (const ins of insumos) {
         if (!ins.baixado) {
           ins.baixado = true;
@@ -8721,6 +8745,62 @@ Se algum campo não for identificado no documento, retorne null para ele.`;
 
     // Se itens foram alterados, recalcula
     if (Array.isArray(itens)) {
+      const empPedido = pedido.empresaId || empId || 'emp1';
+      // Pedidos em emissão ainda não baixaram estoque: validar disponibilidade excl. este pedido.
+      // Pedidos já despachados: validar apenas o delta adicional vs. itens atuais.
+      const itensNovosNorm = itens.map((item: any) => ({
+        produtoId: item.produtoId,
+        quantidade: Number(item.quantidade) || 1,
+        nomeProduto: item.nomeProduto,
+      }));
+
+      if (pedido.status === 'PENDENTE' || pedido.status === 'DEVOLVIDO_CORRECAO') {
+        const checkEdit = validarDisponibilidadeItens(
+          itensNovosNorm,
+          produtos.filter((p) => belongsToTenant(p.empresaId, empPedido)),
+          pedidos.filter((p) => belongsToTenant(p.empresaId, empPedido)),
+          { empresaId: empPedido, excluirPedidoId: pedido.id }
+        );
+        if (!checkEdit.ok) {
+          return res.status(409).json({
+            error: `Estoque insuficiente para o ajuste: ${checkEdit.erros.join(' ')}`,
+            codigo: 'ESTOQUE_INSUFICIENTE',
+            detalhes: checkEdit.detalhes,
+          });
+        }
+      } else if (pedido.status === 'EM_ROTA') {
+        const demandaExtra = new Map<string, { quantidade: number; nome?: string }>();
+        for (const item of itensNovosNorm) {
+          const atual = demandaExtra.get(item.produtoId) || { quantidade: 0, nome: item.nomeProduto };
+          atual.quantidade += item.quantidade;
+          if (item.nomeProduto) atual.nome = item.nomeProduto;
+          demandaExtra.set(item.produtoId, atual);
+        }
+        for (const it of pedido.itens || []) {
+          const atual = demandaExtra.get(it.produtoId);
+          if (!atual) continue;
+          atual.quantidade -= Math.max(0, Number(it.quantidade) || 0);
+        }
+        const extras = Array.from(demandaExtra.entries())
+          .filter(([, v]) => v.quantidade > 0)
+          .map(([produtoId, v]) => ({ produtoId, quantidade: v.quantidade, nomeProduto: v.nome }));
+        if (extras.length > 0) {
+          const checkExtra = validarDisponibilidadeItens(
+            extras,
+            produtos.filter((p) => belongsToTenant(p.empresaId, empPedido)),
+            pedidos.filter((p) => belongsToTenant(p.empresaId, empPedido)),
+            { empresaId: empPedido }
+          );
+          if (!checkExtra.ok) {
+            return res.status(409).json({
+              error: `Estoque insuficiente para aumentar itens em rota: ${checkExtra.erros.join(' ')}`,
+              codigo: 'ESTOQUE_INSUFICIENTE',
+              detalhes: checkExtra.detalhes,
+            });
+          }
+        }
+      }
+
       let subtotal = 0;
       const itensProcessados: ItemPedido[] = itens.map((item: any, idx: number) => {
         const prod = produtos.find((p) => p.id === item.produtoId);
@@ -8746,6 +8826,57 @@ Se algum campo não for identificado no documento, retorne null para ele.`;
           vasilhamesPendentes: item.vasilhamesPendentes ?? 0,
         };
       });
+
+      // Se o pedido já estava EM_ROTA e a quantidade aumentou, baixa o delta agora
+      if (pedido.status === 'EM_ROTA') {
+        const qtdAntes = new Map<string, number>();
+        for (const it of pedido.itens || []) {
+          qtdAntes.set(it.produtoId, (qtdAntes.get(it.produtoId) || 0) + Math.max(0, Number(it.quantidade) || 0));
+        }
+        const qtdDepois = new Map<string, number>();
+        for (const it of itensProcessados) {
+          qtdDepois.set(it.produtoId, (qtdDepois.get(it.produtoId) || 0) + Math.max(0, Number(it.quantidade) || 0));
+        }
+        for (const [produtoId, qtdNova] of qtdDepois.entries()) {
+          const delta = qtdNova - (qtdAntes.get(produtoId) || 0);
+          if (delta > 0) {
+            registrarMovimentacaoEstoque({
+              produtoId,
+              tipoMovimentacao: 'DESPACHO_ROTA',
+              deltaCheio: -delta,
+              deltaVazio: 0,
+              pedidoId: pedido.id,
+              pedidoCodigo: pedido.codigo,
+              usuarioResponsavel: (req as any).user?.nome || 'Gerência',
+              motivo: `Ajuste de itens em rota no pedido ${pedido.codigo} (+${delta})`,
+            });
+          } else if (delta < 0) {
+            registrarMovimentacaoEstoque({
+              produtoId,
+              tipoMovimentacao: 'RETORNO_ROTA',
+              deltaCheio: Math.abs(delta),
+              deltaVazio: 0,
+              pedidoId: pedido.id,
+              pedidoCodigo: pedido.codigo,
+              usuarioResponsavel: (req as any).user?.nome || 'Gerência',
+              motivo: `Ajuste de itens em rota no pedido ${pedido.codigo} (${delta})`,
+            });
+          }
+        }
+        for (const [produtoId, qtdAntiga] of qtdAntes.entries()) {
+          if (qtdDepois.has(produtoId)) continue;
+          registrarMovimentacaoEstoque({
+            produtoId,
+            tipoMovimentacao: 'RETORNO_ROTA',
+            deltaCheio: qtdAntiga,
+            deltaVazio: 0,
+            pedidoId: pedido.id,
+            pedidoCodigo: pedido.codigo,
+            usuarioResponsavel: (req as any).user?.nome || 'Gerência',
+            motivo: `Remoção de item em rota no pedido ${pedido.codigo}`,
+          });
+        }
+      }
 
       pedido.itens = itensProcessados;
       pedido.subtotal = subtotal;
@@ -9072,6 +9203,24 @@ Se algum campo não for identificado no documento, retorne null para ele.`;
         if (!prodCheck) {
           return res.status(400).json({ error: `Produto inválido ou não pertence à empresa (${item.produtoId}).` });
         }
+      }
+
+      // Estoque disponível = físico − comprometido por pedidos em emissão (PENDENTE / DEVOLVIDO_CORRECAO)
+      const checkEstoque = validarDisponibilidadeItens(
+        (itens || []).map((item: any) => ({
+          produtoId: item.produtoId,
+          quantidade: Number(item.quantidade) || 0,
+        })),
+        produtos.filter((p) => belongsToTenant(p.empresaId, empId)),
+        pedidos.filter((p) => belongsToTenant(p.empresaId, empId)),
+        { empresaId: empId }
+      );
+      if (!checkEstoque.ok) {
+        return res.status(409).json({
+          error: `Estoque insuficiente para concluir a venda: ${checkEstoque.erros.join(' ')}`,
+          codigo: 'ESTOQUE_INSUFICIENTE',
+          detalhes: checkEstoque.detalhes,
+        });
       }
 
       let subtotal = 0;
@@ -9404,6 +9553,25 @@ Se algum campo não for identificado no documento, retorne null para ele.`;
     }
 
     if (Array.isArray(itens)) {
+      const empPedido = pedido.empresaId || empId || 'emp1';
+      const checkCorrigir = validarDisponibilidadeItens(
+        itens.map((item: any) => ({
+          produtoId: item.produtoId,
+          quantidade: Number(item.quantidade) || 1,
+          nomeProduto: item.nomeProduto,
+        })),
+        produtos.filter((p) => belongsToTenant(p.empresaId, empPedido)),
+        pedidos.filter((p) => belongsToTenant(p.empresaId, empPedido)),
+        { empresaId: empPedido, excluirPedidoId: pedido.id }
+      );
+      if (!checkCorrigir.ok) {
+        return res.status(409).json({
+          error: `Estoque insuficiente para reenviar o pedido: ${checkCorrigir.erros.join(' ')}`,
+          codigo: 'ESTOQUE_INSUFICIENTE',
+          detalhes: checkCorrigir.detalhes,
+        });
+      }
+
       let subtotal = 0;
       pedido.itens = itens.map((item: any, idx: number) => {
         const prod = produtos.find((p) => p.id === item.produtoId);
@@ -9428,6 +9596,26 @@ Se algum campo não for identificado no documento, retorne null para ele.`;
         };
       });
       pedido.subtotal = subtotal;
+    } else {
+      // Mesmo sem alterar itens, o reenvio recompromete o estoque (DEVOLVIDO → PENDENTE/EM_ROTA)
+      const empPedido = pedido.empresaId || empId || 'emp1';
+      const checkReenvio = validarDisponibilidadeItens(
+        (pedido.itens || []).map((it) => ({
+          produtoId: it.produtoId,
+          quantidade: Number(it.quantidade) || 0,
+          nomeProduto: it.nomeProduto,
+        })),
+        produtos.filter((p) => belongsToTenant(p.empresaId, empPedido)),
+        pedidos.filter((p) => belongsToTenant(p.empresaId, empPedido)),
+        { empresaId: empPedido, excluirPedidoId: pedido.id }
+      );
+      if (!checkReenvio.ok) {
+        return res.status(409).json({
+          error: `Estoque insuficiente para reenviar o pedido: ${checkReenvio.erros.join(' ')}`,
+          codigo: 'ESTOQUE_INSUFICIENTE',
+          detalhes: checkReenvio.detalhes,
+        });
+      }
     }
 
     if (typeof taxaEntrega === 'number') pedido.taxaEntrega = Math.max(0, taxaEntrega);
@@ -9561,6 +9749,52 @@ Se algum campo não for identificado no documento, retorne null para ele.`;
     const avisoCapacidade = excessoDeCapacidade(cargaNova, entregador);
     if (avisoCapacidade && empDespacho?.configuracoes?.bloquearDespachoAcimaCapacidade) {
       return res.status(400).json({ error: avisoCapacidade });
+    }
+
+    // Antes de despachar, garante estoque físico suficiente para pedidos que ainda vão baixar estoque.
+    // Exclui os próprios pedidos da lista (eles já estavam comprometidos na emissão).
+    const aBaixar = selecionados.filter(
+      (p) => p.status === 'PENDENTE' || p.status === 'DEVOLVIDO_CORRECAO'
+    );
+    if (aBaixar.length > 0) {
+      const itensDespacho = aBaixar.flatMap((p) =>
+        (p.itens || []).map((it) => ({
+          produtoId: it.produtoId,
+          quantidade: Number(it.quantidade) || 0,
+          nomeProduto: it.nomeProduto,
+        }))
+      );
+      const idsExcluir = new Set(aBaixar.map((p) => p.id));
+      const checkDespacho = validarDisponibilidadeItens(
+        itensDespacho,
+        produtos.filter((p) => !empId || belongsToTenant(p.empresaId, empId)),
+        pedidos.filter((p) => (!empId || belongsToTenant(p.empresaId, empId)) && !idsExcluir.has(p.id)),
+        { empresaId: empId || entregador.empresaId || null }
+      );
+      // No despacho o estoque físico precisa cobrir a soma (comprometido já era desses pedidos).
+      // Revalida contra o físico puro:
+      const demanda = new Map<string, { qtd: number; nome: string }>();
+      for (const it of itensDespacho) {
+        const cur = demanda.get(it.produtoId) || { qtd: 0, nome: it.nomeProduto || it.produtoId };
+        cur.qtd += it.quantidade;
+        if (it.nomeProduto) cur.nome = it.nomeProduto;
+        demanda.set(it.produtoId, cur);
+      }
+      const errosFisico: string[] = [];
+      for (const [produtoId, info] of demanda.entries()) {
+        const prod = produtos.find((p) => p.id === produtoId);
+        const fisico = Math.max(0, Number(prod?.estoqueCheio) || 0);
+        if (info.qtd > fisico) {
+          errosFisico.push(`"${info.nome}": necessário ${info.qtd}, físico ${fisico}.`);
+        }
+      }
+      if (errosFisico.length > 0) {
+        return res.status(409).json({
+          error: `Estoque físico insuficiente para despachar: ${errosFisico.join(' ')}`,
+          codigo: 'ESTOQUE_INSUFICIENTE',
+          detalhes: checkDespacho.detalhes,
+        });
+      }
     }
 
     const pedidosAtualizados: Pedido[] = [];
