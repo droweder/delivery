@@ -6261,11 +6261,251 @@ Se algum campo não for identificado no documento, retorne null para ele.`;
   });
 
   // 2. Bairros e Taxas de Entrega
+  const cacheBairrosCidade = new Map<string, { nomes: string[]; em: number }>();
+  const OVERPASS_MIRRORS = [
+    'https://overpass-api.de/api/interpreter',
+    'https://overpass.kumi.systems/api/interpreter',
+  ];
+
+  function normalizarNomeBairro(nome: string): string {
+    return String(nome || '')
+      .normalize('NFD')
+      .replace(/[\u0300-\u036f]/g, '')
+      .trim()
+      .toLowerCase()
+      .replace(/\s+/g, ' ');
+  }
+
+  function nomeBairroImportavel(nome: string): boolean {
+    const limpo = String(nome || '').trim();
+    if (limpo.length < 2 || limpo.length > 80) return false;
+    if (/^(condom[ií]nio|loteamento|residencial|conjunto)\b/i.test(limpo)) return false;
+    return true;
+  }
+
+  async function localizarMunicipioOsm(cidade: string, estado: string): Promise<{ areaId: number; rotulo: string } | null> {
+    const consultas = [
+      `${cidade}, ${estado}, Brasil`,
+      `${cidade}, Brasil`,
+    ];
+    for (const consulta of consultas) {
+      try {
+        const resp = await fetch(
+          `https://nominatim.openstreetmap.org/search?format=json&addressdetails=1&limit=5&q=${encodeURIComponent(consulta)}`,
+          { headers: { 'User-Agent': 'DeliveryApp/1.0 (contact@droweder.com.br)', 'Accept-Language': 'pt-BR' } }
+        );
+        if (!resp.ok) continue;
+        const lista = await resp.json();
+        if (!Array.isArray(lista) || lista.length === 0) continue;
+        const uf = String(estado || '').trim().toUpperCase();
+        const escolhido =
+          lista.find((item: any) => {
+            const addr = item?.address || {};
+            const estadoItem = String(addr['ISO3166-2-lvl4'] || '').toUpperCase();
+            const tipoOk =
+              item?.addresstype === 'municipality' ||
+              item?.addresstype === 'city' ||
+              item?.type === 'administrative' ||
+              item?.class === 'boundary';
+            const ufOk = !uf || estadoItem === `BR-${uf}` || String(addr.state_code || '').toUpperCase() === uf;
+            return tipoOk && ufOk && item?.osm_type === 'relation' && Number(item?.osm_id) > 0;
+          }) ||
+          lista.find((item: any) => item?.osm_type === 'relation' && Number(item?.osm_id) > 0) ||
+          null;
+        if (!escolhido) continue;
+        const osmId = Number(escolhido.osm_id);
+        if (!Number.isFinite(osmId) || osmId <= 0) continue;
+        return {
+          areaId: 3600000000 + osmId,
+          rotulo: String(escolhido.display_name || `${cidade}/${estado}`),
+        };
+      } catch {
+        // tenta próxima consulta
+      }
+    }
+    return null;
+  }
+
+  async function consultarNomesBairrosCidade(cidade: string, estado: string): Promise<string[]> {
+    const chave = `${normalizarNomeBairro(cidade)}|${String(estado || '').trim().toUpperCase()}`;
+    const emCache = cacheBairrosCidade.get(chave);
+    if (emCache && Date.now() - emCache.em < 6 * 60 * 60 * 1000) {
+      return emCache.nomes;
+    }
+
+    const municipio = await localizarMunicipioOsm(cidade, estado);
+    if (!municipio) {
+      throw new Error(`Não foi possível localizar a cidade ${cidade}/${estado}.`);
+    }
+
+    const consultaPrincipal = `[out:json][timeout:60];
+area(${municipio.areaId})->.a;
+(
+  nwr(area.a)["place"="suburb"];
+  nwr(area.a)["place"="quarter"];
+);
+out tags;`;
+
+    const consultaAmpliada = `[out:json][timeout:60];
+area(${municipio.areaId})->.a;
+(
+  nwr(area.a)["place"="suburb"];
+  nwr(area.a)["place"="quarter"];
+  nwr(area.a)["place"="neighbourhood"];
+);
+out tags;`;
+
+    async function executarConsulta(consulta: string): Promise<any[]> {
+      let ultimoErro: Error | null = null;
+      for (const mirror of OVERPASS_MIRRORS) {
+        try {
+          const resp = await fetch(mirror, {
+            method: 'POST',
+            headers: {
+              'Content-Type': 'application/x-www-form-urlencoded;charset=UTF-8',
+              'User-Agent': 'DeliveryApp/1.0 (contact@droweder.com.br)',
+            },
+            body: `data=${encodeURIComponent(consulta)}`,
+          });
+          if (!resp.ok) {
+            ultimoErro = new Error(`Falha ao consultar mapa (${resp.status}).`);
+            continue;
+          }
+          const dados = await resp.json();
+          return Array.isArray(dados?.elements) ? dados.elements : [];
+        } catch (err: any) {
+          ultimoErro = err instanceof Error ? err : new Error(String(err?.message || err));
+        }
+      }
+      throw ultimoErro || new Error('Não foi possível consultar os bairros da cidade no momento.');
+    }
+
+    function extrairNomes(elementos: any[]): string[] {
+      const mapa = new Map<string, string>();
+      for (const el of elementos) {
+        const tags = el?.tags || {};
+        const nome = String(tags['name:pt'] || tags.name || '').trim();
+        if (!nomeBairroImportavel(nome)) continue;
+        const chaveNome = normalizarNomeBairro(nome);
+        if (!chaveNome || mapa.has(chaveNome)) continue;
+        mapa.set(chaveNome, nome.toLocaleUpperCase('pt-BR'));
+      }
+      return Array.from(mapa.values()).sort((a, b) => a.localeCompare(b, 'pt-BR'));
+    }
+
+    let nomes = extrairNomes(await executarConsulta(consultaPrincipal));
+    if (nomes.length < 3) {
+      nomes = extrairNomes(await executarConsulta(consultaAmpliada));
+    }
+    if (nomes.length === 0) {
+      throw new Error(`Nenhum bairro encontrado para ${cidade}/${estado}.`);
+    }
+
+    cacheBairrosCidade.set(chave, { nomes, em: Date.now() });
+    return nomes;
+  }
+
   app.get('/api/bairros', requireModule('delivery_rotas'), async (req, res) => {
     const bList = await getFreshBairros();
     const empId = getTargetEmpresaId(req);
     const resultado = empId ? bList.filter((b) => (b.empresaId || 'emp1') === empId) : bList;
     res.json(resultado);
+  });
+
+  app.post('/api/bairros/importar-cidade', requireModule('delivery_rotas'), requirePermission('acessarCadastros'), async (req, res) => {
+    try {
+      const empId = getTargetEmpresaId(req) || 'emp1';
+      await Promise.all([getFreshBairros(), getFreshEmpresas()]);
+      const empresa = empresas.find((e) => e.id === empId);
+      const cidade = String(req.body?.cidade || empresa?.cidade || '').trim();
+      const estado = String(req.body?.estado || empresa?.estado || '').trim().toUpperCase();
+      if (!cidade || estado.length !== 2) {
+        return res.status(400).json({
+          error: 'Informe a cidade e o estado (UF) da empresa para importar os bairros.',
+        });
+      }
+
+      const taxaPadraoEmpresa = Number(
+        req.body?.taxaEntrega ??
+          empresa?.configuracoes?.cobrarTaxaEntregaPadrao ??
+          (empresa as any)?.taxaEntregaPadrao ??
+          5
+      );
+      const tempoPadraoEmpresa = Number(
+        req.body?.tempoMedioMin ??
+          (empresa as any)?.tempoMedioEntregaMin ??
+          25
+      );
+      const taxaEntrega = Number.isFinite(taxaPadraoEmpresa) ? taxaPadraoEmpresa : 5;
+      const tempoMedioMin = Number.isFinite(tempoPadraoEmpresa) && tempoPadraoEmpresa > 0 ? tempoPadraoEmpresa : 25;
+
+      const nomes = await consultarNomesBairrosCidade(cidade, estado);
+      const existentes = bairros.filter((b) => (b.empresaId || 'emp1') === empId);
+      const chavesExistentes = new Set(existentes.map((b) => normalizarNomeBairro(b.nome)));
+
+      const novos: BairroTaxa[] = [];
+      const agora = Date.now();
+      for (let i = 0; i < nomes.length; i += 1) {
+        const nome = nomes[i];
+        const chave = normalizarNomeBairro(nome);
+        if (!chave || chavesExistentes.has(chave)) continue;
+        chavesExistentes.add(chave);
+        novos.push({
+          id: `b_${agora}_${i}_${Math.random().toString(36).slice(2, 7)}`,
+          empresaId: empId,
+          nome,
+          taxaEntrega,
+          tempoMedioMin,
+          ativo: true,
+        });
+      }
+
+      if (novos.length > 0) {
+        bairros.push(...novos);
+        try {
+          const supabase = getSupabase();
+          if (supabase) {
+            const lote = 100;
+            for (let i = 0; i < novos.length; i += lote) {
+              const fatia = novos.slice(i, i + lote);
+              const { error } = await supabase.from('bairros_taxas').upsert(
+                fatia.map((b) => ({
+                  id: b.id,
+                  empresa_id: b.empresaId,
+                  nome: b.nome,
+                  taxa_entrega: b.taxaEntrega,
+                  taxa: b.taxaEntrega,
+                  tempo_medio_min: b.tempoMedioMin,
+                  prazo_estimado: b.tempoMedioMin,
+                  ativo: b.ativo,
+                  status: b.ativo ? 'ATIVO' : 'INATIVO',
+                }))
+              );
+              if (error) {
+                console.warn('[Supabase Sync] Erro importar bairros:', error.message);
+              }
+            }
+          }
+        } catch (err: any) {
+          console.warn('[Supabase Sync] Erro importar bairros:', err?.message || err);
+        }
+      }
+
+      res.json({
+        sucesso: true,
+        cidade,
+        estado,
+        encontrados: nomes.length,
+        importados: novos.length,
+        ignorados: nomes.length - novos.length,
+        bairros: novos,
+      });
+    } catch (err: any) {
+      console.error('[Bairros] importar-cidade:', err?.message || err);
+      res.status(502).json({
+        error: err?.message || 'Não foi possível importar os bairros desta cidade agora.',
+      });
+    }
   });
 
   app.post('/api/bairros', requireModule('delivery_rotas'), requirePermission('acessarCadastros'), async (req, res) => {
@@ -13898,8 +14138,11 @@ Se algum campo não for identificado no documento, retorne null para ele.`;
           res.sendFile(path.join(distPath, 'index.html'));
         });
       }
-      app.listen(PORT, '0.0.0.0', async () => {
-  await syncFromSupabase();
+      // Sem host explícito: Node faz dual-stack (:: + IPv4) quando IPv6 existe.
+      // Bind só em 0.0.0.0 quebrava browsers que resolvem localhost -> ::1
+      // (ERR_CONNECTION_REFUSED na tela de login /api/*).
+      app.listen(PORT, async () => {
+        await syncFromSupabase();
         console.log(`🚀 Disk Entrega Server rodando em http://localhost:${PORT}`);
       });
     })();
