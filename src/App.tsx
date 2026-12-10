@@ -813,6 +813,40 @@ export default function App() {
     await carregarDadosServidor();
   };
 
+  const handleImportarBairrosCidade = async (params?: {
+    cidade?: string;
+    estado?: string;
+    taxaEntrega?: number;
+    tempoMedioMin?: number;
+  }) => {
+    const res = await authFetch('/api/bairros/importar-cidade', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        cidade: params?.cidade || empresaAtual?.cidade,
+        estado: params?.estado || empresaAtual?.estado,
+        taxaEntrega:
+          params?.taxaEntrega ??
+          empresaAtual?.configuracoes?.cobrarTaxaEntregaPadrao ??
+          5,
+        tempoMedioMin: params?.tempoMedioMin ?? 25,
+      }),
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) {
+      throw new Error(data.error || 'Erro ao importar bairros da cidade');
+    }
+    await carregarDadosServidor();
+    return data as {
+      sucesso: boolean;
+      cidade: string;
+      estado: string;
+      encontrados: number;
+      importados: number;
+      ignorados: number;
+    };
+  };
+
   const handleSalvarUsuario = async (usuario: Partial<Usuario> & { id?: string }) => {
     const isEdicao = Boolean(usuario.id && usuarios.some((u) => u.id === usuario.id));
     const url = isEdicao ? `/api/usuarios/${usuario.id}` : '/api/usuarios';
@@ -1376,6 +1410,7 @@ export default function App() {
                     onExcluirEntregador={handleExcluirEntregador}
                     onSalvarBairro={handleSalvarBairro}
                     onExcluirBairro={handleExcluirBairro}
+                    onImportarBairrosCidade={handleImportarBairrosCidade}
                     onSalvarVeiculo={handleSalvarVeiculo}
                     onExcluirVeiculo={handleExcluirVeiculo}
                     onSalvarColaborador={handleSalvarColaborador}

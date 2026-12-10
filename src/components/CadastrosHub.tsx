@@ -123,6 +123,18 @@ interface Props {
   onExcluirEntregador: (id: string) => Promise<void>;
   onSalvarBairro: (bairro: Partial<BairroTaxa> & { id?: string }) => Promise<void>;
   onExcluirBairro: (id: string) => Promise<void>;
+  onImportarBairrosCidade?: (params?: {
+    cidade?: string;
+    estado?: string;
+    taxaEntrega?: number;
+    tempoMedioMin?: number;
+  }) => Promise<{
+    cidade: string;
+    estado: string;
+    encontrados: number;
+    importados: number;
+    ignorados: number;
+  }>;
   onSalvarVeiculo?: (veiculo: Partial<Veiculo>) => Promise<void>;
   onExcluirVeiculo?: (id: string) => Promise<void>;
   onSalvarColaborador?: (colab: Partial<Colaborador>) => Promise<void>;
@@ -218,6 +230,7 @@ export const CadastrosHub: React.FC<Props> = ({
   onExcluirEntregador,
   onSalvarBairro,
   onExcluirBairro,
+  onImportarBairrosCidade,
   onSalvarVeiculo = async () => {},
   onExcluirVeiculo = async () => {},
   onSalvarColaborador = async () => {},
@@ -277,6 +290,7 @@ export const CadastrosHub: React.FC<Props> = ({
   const clienteModalAberto = Boolean(clienteModal);
   const [entregadorModal, setEntregadorModal] = useState<Partial<Entregador> | null>(null);
   const [bairroModal, setBairroModal] = useState<Partial<BairroTaxa> | null>(null);
+  const [importandoBairrosCidade, setImportandoBairrosCidade] = useState(false);
 
   // Filtro por Tipo de Produto
   const [filtroTipoProduto, setFiltroTipoProduto] = useState<string>('TODOS');
@@ -667,6 +681,51 @@ export const CadastrosHub: React.FC<Props> = ({
     }
   };
 
+  const handleImportarBairrosDaCidade = async () => {
+    if (!onImportarBairrosCidade) return;
+    const cidade = cidadePadraoEmpresa;
+    const estado = ufPadraoEmpresa;
+    if (!cidade || !estado) {
+      exibirNotificacao('erro', 'Cadastre a cidade e o estado da empresa antes de importar os bairros.');
+      return;
+    }
+    const taxaPadrao = Number(empresaRef?.configuracoes?.cobrarTaxaEntregaPadrao ?? 5);
+    const ok = await confirmDialog({
+      titulo: 'Importar bairros da cidade?',
+      mensagem: `Serão importados os bairros de ${cidade}/${estado}. Bairros já cadastrados serão ignorados. Taxa inicial: ${formatarMoeda(
+        Number.isFinite(taxaPadrao) ? taxaPadrao : 5
+      )} · Tempo médio: 25 min.`,
+      textoConfirmar: 'Importar',
+      variante: 'padrao',
+    });
+    if (!ok) return;
+    try {
+      setImportandoBairrosCidade(true);
+      const resultado = await onImportarBairrosCidade({
+        cidade,
+        estado,
+        taxaEntrega: Number.isFinite(taxaPadrao) ? taxaPadrao : 5,
+        tempoMedioMin: 25,
+      });
+      if (resultado.importados === 0) {
+        exibirNotificacao(
+          'aviso',
+          `Nenhum bairro novo em ${resultado.cidade}/${resultado.estado}. ${resultado.ignorados} já estavam cadastrados.`
+        );
+      } else {
+        exibirNotificacao(
+          'sucesso',
+          `${resultado.importados} bairros importados de ${resultado.cidade}/${resultado.estado}` +
+            (resultado.ignorados > 0 ? ` (${resultado.ignorados} já existiam).` : '.')
+        );
+      }
+    } catch (e: any) {
+      exibirNotificacao('erro', e.message || 'Erro ao importar bairros da cidade');
+    } finally {
+      setImportandoBairrosCidade(false);
+    }
+  };
+
   // --------------------------------------------------------------------------
   // FILTERED DATA
   // --------------------------------------------------------------------------
@@ -945,20 +1004,38 @@ export const CadastrosHub: React.FC<Props> = ({
         )}
 
         {abaAtiva === 'BAIRROS' && (
-          <button
-            onClick={() =>
-              setBairroModal({
-                nome: '',
-                taxaEntrega: 5.0,
-                tempoMedioMin: 25,
-                ativo: true,
-              })
-            }
-            className="px-3 py-1.5 rounded-xl bg-blue-600 hover:bg-blue-500 text-white font-bold text-xs shadow-xs transition-all flex items-center gap-1.5 active:scale-95 shrink-0"
-          >
-            <Plus className="w-3.5 h-3.5" />
-            <span>Novo Bairro</span>
-          </button>
+          <>
+            {onImportarBairrosCidade && (
+              <button
+                type="button"
+                onClick={handleImportarBairrosDaCidade}
+                disabled={importandoBairrosCidade}
+                className="px-3 py-1.5 rounded-xl bg-emerald-600 hover:bg-emerald-500 disabled:opacity-60 text-white font-bold text-xs shadow-xs transition-all flex items-center gap-1.5 active:scale-95 shrink-0 cursor-pointer"
+                title={`Importar bairros de ${cidadePadraoEmpresa}/${ufPadraoEmpresa}`}
+              >
+                {importandoBairrosCidade ? (
+                  <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                ) : (
+                  <Download className="w-3.5 h-3.5" />
+                )}
+                <span>{importandoBairrosCidade ? 'Importando...' : 'Importar da cidade'}</span>
+              </button>
+            )}
+            <button
+              onClick={() =>
+                setBairroModal({
+                  nome: '',
+                  taxaEntrega: 5.0,
+                  tempoMedioMin: 25,
+                  ativo: true,
+                })
+              }
+              className="px-3 py-1.5 rounded-xl bg-blue-600 hover:bg-blue-500 text-white font-bold text-xs shadow-xs transition-all flex items-center gap-1.5 active:scale-95 shrink-0"
+            >
+              <Plus className="w-3.5 h-3.5" />
+              <span>Novo Bairro</span>
+            </button>
+          </>
         )}
       </TopBarActions>
 
