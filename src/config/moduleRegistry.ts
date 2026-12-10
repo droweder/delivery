@@ -82,7 +82,7 @@ export const MODULE_TABS: ModuleTabDefinition[] = [
   {
     id: 'pedidos',
     requiredModule: 'core_pdv',
-    label: 'Gestão de Pedidos',
+    label: 'Pedidos',
     shortLabel: 'Pedidos',
     subtitle: 'Consulta, correção e cancelamento dos pedidos',
     descricao: 'Lista completa de pedidos, com edição e cancelamento',
@@ -94,6 +94,19 @@ export const MODULE_TABS: ModuleTabDefinition[] = [
       u.perfil === 'ADMIN' ||
       u.perfil === 'GERENTE' ||
       Boolean(u.permissoes?.emitirPedidos || u.permissoes?.editarPedidos || u.permissoes?.cancelarPedidos),
+  },
+  {
+    id: 'analise_vendas',
+    requiredModule: 'acerto_financeiro',
+    label: 'Análise de Vendas',
+    shortLabel: 'Análise',
+    subtitle: 'Produtos, horários de pico e rendimento do período',
+    descricao: 'Análise de produtos vendidos, horários e receita',
+    group: 'vendas',
+    icon: FileSpreadsheet,
+    color: 'text-emerald-400',
+    canUserAccess: (u, isSuper) =>
+      isSuper || u.perfil === 'ADMIN' || Boolean(u.permissoes?.verDashboardGerencial),
   },
   {
     id: 'producao',
@@ -211,26 +224,13 @@ export const MODULE_TABS: ModuleTabDefinition[] = [
   {
     id: 'gerencia',
     requiredModule: 'acerto_financeiro',
-    label: 'Dashboard Gerencial',
+    label: 'Indicadores',
     shortLabel: 'Indicadores',
     subtitle: 'Faturamento, volume e meios de pagamento do período',
     descricao: 'Indicadores de vendas e operação',
     group: 'gestao',
     icon: TrendingUp,
     color: 'text-purple-400',
-    canUserAccess: (u, isSuper) =>
-      isSuper || u.perfil === 'ADMIN' || Boolean(u.permissoes?.verDashboardGerencial),
-  },
-  {
-    id: 'analise_vendas',
-    requiredModule: 'acerto_financeiro',
-    label: 'Análise de Vendas',
-    shortLabel: 'Vendas',
-    subtitle: 'Produtos, horários de pico e rendimento do período',
-    descricao: 'Análise de produtos vendidos, horários e receita',
-    group: 'gestao',
-    icon: FileSpreadsheet,
-    color: 'text-emerald-400',
     canUserAccess: (u, isSuper) =>
       isSuper || u.perfil === 'ADMIN' || Boolean(u.permissoes?.verDashboardGerencial),
   },
@@ -441,13 +441,13 @@ export function getFirstAllowedTab(
   const ordemPreferencia: MainTab[] = [
     'pdv',
     'pedidos',
+    'analise_vendas',
     'despacho',
     'acerto',
     'contas_pagar',
     'contas_receber',
     'ger_dre',
     'gerencia',
-    'analise_vendas',
     'ger_produtividade',
     'estoque',
     'vasilhames',

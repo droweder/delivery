@@ -1,4 +1,4 @@
-import React, { useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import {
   BarChart3,
   CalendarDays,
@@ -7,6 +7,7 @@ import {
   DollarSign,
   Download,
   FilterX,
+  Loader2,
   Package,
   Receipt,
   ShoppingBag,
@@ -28,9 +29,7 @@ import {
 } from 'recharts';
 import {
   CategoriaProduto,
-  FormaPagamento,
   OrigemCanalPedido,
-  Pedido,
   Produto,
   StatusPedido,
 } from '../types';
@@ -39,7 +38,6 @@ import { DataTable, DataTableColumn } from './DataTable';
 import { TopBarActions } from './TopBarPortal';
 
 interface Props {
-  pedidos: Pedido[];
   produtos: Produto[];
 }
 
@@ -48,7 +46,12 @@ type BaseTemporal = 'criadoEm' | 'entregueEm' | 'concluidoEm';
 type StatusFiltro = 'validos' | 'TODOS' | StatusPedido;
 type MetricaHora = 'pedidos' | 'receita';
 
-type LimitesPeriodo = { inicio: Date; fim: Date } | null;
+type AnaliseKpis = {
+  receita: number;
+  totalPedidos: number;
+  ticketMedio: number;
+  itensVendidos: number;
+};
 
 type RankingProduto = {
   produtoId: string;
@@ -59,11 +62,19 @@ type RankingProduto = {
   pedidos: number;
 };
 
-type KpisResumo = {
-  receita: number;
-  totalPedidos: number;
-  ticketMedio: number;
-  itensVendidos: number;
+type AnaliseResposta = {
+  kpis: AnaliseKpis;
+  kpisAnterior: AnaliseKpis | null;
+  porHora: Array<{ hora: string; pedidos: number; receita: number }>;
+  porDiaSemana: Array<{ dia: number; nome: string; pedidos: number; receita: number }>;
+  porPagamento: Array<{
+    forma: string;
+    nome: string;
+    receita: number;
+    pedidos: number;
+    color: string;
+  }>;
+  rankingProdutos: RankingProduto[];
 };
 
 const LABELS_CATEGORIAS: Record<string, string> = {
@@ -86,15 +97,6 @@ const LABELS_PAGAMENTO: Record<string, string> = {
   VALE_PRE_PAGO: 'Vale Pré-Pago',
 };
 
-const CORES_PAGAMENTO: Record<string, string> = {
-  PIX: '#0ea5e9',
-  DINHEIRO: '#10b981',
-  CARTAO_DEBITO: '#f59e0b',
-  CARTAO_CREDITO: '#8b5cf6',
-  A_PRAZO_FIADO: '#ef4444',
-  VALE_PRE_PAGO: '#14b8a6',
-};
-
 const LABELS_CANAL: Record<OrigemCanalPedido, string> = {
   PDV: 'PDV',
   CATALOGO_WEB: 'Catálogo web',
@@ -102,8 +104,6 @@ const LABELS_CANAL: Record<OrigemCanalPedido, string> = {
 };
 
 const DIAS_SEMANA = ['Dom', 'Seg', 'Ter', 'Qua', 'Qui', 'Sex', 'Sáb'] as const;
-
-const STATUS_PADRAO: StatusPedido[] = ['ENTREGUE', 'CONCLUIDO'];
 
 const CATEGORIAS: CategoriaProduto[] = [
   'GAS',
@@ -116,185 +116,54 @@ const CATEGORIAS: CategoriaProduto[] = [
   'OUTROS',
 ];
 
-function dataBasePedido(pedido: Pedido, base: BaseTemporal): string | undefined {
-  if (base === 'criadoEm') return pedido.criadoEm;
-  if (base === 'entregueEm') return pedido.entregueEm || pedido.concluidoEm || pedido.criadoEm;
-  return pedido.concluidoEm || pedido.entregueEm || pedido.criadoEm;
-}
+const KPI_VAZIO: AnaliseKpis = {
+  receita: 0,
+  totalPedidos: 0,
+  ticketMedio: 0,
+  itensVendidos: 0,
+};
 
 function calcularLimitesPeriodo(
   periodo: PeriodoFiltro,
   customInicio: string,
   customFim: string
-): LimitesPeriodo {
+): { inicio?: string; fim?: string; podeComparar: boolean } {
   const agora = new Date();
   const inicioHoje = new Date(agora.getFullYear(), agora.getMonth(), agora.getDate());
 
-  if (periodo === 'todos') return null;
+  if (periodo === 'todos') return { podeComparar: false };
 
   if (periodo === 'custom') {
-    if (!customInicio && !customFim) return null;
-    const inicio = customInicio
-      ? new Date(`${customInicio}T00:00:00`)
-      : new Date(0);
-    const fim = customFim ? new Date(`${customFim}T23:59:59.999`) : agora;
-    return { inicio, fim };
+    if (!customInicio && !customFim) return { podeComparar: false };
+    return {
+      inicio: customInicio ? `${customInicio}T00:00:00` : undefined,
+      fim: customFim ? `${customFim}T23:59:59.999` : agora.toISOString(),
+      podeComparar: Boolean(customInicio),
+    };
   }
 
   if (periodo === 'hoje') {
-    return { inicio: inicioHoje, fim: agora };
+    return { inicio: inicioHoje.toISOString(), fim: agora.toISOString(), podeComparar: true };
   }
   if (periodo === 'ontem') {
     const inicioOntem = new Date(inicioHoje.getTime() - 24 * 60 * 60 * 1000);
-    return { inicio: inicioOntem, fim: new Date(inicioHoje.getTime() - 1) };
+    return {
+      inicio: inicioOntem.toISOString(),
+      fim: new Date(inicioHoje.getTime() - 1).toISOString(),
+      podeComparar: true,
+    };
   }
   if (periodo === '7dias') {
     const inicio7 = new Date(inicioHoje.getTime() - 7 * 24 * 60 * 60 * 1000);
-    return { inicio: inicio7, fim: agora };
+    return { inicio: inicio7.toISOString(), fim: agora.toISOString(), podeComparar: true };
   }
   const inicioMes = new Date(agora.getFullYear(), agora.getMonth(), 1);
-  return { inicio: inicioMes, fim: agora };
-}
-
-function calcularLimitesAnterior(atual: LimitesPeriodo): LimitesPeriodo {
-  if (!atual) return null;
-  const duracaoMs = Math.max(1, atual.fim.getTime() - atual.inicio.getTime());
-  const fim = new Date(atual.inicio.getTime() - 1);
-  const inicio = new Date(fim.getTime() - duracaoMs);
-  return { inicio, fim };
-}
-
-function dentroDosLimites(iso: string | undefined, limites: LimitesPeriodo): boolean {
-  if (!iso) return false;
-  const dt = new Date(iso);
-  if (Number.isNaN(dt.getTime())) return false;
-  if (!limites) return true;
-  return dt >= limites.inicio && dt <= limites.fim;
-}
-
-function formasDoPedido(pedido: Pedido): FormaPagamento[] {
-  if (pedido.pagamentosRealizados && pedido.pagamentosRealizados.length > 0) {
-    return pedido.pagamentosRealizados.map((pg) => pg.forma);
-  }
-  if (pedido.pagamentosPrevistos && pedido.pagamentosPrevistos.length > 0) {
-    return pedido.pagamentosPrevistos.map((pg) => pg.forma);
-  }
-  const forma = pedido.formaPagamentoRealizada || pedido.formaPagamentoPrevista;
-  return forma ? [forma] : [];
-}
-
-function itemPassaFiltroProduto(
-  item: Pedido['itens'][number],
-  categoria: string,
-  produtoId: string | null
-): boolean {
-  if (categoria !== 'TODOS' && item.categoria !== categoria) return false;
-  if (produtoId && item.produtoId !== produtoId) return false;
-  return true;
-}
-
-function receitaDoPedido(
-  pedido: Pedido,
-  temFiltroItem: boolean,
-  categoria: string,
-  produtoId: string | null
-): number {
-  if (!temFiltroItem) return Number(pedido.total) || 0;
-  return pedido.itens.reduce((acc, item) => {
-    if (!itemPassaFiltroProduto(item, categoria, produtoId)) return acc;
-    return acc + (Number(item.subtotal) || 0);
-  }, 0);
-}
-
-function itensDoPedido(
-  pedido: Pedido,
-  temFiltroItem: boolean,
-  categoria: string,
-  produtoId: string | null
-): number {
-  return pedido.itens.reduce((acc, item) => {
-    if (temFiltroItem && !itemPassaFiltroProduto(item, categoria, produtoId)) return acc;
-    return acc + (Number(item.quantidade) || 0);
-  }, 0);
-}
-
-function calcularKpis(
-  lista: Pedido[],
-  temFiltroItem: boolean,
-  categoria: string,
-  produtoId: string | null
-): KpisResumo {
-  let receita = 0;
-  let itensVendidos = 0;
-  lista.forEach((pedido) => {
-    receita += receitaDoPedido(pedido, temFiltroItem, categoria, produtoId);
-    itensVendidos += itensDoPedido(pedido, temFiltroItem, categoria, produtoId);
-  });
-  const totalPedidos = lista.length;
-  return {
-    receita,
-    totalPedidos,
-    ticketMedio: totalPedidos > 0 ? receita / totalPedidos : 0,
-    itensVendidos,
-  };
+  return { inicio: inicioMes.toISOString(), fim: agora.toISOString(), podeComparar: true };
 }
 
 function variacaoPct(atual: number, anterior: number): number | null {
   if (anterior === 0) return atual === 0 ? 0 : null;
   return ((atual - anterior) / anterior) * 100;
-}
-
-function filtrarPedidosAnalise(
-  lista: Pedido[],
-  opts: {
-    limites: LimitesPeriodo;
-    baseTemporal: BaseTemporal;
-    statusFiltro: StatusFiltro;
-    pagamento: string;
-    canal: string;
-    horaFiltro: string | null;
-    diaSemanaFiltro: number | null;
-    categoria: string;
-    produtoIdFiltro: string | null;
-  }
-) {
-  return lista.filter((pedido) => {
-    const iso = dataBasePedido(pedido, opts.baseTemporal);
-    if (!dentroDosLimites(iso, opts.limites)) return false;
-
-    if (opts.statusFiltro === 'validos') {
-      if (!STATUS_PADRAO.includes(pedido.status)) return false;
-    } else if (opts.statusFiltro !== 'TODOS' && pedido.status !== opts.statusFiltro) {
-      return false;
-    }
-
-    if (opts.pagamento !== 'TODOS') {
-      const formas = formasDoPedido(pedido);
-      if (!formas.includes(opts.pagamento as FormaPagamento)) return false;
-    }
-
-    if (opts.canal !== 'TODOS' && (pedido.origemCanal || 'PDV') !== opts.canal) return false;
-
-    if (opts.horaFiltro) {
-      if (!iso) return false;
-      const h = `${String(new Date(iso).getHours()).padStart(2, '0')}:00`;
-      if (h !== opts.horaFiltro) return false;
-    }
-
-    if (opts.diaSemanaFiltro !== null) {
-      if (!iso) return false;
-      if (new Date(iso).getDay() !== opts.diaSemanaFiltro) return false;
-    }
-
-    if (opts.categoria !== 'TODOS' || opts.produtoIdFiltro) {
-      const temItem = pedido.itens.some((item) =>
-        itemPassaFiltroProduto(item, opts.categoria, opts.produtoIdFiltro)
-      );
-      if (!temItem) return false;
-    }
-
-    return true;
-  });
 }
 
 function baixarCsv(nomeArquivo: string, cabecalho: string[], linhas: string[][]) {
@@ -312,7 +181,15 @@ function baixarCsv(nomeArquivo: string, cabecalho: string[], linhas: string[][])
   URL.revokeObjectURL(url);
 }
 
-function DeltaBadge({ atual, anterior, podeComparar }: { atual: number; anterior: number; podeComparar: boolean }) {
+function DeltaBadge({
+  atual,
+  anterior,
+  podeComparar,
+}: {
+  atual: number;
+  anterior: number;
+  podeComparar: boolean;
+}) {
   if (!podeComparar) return null;
   const pct = variacaoPct(atual, anterior);
   if (pct === null) {
@@ -337,7 +214,7 @@ function DeltaBadge({ atual, anterior, podeComparar }: { atual: number; anterior
   );
 }
 
-export const AnaliseVendas: React.FC<Props> = ({ pedidos, produtos }) => {
+export const AnaliseVendas: React.FC<Props> = ({ produtos }) => {
   const [periodo, setPeriodo] = useState<PeriodoFiltro>('hoje');
   const [customInicio, setCustomInicio] = useState('');
   const [customFim, setCustomFim] = useState('');
@@ -351,12 +228,14 @@ export const AnaliseVendas: React.FC<Props> = ({ pedidos, produtos }) => {
   const [diaSemanaFiltro, setDiaSemanaFiltro] = useState<number | null>(null);
   const [metricaHora, setMetricaHora] = useState<MetricaHora>('receita');
 
-  const limitesAtual = useMemo(
+  const [dados, setDados] = useState<AnaliseResposta | null>(null);
+  const [carregando, setCarregando] = useState(false);
+  const [erro, setErro] = useState<string | null>(null);
+
+  const limites = useMemo(
     () => calcularLimitesPeriodo(periodo, customInicio, customFim),
     [periodo, customInicio, customFim]
   );
-  const limitesAnterior = useMemo(() => calcularLimitesAnterior(limitesAtual), [limitesAtual]);
-  const podeComparar = Boolean(limitesAtual && limitesAnterior && periodo !== 'todos');
 
   const produtosOrdenados = useMemo(() => {
     const base =
@@ -369,220 +248,95 @@ export const AnaliseVendas: React.FC<Props> = ({ pedidos, produtos }) => {
     );
   }, [produtos, categoria]);
 
-  const pedidosBase = useMemo(
-    () =>
-      filtrarPedidosAnalise(pedidos, {
-        limites: limitesAtual,
-        baseTemporal,
-        statusFiltro,
-        pagamento,
-        canal,
-        horaFiltro,
-        diaSemanaFiltro,
-        categoria,
-        produtoIdFiltro,
-      }),
-    [
-      pedidos,
-      limitesAtual,
-      baseTemporal,
-      statusFiltro,
-      pagamento,
-      canal,
-      horaFiltro,
-      diaSemanaFiltro,
-      categoria,
-      produtoIdFiltro,
-    ]
-  );
+  useEffect(() => {
+    let ativo = true;
+    const controller = new AbortController();
 
-  const pedidosAnterior = useMemo(
-    () =>
-      podeComparar
-        ? filtrarPedidosAnalise(pedidos, {
-            limites: limitesAnterior,
-            baseTemporal,
-            statusFiltro,
-            pagamento,
-            canal,
-            horaFiltro,
-            diaSemanaFiltro,
-            categoria,
-            produtoIdFiltro,
-          })
-        : [],
-    [
-      podeComparar,
-      pedidos,
-      limitesAnterior,
-      baseTemporal,
-      statusFiltro,
-      pagamento,
-      canal,
-      horaFiltro,
-      diaSemanaFiltro,
-      categoria,
-      produtoIdFiltro,
-    ]
-  );
+    const carregar = async () => {
+      setCarregando(true);
+      setErro(null);
+      const qs = new URLSearchParams();
+      if (limites.inicio) qs.set('inicio', limites.inicio);
+      if (limites.fim) qs.set('fim', limites.fim);
+      qs.set('baseTemporal', baseTemporal);
+      qs.set('status', statusFiltro);
+      if (categoria !== 'TODOS') qs.set('categoria', categoria);
+      if (produtoIdFiltro) qs.set('produtoId', produtoIdFiltro);
+      if (pagamento !== 'TODOS') qs.set('pagamento', pagamento);
+      if (canal !== 'TODOS') qs.set('canal', canal);
+      if (horaFiltro) qs.set('hora', horaFiltro);
+      if (diaSemanaFiltro !== null) qs.set('diaSemana', String(diaSemanaFiltro));
+      if (limites.podeComparar) qs.set('incluirAnterior', '1');
 
-  const temFiltroItem = categoria !== 'TODOS' || Boolean(produtoIdFiltro);
+      try {
+        const res = await fetch(`/api/gerencia/analise-vendas?${qs.toString()}`, {
+          signal: controller.signal,
+        });
+        if (!res.ok) {
+          const body = await res.json().catch(() => null);
+          throw new Error(body?.error || `Falha ao carregar análise (${res.status})`);
+        }
+        const json = (await res.json()) as AnaliseResposta;
+        if (ativo) setDados(json);
+      } catch (err) {
+        if (!ativo || (err as Error)?.name === 'AbortError') return;
+        setErro((err as Error).message || 'Erro ao carregar análise de vendas.');
+        setDados(null);
+      } finally {
+        if (ativo) setCarregando(false);
+      }
+    };
 
-  const kpis = useMemo(
-    () => calcularKpis(pedidosBase, temFiltroItem, categoria, produtoIdFiltro),
-    [pedidosBase, temFiltroItem, categoria, produtoIdFiltro]
-  );
+    carregar();
+    return () => {
+      ativo = false;
+      controller.abort();
+    };
+  }, [
+    limites.inicio,
+    limites.fim,
+    limites.podeComparar,
+    baseTemporal,
+    statusFiltro,
+    categoria,
+    produtoIdFiltro,
+    pagamento,
+    canal,
+    horaFiltro,
+    diaSemanaFiltro,
+  ]);
 
-  const kpisAnterior = useMemo(
-    () => calcularKpis(pedidosAnterior, temFiltroItem, categoria, produtoIdFiltro),
-    [pedidosAnterior, temFiltroItem, categoria, produtoIdFiltro]
-  );
-
-  const dadosPorHora = useMemo(() => {
-    const horasMap: Record<string, { hora: string; pedidos: number; receita: number }> = {};
-    for (let h = 0; h < 24; h++) {
-      const chave = `${String(h).padStart(2, '0')}:00`;
-      horasMap[chave] = { hora: chave, pedidos: 0, receita: 0 };
-    }
-
-    pedidosBase.forEach((pedido) => {
-      const iso = dataBasePedido(pedido, baseTemporal);
-      if (!iso) return;
-      const chave = `${String(new Date(iso).getHours()).padStart(2, '0')}:00`;
-      if (!horasMap[chave]) horasMap[chave] = { hora: chave, pedidos: 0, receita: 0 };
-      horasMap[chave].pedidos += 1;
-      horasMap[chave].receita += receitaDoPedido(pedido, temFiltroItem, categoria, produtoIdFiltro);
-    });
-
-    return Object.values(horasMap).sort((a, b) => a.hora.localeCompare(b.hora));
-  }, [pedidosBase, baseTemporal, temFiltroItem, categoria, produtoIdFiltro]);
+  const kpis = dados?.kpis || KPI_VAZIO;
+  const kpisAnterior = dados?.kpisAnterior || KPI_VAZIO;
+  const podeComparar = Boolean(dados?.kpisAnterior) && limites.podeComparar;
+  const dadosPorHora = dados?.porHora || [];
+  const dadosPorDiaSemana = dados?.porDiaSemana || [];
+  const dadosPorPagamento = dados?.porPagamento || [];
+  const rankingProdutos = dados?.rankingProdutos || [];
 
   const picoHora = useMemo(() => {
     let melhor = dadosPorHora[0];
     for (const ponto of dadosPorHora) {
       const atual = metricaHora === 'receita' ? ponto.receita : ponto.pedidos;
-      const ref = metricaHora === 'receita' ? melhor.receita : melhor.pedidos;
+      const ref = metricaHora === 'receita' ? melhor?.receita || 0 : melhor?.pedidos || 0;
       if (atual > ref) melhor = ponto;
     }
     const valor = metricaHora === 'receita' ? melhor?.receita || 0 : melhor?.pedidos || 0;
     return valor > 0 ? melhor.hora : null;
   }, [dadosPorHora, metricaHora]);
 
-  const dadosPorDiaSemana = useMemo(() => {
-    const dias = DIAS_SEMANA.map((nome, dia) => ({
-      dia,
-      nome,
-      pedidos: 0,
-      receita: 0,
-    }));
-    pedidosBase.forEach((pedido) => {
-      const iso = dataBasePedido(pedido, baseTemporal);
-      if (!iso) return;
-      const idx = new Date(iso).getDay();
-      dias[idx].pedidos += 1;
-      dias[idx].receita += receitaDoPedido(pedido, temFiltroItem, categoria, produtoIdFiltro);
-    });
-    return dias;
-  }, [pedidosBase, baseTemporal, temFiltroItem, categoria, produtoIdFiltro]);
-
   const picoDia = useMemo(() => {
     let melhor = dadosPorDiaSemana[0];
     for (const ponto of dadosPorDiaSemana) {
-      if (ponto.receita > melhor.receita) melhor = ponto;
+      if ((ponto?.receita || 0) > (melhor?.receita || 0)) melhor = ponto;
     }
-    return melhor.receita > 0 ? melhor.dia : null;
+    return melhor && melhor.receita > 0 ? melhor.dia : null;
   }, [dadosPorDiaSemana]);
-
-  const dadosPorPagamento = useMemo(() => {
-    const map: Record<string, { forma: string; nome: string; receita: number; pedidos: number; color: string }> =
-      {};
-    Object.keys(LABELS_PAGAMENTO).forEach((forma) => {
-      map[forma] = {
-        forma,
-        nome: LABELS_PAGAMENTO[forma],
-        receita: 0,
-        pedidos: 0,
-        color: CORES_PAGAMENTO[forma] || '#64748b',
-      };
-    });
-
-    pedidosBase.forEach((pedido) => {
-      const valorPedido = receitaDoPedido(pedido, temFiltroItem, categoria, produtoIdFiltro);
-      const lista =
-        pedido.pagamentosRealizados && pedido.pagamentosRealizados.length > 0
-          ? pedido.pagamentosRealizados
-          : pedido.pagamentosPrevistos && pedido.pagamentosPrevistos.length > 0
-            ? pedido.pagamentosPrevistos
-            : [
-                {
-                  forma: (pedido.formaPagamentoRealizada ||
-                    pedido.formaPagamentoPrevista ||
-                    'DINHEIRO') as FormaPagamento,
-                  valor: valorPedido,
-                },
-              ];
-
-      const somaFormas = lista.reduce((acc, pg) => acc + (Number(pg.valor) || 0), 0);
-      lista.forEach((pg) => {
-        const forma = pg.forma || 'DINHEIRO';
-        if (!map[forma]) {
-          map[forma] = {
-            forma,
-            nome: LABELS_PAGAMENTO[forma] || forma,
-            receita: 0,
-            pedidos: 0,
-            color: CORES_PAGAMENTO[forma] || '#64748b',
-          };
-        }
-        const peso = somaFormas > 0 ? (Number(pg.valor) || 0) / somaFormas : 1 / lista.length;
-        map[forma].receita += valorPedido * peso;
-        map[forma].pedidos += 1;
-      });
-    });
-
-    return Object.values(map).filter((item) => item.receita > 0 || item.pedidos > 0);
-  }, [pedidosBase, temFiltroItem, categoria, produtoIdFiltro]);
-
-  const rankingProdutos = useMemo(() => {
-    const map = new Map<string, RankingProduto & { pedidoIds: Set<string> }>();
-
-    pedidosBase.forEach((pedido) => {
-      pedido.itens.forEach((item) => {
-        if (!itemPassaFiltroProduto(item, categoria, produtoIdFiltro)) return;
-        const key = item.produtoId || item.nomeProduto;
-        const atual = map.get(key);
-        if (!atual) {
-          map.set(key, {
-            produtoId: item.produtoId || key,
-            nome: nomeItemComCodigo(item, produtos),
-            categoria: LABELS_CATEGORIAS[item.categoria] || item.categoria || 'Outros',
-            quantidade: Number(item.quantidade) || 0,
-            receita: Number(item.subtotal) || 0,
-            pedidos: 1,
-            pedidoIds: new Set([pedido.id]),
-          });
-        } else {
-          atual.quantidade += Number(item.quantidade) || 0;
-          atual.receita += Number(item.subtotal) || 0;
-          atual.pedidoIds.add(pedido.id);
-          atual.pedidos = atual.pedidoIds.size;
-        }
-      });
-    });
-
-    return Array.from(map.values())
-      .map(({ pedidoIds: _ids, ...rest }) => rest)
-      .sort((a, b) => b.receita - a.receita || b.quantidade - a.quantidade);
-  }, [pedidosBase, categoria, produtoIdFiltro, produtos]);
 
   const chipsAtivos = useMemo(() => {
     const chips: Array<{ id: string; label: string; onClear: () => void }> = [];
     if (horaFiltro) {
-      chips.push({
-        id: 'hora',
-        label: `Horário ${horaFiltro}`,
-        onClear: () => setHoraFiltro(null),
-      });
+      chips.push({ id: 'hora', label: `Horário ${horaFiltro}`, onClear: () => setHoraFiltro(null) });
     }
     if (diaSemanaFiltro !== null) {
       chips.push({
@@ -660,31 +414,11 @@ export const AnaliseVendas: React.FC<Props> = ({ pedidos, produtos }) => {
     setCustomFim('');
   };
 
-  const onChangeCustomInicio = (valor: string) => {
-    setCustomInicio(valor);
-    setPeriodo('custom');
-  };
-
-  const onChangeCustomFim = (valor: string) => {
-    setCustomFim(valor);
-    setPeriodo('custom');
-  };
-
-  const toggleHora = (hora: string) => {
-    setHoraFiltro((atual) => (atual === hora ? null : hora));
-  };
-
-  const toggleDia = (dia: number) => {
-    setDiaSemanaFiltro((atual) => (atual === dia ? null : dia));
-  };
-
-  const toggleProduto = (id: string) => {
-    setProdutoIdFiltro((atual) => (atual === id ? null : id));
-  };
-
-  const togglePagamento = (forma: string) => {
+  const toggleHora = (hora: string) => setHoraFiltro((atual) => (atual === hora ? null : hora));
+  const toggleDia = (dia: number) => setDiaSemanaFiltro((atual) => (atual === dia ? null : dia));
+  const toggleProduto = (id: string) => setProdutoIdFiltro((atual) => (atual === id ? null : id));
+  const togglePagamento = (forma: string) =>
     setPagamento((atual) => (atual === forma ? 'TODOS' : forma));
-  };
 
   const exportarCsv = () => {
     const sufixo = new Date().toISOString().slice(0, 10);
@@ -807,7 +541,8 @@ export const AnaliseVendas: React.FC<Props> = ({ pedidos, produtos }) => {
           <button
             type="button"
             onClick={exportarCsv}
-            className="flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-bold transition-all shadow-xs active:scale-95 shrink-0 cursor-pointer"
+            disabled={!dados}
+            className="flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-emerald-600 hover:bg-emerald-500 disabled:opacity-50 text-white text-xs font-bold transition-all shadow-xs active:scale-95 shrink-0 cursor-pointer"
             title="Exportar ranking, horários, dias e pagamentos em CSV"
           >
             <Download className="w-3.5 h-3.5" />
@@ -821,6 +556,7 @@ export const AnaliseVendas: React.FC<Props> = ({ pedidos, produtos }) => {
           <div className="flex items-center gap-2 text-slate-700">
             <BarChart3 className="w-4 h-4 text-blue-600" />
             <h2 className="text-sm font-black text-slate-900">Filtros da análise</h2>
+            {carregando && <Loader2 className="w-3.5 h-3.5 animate-spin text-blue-600" />}
           </div>
           <button
             type="button"
@@ -838,7 +574,10 @@ export const AnaliseVendas: React.FC<Props> = ({ pedidos, produtos }) => {
             <input
               type="date"
               value={customInicio}
-              onChange={(e) => onChangeCustomInicio(e.target.value)}
+              onChange={(e) => {
+                setCustomInicio(e.target.value);
+                setPeriodo('custom');
+              }}
               className="px-2.5 py-2 rounded-xl border border-slate-300 bg-white text-slate-900 font-semibold"
             />
           </label>
@@ -847,7 +586,10 @@ export const AnaliseVendas: React.FC<Props> = ({ pedidos, produtos }) => {
             <input
               type="date"
               value={customFim}
-              onChange={(e) => onChangeCustomFim(e.target.value)}
+              onChange={(e) => {
+                setCustomFim(e.target.value);
+                setPeriodo('custom');
+              }}
               className="px-2.5 py-2 rounded-xl border border-slate-300 bg-white text-slate-900 font-semibold"
             />
           </label>
@@ -955,6 +697,11 @@ export const AnaliseVendas: React.FC<Props> = ({ pedidos, produtos }) => {
                 <X className="w-3 h-3" />
               </button>
             ))}
+          </div>
+        )}
+        {erro && (
+          <div className="text-xs font-bold text-rose-700 bg-rose-50 border border-rose-200 rounded-lg px-3 py-2">
+            {erro}
           </div>
         )}
       </div>

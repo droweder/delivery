@@ -1323,9 +1323,7 @@ export default function App() {
                   />
                 )}
 
-                {activeTab === 'analise_vendas' && (
-                  <AnaliseVendas pedidos={pedidos} produtos={produtos} />
-                )}
+                {activeTab === 'analise_vendas' && <AnaliseVendas produtos={produtos} />}
 
                 {(activeTab === 'cad_produtos' ||
                   activeTab === 'cad_tabelas' ||

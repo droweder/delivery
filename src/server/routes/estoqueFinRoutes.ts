@@ -12,6 +12,12 @@ import type {
   MovimentacaoCaixaBalcao,
   TipoVasilhame,
 } from '../../types.js';
+import {
+  calcularAnaliseVendas,
+  type AnaliseVendasFiltros,
+  type BaseTemporalAnalise,
+  type StatusFiltroAnalise,
+} from '../analiseVendas.js';
 
 function hojeIsoDate(): string {
   return new Date().toISOString().slice(0, 10);
@@ -1280,6 +1286,36 @@ export function registerEstoqueFinProducaoRoutes(app: Express, ctx: ServerRouteC
       const empId = ctx.getTargetEmpresaId(req) || 'emp1';
       const { inicio, fim } = req.query as { inicio?: string; fim?: string };
       const resumo = calcularDreCompleto(ctx, empId, inicio, fim);
+      return res.json(resumo);
+    }
+  );
+
+  app.get(
+    '/api/gerencia/analise-vendas',
+    ctx.requireModule('acerto_financeiro'),
+    ctx.requirePermission('verDashboardGerencial'),
+    async (req: Request, res: Response) => {
+      await ctx.ensureInitialSync();
+      const empId = ctx.getTargetEmpresaId(req) || 'emp1';
+      const q = req.query as Record<string, string | undefined>;
+      const baseTemporal = (q.baseTemporal || 'criadoEm') as BaseTemporalAnalise;
+      if (!['criadoEm', 'entregueEm', 'concluidoEm'].includes(baseTemporal)) {
+        return res.status(400).json({ error: 'baseTemporal inválida.', codigoErro: 'PARAMETRO_INVALIDO' });
+      }
+      const filtros: AnaliseVendasFiltros = {
+        inicio: q.inicio,
+        fim: q.fim,
+        baseTemporal,
+        status: (q.status || 'validos') as StatusFiltroAnalise,
+        categoria: q.categoria,
+        produtoId: q.produtoId,
+        pagamento: q.pagamento,
+        canal: q.canal,
+        hora: q.hora,
+        diaSemana: q.diaSemana,
+        incluirAnterior: q.incluirAnterior === '1' || q.incluirAnterior === 'true',
+      };
+      const resumo = calcularAnaliseVendas(ctx, empId, filtros);
       return res.json(resumo);
     }
   );
