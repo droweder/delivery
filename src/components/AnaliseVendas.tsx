@@ -1,13 +1,17 @@
 import React, { useMemo, useState } from 'react';
 import {
   BarChart3,
+  CalendarDays,
   Clock,
+  CreditCard,
   DollarSign,
   Download,
   FilterX,
   Package,
   Receipt,
   ShoppingBag,
+  TrendingDown,
+  TrendingUp,
   X,
 } from 'lucide-react';
 import {
@@ -15,6 +19,8 @@ import {
   BarChart,
   CartesianGrid,
   Cell,
+  Pie,
+  PieChart,
   ResponsiveContainer,
   Tooltip,
   XAxis,
@@ -42,6 +48,8 @@ type BaseTemporal = 'criadoEm' | 'entregueEm' | 'concluidoEm';
 type StatusFiltro = 'validos' | 'TODOS' | StatusPedido;
 type MetricaHora = 'pedidos' | 'receita';
 
+type LimitesPeriodo = { inicio: Date; fim: Date } | null;
+
 type RankingProduto = {
   produtoId: string;
   nome: string;
@@ -49,6 +57,13 @@ type RankingProduto = {
   quantidade: number;
   receita: number;
   pedidos: number;
+};
+
+type KpisResumo = {
+  receita: number;
+  totalPedidos: number;
+  ticketMedio: number;
+  itensVendidos: number;
 };
 
 const LABELS_CATEGORIAS: Record<string, string> = {
@@ -71,11 +86,22 @@ const LABELS_PAGAMENTO: Record<string, string> = {
   VALE_PRE_PAGO: 'Vale Pré-Pago',
 };
 
+const CORES_PAGAMENTO: Record<string, string> = {
+  PIX: '#0ea5e9',
+  DINHEIRO: '#10b981',
+  CARTAO_DEBITO: '#f59e0b',
+  CARTAO_CREDITO: '#8b5cf6',
+  A_PRAZO_FIADO: '#ef4444',
+  VALE_PRE_PAGO: '#14b8a6',
+};
+
 const LABELS_CANAL: Record<OrigemCanalPedido, string> = {
   PDV: 'PDV',
   CATALOGO_WEB: 'Catálogo web',
   RECORRENCIA: 'Recorrência',
 };
+
+const DIAS_SEMANA = ['Dom', 'Seg', 'Ter', 'Qua', 'Qui', 'Sex', 'Sáb'] as const;
 
 const STATUS_PADRAO: StatusPedido[] = ['ENTREGUE', 'CONCLUIDO'];
 
@@ -96,45 +122,54 @@ function dataBasePedido(pedido: Pedido, base: BaseTemporal): string | undefined 
   return pedido.concluidoEm || pedido.entregueEm || pedido.criadoEm;
 }
 
-function dentroDoPeriodo(
-  iso: string | undefined,
+function calcularLimitesPeriodo(
   periodo: PeriodoFiltro,
   customInicio: string,
   customFim: string
-): boolean {
-  if (!iso) return false;
-  const dt = new Date(iso);
-  if (Number.isNaN(dt.getTime())) return false;
-
-  if (periodo === 'custom') {
-    if (!customInicio && !customFim) return true;
-    if (customInicio) {
-      const ini = new Date(`${customInicio}T00:00:00`);
-      if (dt < ini) return false;
-    }
-    if (customFim) {
-      const fim = new Date(`${customFim}T23:59:59.999`);
-      if (dt > fim) return false;
-    }
-    return true;
-  }
-
+): LimitesPeriodo {
   const agora = new Date();
   const inicioHoje = new Date(agora.getFullYear(), agora.getMonth(), agora.getDate());
-  if (periodo === 'hoje') return dt >= inicioHoje;
+
+  if (periodo === 'todos') return null;
+
+  if (periodo === 'custom') {
+    if (!customInicio && !customFim) return null;
+    const inicio = customInicio
+      ? new Date(`${customInicio}T00:00:00`)
+      : new Date(0);
+    const fim = customFim ? new Date(`${customFim}T23:59:59.999`) : agora;
+    return { inicio, fim };
+  }
+
+  if (periodo === 'hoje') {
+    return { inicio: inicioHoje, fim: agora };
+  }
   if (periodo === 'ontem') {
     const inicioOntem = new Date(inicioHoje.getTime() - 24 * 60 * 60 * 1000);
-    return dt >= inicioOntem && dt < inicioHoje;
+    return { inicio: inicioOntem, fim: new Date(inicioHoje.getTime() - 1) };
   }
   if (periodo === '7dias') {
     const inicio7 = new Date(inicioHoje.getTime() - 7 * 24 * 60 * 60 * 1000);
-    return dt >= inicio7;
+    return { inicio: inicio7, fim: agora };
   }
-  if (periodo === 'mes') {
-    const inicioMes = new Date(agora.getFullYear(), agora.getMonth(), 1);
-    return dt >= inicioMes;
-  }
-  return true;
+  const inicioMes = new Date(agora.getFullYear(), agora.getMonth(), 1);
+  return { inicio: inicioMes, fim: agora };
+}
+
+function calcularLimitesAnterior(atual: LimitesPeriodo): LimitesPeriodo {
+  if (!atual) return null;
+  const duracaoMs = Math.max(1, atual.fim.getTime() - atual.inicio.getTime());
+  const fim = new Date(atual.inicio.getTime() - 1);
+  const inicio = new Date(fim.getTime() - duracaoMs);
+  return { inicio, fim };
+}
+
+function dentroDosLimites(iso: string | undefined, limites: LimitesPeriodo): boolean {
+  if (!iso) return false;
+  const dt = new Date(iso);
+  if (Number.isNaN(dt.getTime())) return false;
+  if (!limites) return true;
+  return dt >= limites.inicio && dt <= limites.fim;
 }
 
 function formasDoPedido(pedido: Pedido): FormaPagamento[] {
@@ -158,6 +193,110 @@ function itemPassaFiltroProduto(
   return true;
 }
 
+function receitaDoPedido(
+  pedido: Pedido,
+  temFiltroItem: boolean,
+  categoria: string,
+  produtoId: string | null
+): number {
+  if (!temFiltroItem) return Number(pedido.total) || 0;
+  return pedido.itens.reduce((acc, item) => {
+    if (!itemPassaFiltroProduto(item, categoria, produtoId)) return acc;
+    return acc + (Number(item.subtotal) || 0);
+  }, 0);
+}
+
+function itensDoPedido(
+  pedido: Pedido,
+  temFiltroItem: boolean,
+  categoria: string,
+  produtoId: string | null
+): number {
+  return pedido.itens.reduce((acc, item) => {
+    if (temFiltroItem && !itemPassaFiltroProduto(item, categoria, produtoId)) return acc;
+    return acc + (Number(item.quantidade) || 0);
+  }, 0);
+}
+
+function calcularKpis(
+  lista: Pedido[],
+  temFiltroItem: boolean,
+  categoria: string,
+  produtoId: string | null
+): KpisResumo {
+  let receita = 0;
+  let itensVendidos = 0;
+  lista.forEach((pedido) => {
+    receita += receitaDoPedido(pedido, temFiltroItem, categoria, produtoId);
+    itensVendidos += itensDoPedido(pedido, temFiltroItem, categoria, produtoId);
+  });
+  const totalPedidos = lista.length;
+  return {
+    receita,
+    totalPedidos,
+    ticketMedio: totalPedidos > 0 ? receita / totalPedidos : 0,
+    itensVendidos,
+  };
+}
+
+function variacaoPct(atual: number, anterior: number): number | null {
+  if (anterior === 0) return atual === 0 ? 0 : null;
+  return ((atual - anterior) / anterior) * 100;
+}
+
+function filtrarPedidosAnalise(
+  lista: Pedido[],
+  opts: {
+    limites: LimitesPeriodo;
+    baseTemporal: BaseTemporal;
+    statusFiltro: StatusFiltro;
+    pagamento: string;
+    canal: string;
+    horaFiltro: string | null;
+    diaSemanaFiltro: number | null;
+    categoria: string;
+    produtoIdFiltro: string | null;
+  }
+) {
+  return lista.filter((pedido) => {
+    const iso = dataBasePedido(pedido, opts.baseTemporal);
+    if (!dentroDosLimites(iso, opts.limites)) return false;
+
+    if (opts.statusFiltro === 'validos') {
+      if (!STATUS_PADRAO.includes(pedido.status)) return false;
+    } else if (opts.statusFiltro !== 'TODOS' && pedido.status !== opts.statusFiltro) {
+      return false;
+    }
+
+    if (opts.pagamento !== 'TODOS') {
+      const formas = formasDoPedido(pedido);
+      if (!formas.includes(opts.pagamento as FormaPagamento)) return false;
+    }
+
+    if (opts.canal !== 'TODOS' && (pedido.origemCanal || 'PDV') !== opts.canal) return false;
+
+    if (opts.horaFiltro) {
+      if (!iso) return false;
+      const h = `${String(new Date(iso).getHours()).padStart(2, '0')}:00`;
+      if (h !== opts.horaFiltro) return false;
+    }
+
+    if (opts.diaSemanaFiltro !== null) {
+      if (!iso) return false;
+      if (new Date(iso).getDay() !== opts.diaSemanaFiltro) return false;
+    }
+
+    if (opts.categoria !== 'TODOS' || opts.produtoIdFiltro) {
+      const temItem = pedido.itens.some((item) =>
+        itemPassaFiltroProduto(item, opts.categoria, opts.produtoIdFiltro)
+      );
+      if (!temItem) return false;
+    }
+
+    return true;
+  });
+}
+
 function baixarCsv(nomeArquivo: string, cabecalho: string[], linhas: string[][]) {
   const conteudo =
     '\uFEFF' +
@@ -173,6 +312,31 @@ function baixarCsv(nomeArquivo: string, cabecalho: string[], linhas: string[][])
   URL.revokeObjectURL(url);
 }
 
+function DeltaBadge({ atual, anterior, podeComparar }: { atual: number; anterior: number; podeComparar: boolean }) {
+  if (!podeComparar) return null;
+  const pct = variacaoPct(atual, anterior);
+  if (pct === null) {
+    return <span className="text-[10px] font-bold text-emerald-700">novo</span>;
+  }
+  if (pct === 0) {
+    return <span className="text-[10px] font-bold text-slate-500">0% vs ant.</span>;
+  }
+  const positivo = pct > 0;
+  const Icon = positivo ? TrendingUp : TrendingDown;
+  return (
+    <span
+      className={`inline-flex items-center gap-0.5 text-[10px] font-bold ${
+        positivo ? 'text-emerald-700' : 'text-rose-600'
+      }`}
+      title={`Anterior: ${anterior.toLocaleString('pt-BR', { maximumFractionDigits: 2 })}`}
+    >
+      <Icon className="w-3 h-3" />
+      {positivo ? '+' : ''}
+      {pct.toFixed(1)}% vs ant.
+    </span>
+  );
+}
+
 export const AnaliseVendas: React.FC<Props> = ({ pedidos, produtos }) => {
   const [periodo, setPeriodo] = useState<PeriodoFiltro>('hoje');
   const [customInicio, setCustomInicio] = useState('');
@@ -184,95 +348,95 @@ export const AnaliseVendas: React.FC<Props> = ({ pedidos, produtos }) => {
   const [pagamento, setPagamento] = useState<string>('TODOS');
   const [canal, setCanal] = useState<string>('TODOS');
   const [horaFiltro, setHoraFiltro] = useState<string | null>(null);
+  const [diaSemanaFiltro, setDiaSemanaFiltro] = useState<number | null>(null);
   const [metricaHora, setMetricaHora] = useState<MetricaHora>('receita');
 
-  const produtosOrdenados = useMemo(
+  const limitesAtual = useMemo(
+    () => calcularLimitesPeriodo(periodo, customInicio, customFim),
+    [periodo, customInicio, customFim]
+  );
+  const limitesAnterior = useMemo(() => calcularLimitesAnterior(limitesAtual), [limitesAtual]);
+  const podeComparar = Boolean(limitesAtual && limitesAnterior && periodo !== 'todos');
+
+  const produtosOrdenados = useMemo(() => {
+    const base =
+      categoria === 'TODOS' ? produtos : produtos.filter((p) => p.categoria === categoria);
+    return [...base].sort((a, b) =>
+      nomeItemComCodigo({ nomeProduto: a.nome, produtoId: a.id }, produtos).localeCompare(
+        nomeItemComCodigo({ nomeProduto: b.nome, produtoId: b.id }, produtos),
+        'pt-BR'
+      )
+    );
+  }, [produtos, categoria]);
+
+  const pedidosBase = useMemo(
     () =>
-      [...produtos].sort((a, b) =>
-        nomeItemComCodigo({ nomeProduto: a.nome, produtoId: a.id }, produtos).localeCompare(
-          nomeItemComCodigo({ nomeProduto: b.nome, produtoId: b.id }, produtos),
-          'pt-BR'
-        )
-      ),
-    [produtos]
+      filtrarPedidosAnalise(pedidos, {
+        limites: limitesAtual,
+        baseTemporal,
+        statusFiltro,
+        pagamento,
+        canal,
+        horaFiltro,
+        diaSemanaFiltro,
+        categoria,
+        produtoIdFiltro,
+      }),
+    [
+      pedidos,
+      limitesAtual,
+      baseTemporal,
+      statusFiltro,
+      pagamento,
+      canal,
+      horaFiltro,
+      diaSemanaFiltro,
+      categoria,
+      produtoIdFiltro,
+    ]
   );
 
-  const pedidosBase = useMemo(() => {
-    return pedidos.filter((pedido) => {
-      const iso = dataBasePedido(pedido, baseTemporal);
-      if (!dentroDoPeriodo(iso, periodo, customInicio, customFim)) return false;
-
-      if (statusFiltro === 'validos') {
-        if (!STATUS_PADRAO.includes(pedido.status)) return false;
-      } else if (statusFiltro !== 'TODOS' && pedido.status !== statusFiltro) {
-        return false;
-      }
-
-      if (pagamento !== 'TODOS') {
-        const formas = formasDoPedido(pedido);
-        if (!formas.includes(pagamento as FormaPagamento)) return false;
-      }
-
-      if (canal !== 'TODOS' && (pedido.origemCanal || 'PDV') !== canal) return false;
-
-      if (horaFiltro) {
-        if (!iso) return false;
-        const h = `${String(new Date(iso).getHours()).padStart(2, '0')}:00`;
-        if (h !== horaFiltro) return false;
-      }
-
-      if (categoria !== 'TODOS' || produtoIdFiltro) {
-        const temItem = pedido.itens.some((item) =>
-          itemPassaFiltroProduto(item, categoria, produtoIdFiltro)
-        );
-        if (!temItem) return false;
-      }
-
-      return true;
-    });
-  }, [
-    pedidos,
-    baseTemporal,
-    periodo,
-    customInicio,
-    customFim,
-    statusFiltro,
-    pagamento,
-    canal,
-    horaFiltro,
-    categoria,
-    produtoIdFiltro,
-  ]);
+  const pedidosAnterior = useMemo(
+    () =>
+      podeComparar
+        ? filtrarPedidosAnalise(pedidos, {
+            limites: limitesAnterior,
+            baseTemporal,
+            statusFiltro,
+            pagamento,
+            canal,
+            horaFiltro,
+            diaSemanaFiltro,
+            categoria,
+            produtoIdFiltro,
+          })
+        : [],
+    [
+      podeComparar,
+      pedidos,
+      limitesAnterior,
+      baseTemporal,
+      statusFiltro,
+      pagamento,
+      canal,
+      horaFiltro,
+      diaSemanaFiltro,
+      categoria,
+      produtoIdFiltro,
+    ]
+  );
 
   const temFiltroItem = categoria !== 'TODOS' || Boolean(produtoIdFiltro);
 
-  const kpis = useMemo(() => {
-    let receita = 0;
-    let itensVendidos = 0;
+  const kpis = useMemo(
+    () => calcularKpis(pedidosBase, temFiltroItem, categoria, produtoIdFiltro),
+    [pedidosBase, temFiltroItem, categoria, produtoIdFiltro]
+  );
 
-    pedidosBase.forEach((pedido) => {
-      if (temFiltroItem) {
-        pedido.itens.forEach((item) => {
-          if (!itemPassaFiltroProduto(item, categoria, produtoIdFiltro)) return;
-          receita += Number(item.subtotal) || 0;
-          itensVendidos += Number(item.quantidade) || 0;
-        });
-      } else {
-        receita += Number(pedido.total) || 0;
-        pedido.itens.forEach((item) => {
-          itensVendidos += Number(item.quantidade) || 0;
-        });
-      }
-    });
-
-    const totalPedidos = pedidosBase.length;
-    return {
-      receita,
-      totalPedidos,
-      ticketMedio: totalPedidos > 0 ? receita / totalPedidos : 0,
-      itensVendidos,
-    };
-  }, [pedidosBase, temFiltroItem, categoria, produtoIdFiltro]);
+  const kpisAnterior = useMemo(
+    () => calcularKpis(pedidosAnterior, temFiltroItem, categoria, produtoIdFiltro),
+    [pedidosAnterior, temFiltroItem, categoria, produtoIdFiltro]
+  );
 
   const dadosPorHora = useMemo(() => {
     const horasMap: Record<string, { hora: string; pedidos: number; receita: number }> = {};
@@ -287,14 +451,7 @@ export const AnaliseVendas: React.FC<Props> = ({ pedidos, produtos }) => {
       const chave = `${String(new Date(iso).getHours()).padStart(2, '0')}:00`;
       if (!horasMap[chave]) horasMap[chave] = { hora: chave, pedidos: 0, receita: 0 };
       horasMap[chave].pedidos += 1;
-      if (temFiltroItem) {
-        pedido.itens.forEach((item) => {
-          if (!itemPassaFiltroProduto(item, categoria, produtoIdFiltro)) return;
-          horasMap[chave].receita += Number(item.subtotal) || 0;
-        });
-      } else {
-        horasMap[chave].receita += Number(pedido.total) || 0;
-      }
+      horasMap[chave].receita += receitaDoPedido(pedido, temFiltroItem, categoria, produtoIdFiltro);
     });
 
     return Object.values(horasMap).sort((a, b) => a.hora.localeCompare(b.hora));
@@ -310,6 +467,81 @@ export const AnaliseVendas: React.FC<Props> = ({ pedidos, produtos }) => {
     const valor = metricaHora === 'receita' ? melhor?.receita || 0 : melhor?.pedidos || 0;
     return valor > 0 ? melhor.hora : null;
   }, [dadosPorHora, metricaHora]);
+
+  const dadosPorDiaSemana = useMemo(() => {
+    const dias = DIAS_SEMANA.map((nome, dia) => ({
+      dia,
+      nome,
+      pedidos: 0,
+      receita: 0,
+    }));
+    pedidosBase.forEach((pedido) => {
+      const iso = dataBasePedido(pedido, baseTemporal);
+      if (!iso) return;
+      const idx = new Date(iso).getDay();
+      dias[idx].pedidos += 1;
+      dias[idx].receita += receitaDoPedido(pedido, temFiltroItem, categoria, produtoIdFiltro);
+    });
+    return dias;
+  }, [pedidosBase, baseTemporal, temFiltroItem, categoria, produtoIdFiltro]);
+
+  const picoDia = useMemo(() => {
+    let melhor = dadosPorDiaSemana[0];
+    for (const ponto of dadosPorDiaSemana) {
+      if (ponto.receita > melhor.receita) melhor = ponto;
+    }
+    return melhor.receita > 0 ? melhor.dia : null;
+  }, [dadosPorDiaSemana]);
+
+  const dadosPorPagamento = useMemo(() => {
+    const map: Record<string, { forma: string; nome: string; receita: number; pedidos: number; color: string }> =
+      {};
+    Object.keys(LABELS_PAGAMENTO).forEach((forma) => {
+      map[forma] = {
+        forma,
+        nome: LABELS_PAGAMENTO[forma],
+        receita: 0,
+        pedidos: 0,
+        color: CORES_PAGAMENTO[forma] || '#64748b',
+      };
+    });
+
+    pedidosBase.forEach((pedido) => {
+      const valorPedido = receitaDoPedido(pedido, temFiltroItem, categoria, produtoIdFiltro);
+      const lista =
+        pedido.pagamentosRealizados && pedido.pagamentosRealizados.length > 0
+          ? pedido.pagamentosRealizados
+          : pedido.pagamentosPrevistos && pedido.pagamentosPrevistos.length > 0
+            ? pedido.pagamentosPrevistos
+            : [
+                {
+                  forma: (pedido.formaPagamentoRealizada ||
+                    pedido.formaPagamentoPrevista ||
+                    'DINHEIRO') as FormaPagamento,
+                  valor: valorPedido,
+                },
+              ];
+
+      const somaFormas = lista.reduce((acc, pg) => acc + (Number(pg.valor) || 0), 0);
+      lista.forEach((pg) => {
+        const forma = pg.forma || 'DINHEIRO';
+        if (!map[forma]) {
+          map[forma] = {
+            forma,
+            nome: LABELS_PAGAMENTO[forma] || forma,
+            receita: 0,
+            pedidos: 0,
+            color: CORES_PAGAMENTO[forma] || '#64748b',
+          };
+        }
+        const peso = somaFormas > 0 ? (Number(pg.valor) || 0) / somaFormas : 1 / lista.length;
+        map[forma].receita += valorPedido * peso;
+        map[forma].pedidos += 1;
+      });
+    });
+
+    return Object.values(map).filter((item) => item.receita > 0 || item.pedidos > 0);
+  }, [pedidosBase, temFiltroItem, categoria, produtoIdFiltro]);
 
   const rankingProdutos = useMemo(() => {
     const map = new Map<string, RankingProduto & { pedidoIds: Set<string> }>();
@@ -352,6 +584,13 @@ export const AnaliseVendas: React.FC<Props> = ({ pedidos, produtos }) => {
         onClear: () => setHoraFiltro(null),
       });
     }
+    if (diaSemanaFiltro !== null) {
+      chips.push({
+        id: 'dia',
+        label: `Dia: ${DIAS_SEMANA[diaSemanaFiltro]}`,
+        onClear: () => setDiaSemanaFiltro(null),
+      });
+    }
     if (produtoIdFiltro) {
       const prod = produtos.find((p) => p.id === produtoIdFiltro);
       const nome = prod
@@ -392,7 +631,17 @@ export const AnaliseVendas: React.FC<Props> = ({ pedidos, produtos }) => {
       });
     }
     return chips;
-  }, [horaFiltro, produtoIdFiltro, categoria, pagamento, canal, statusFiltro, produtos, rankingProdutos]);
+  }, [
+    horaFiltro,
+    diaSemanaFiltro,
+    produtoIdFiltro,
+    categoria,
+    pagamento,
+    canal,
+    statusFiltro,
+    produtos,
+    rankingProdutos,
+  ]);
 
   const limparFiltrosAnalise = () => {
     setStatusFiltro('validos');
@@ -402,6 +651,7 @@ export const AnaliseVendas: React.FC<Props> = ({ pedidos, produtos }) => {
     setPagamento('TODOS');
     setCanal('TODOS');
     setHoraFiltro(null);
+    setDiaSemanaFiltro(null);
   };
 
   const selecionarPeriodoChip = (p: Exclude<PeriodoFiltro, 'custom'>) => {
@@ -424,8 +674,16 @@ export const AnaliseVendas: React.FC<Props> = ({ pedidos, produtos }) => {
     setHoraFiltro((atual) => (atual === hora ? null : hora));
   };
 
+  const toggleDia = (dia: number) => {
+    setDiaSemanaFiltro((atual) => (atual === dia ? null : dia));
+  };
+
   const toggleProduto = (id: string) => {
     setProdutoIdFiltro((atual) => (atual === id ? null : id));
+  };
+
+  const togglePagamento = (forma: string) => {
+    setPagamento((atual) => (atual === forma ? 'TODOS' : forma));
   };
 
   const exportarCsv = () => {
@@ -445,6 +703,16 @@ export const AnaliseVendas: React.FC<Props> = ({ pedidos, produtos }) => {
       `analise_horarios_${periodo}_${sufixo}.csv`,
       ['Hora', 'Pedidos', 'Receita'],
       dadosPorHora.map((row) => [row.hora, String(row.pedidos), row.receita.toFixed(2)])
+    );
+    baixarCsv(
+      `analise_dias_${periodo}_${sufixo}.csv`,
+      ['Dia', 'Pedidos', 'Receita'],
+      dadosPorDiaSemana.map((row) => [row.nome, String(row.pedidos), row.receita.toFixed(2)])
+    );
+    baixarCsv(
+      `analise_pagamentos_${periodo}_${sufixo}.csv`,
+      ['Forma', 'Pedidos', 'Receita'],
+      dadosPorPagamento.map((row) => [row.nome, String(row.pedidos), row.receita.toFixed(2)])
     );
   };
 
@@ -540,7 +808,7 @@ export const AnaliseVendas: React.FC<Props> = ({ pedidos, produtos }) => {
             type="button"
             onClick={exportarCsv}
             className="flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-bold transition-all shadow-xs active:scale-95 shrink-0 cursor-pointer"
-            title="Exportar ranking e horários em CSV"
+            title="Exportar ranking, horários, dias e pagamentos em CSV"
           >
             <Download className="w-3.5 h-3.5" />
             <span className="hidden sm:inline">Exportar CSV</span>
@@ -703,6 +971,9 @@ export const AnaliseVendas: React.FC<Props> = ({ pedidos, produtos }) => {
             <span className="text-xl sm:text-2xl font-black text-slate-900">
               R$ {kpis.receita.toLocaleString('pt-BR', { minimumFractionDigits: 2 })}
             </span>
+            <div className="mt-1">
+              <DeltaBadge atual={kpis.receita} anterior={kpisAnterior.receita} podeComparar={podeComparar} />
+            </div>
           </div>
         </div>
 
@@ -715,6 +986,13 @@ export const AnaliseVendas: React.FC<Props> = ({ pedidos, produtos }) => {
           </div>
           <div className="mt-2">
             <span className="text-xl sm:text-2xl font-black text-slate-900">{kpis.totalPedidos}</span>
+            <div className="mt-1">
+              <DeltaBadge
+                atual={kpis.totalPedidos}
+                anterior={kpisAnterior.totalPedidos}
+                podeComparar={podeComparar}
+              />
+            </div>
           </div>
         </div>
 
@@ -729,6 +1007,13 @@ export const AnaliseVendas: React.FC<Props> = ({ pedidos, produtos }) => {
             <span className="text-xl sm:text-2xl font-black text-slate-900">
               R$ {kpis.ticketMedio.toLocaleString('pt-BR', { minimumFractionDigits: 2 })}
             </span>
+            <div className="mt-1">
+              <DeltaBadge
+                atual={kpis.ticketMedio}
+                anterior={kpisAnterior.ticketMedio}
+                podeComparar={podeComparar}
+              />
+            </div>
           </div>
         </div>
 
@@ -741,6 +1026,13 @@ export const AnaliseVendas: React.FC<Props> = ({ pedidos, produtos }) => {
           </div>
           <div className="mt-2">
             <span className="text-xl sm:text-2xl font-black text-slate-900">{kpis.itensVendidos}</span>
+            <div className="mt-1">
+              <DeltaBadge
+                atual={kpis.itensVendidos}
+                anterior={kpisAnterior.itensVendidos}
+                podeComparar={podeComparar}
+              />
+            </div>
           </div>
         </div>
       </div>
@@ -848,6 +1140,143 @@ export const AnaliseVendas: React.FC<Props> = ({ pedidos, produtos }) => {
             emptyMessage="Nenhum produto vendido no filtro atual."
             defaultPageSize={10}
           />
+        </div>
+      </div>
+
+      <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
+        <div className="bg-[#eaecf0] rounded-xl p-4 border border-slate-200 shadow-xs">
+          <div className="mb-3">
+            <h3 className="font-bold text-sm text-slate-900 flex items-center gap-1.5">
+              <CalendarDays className="w-4 h-4 text-blue-600" />
+              Vendas por dia da semana
+            </h3>
+            <p className="text-[11px] text-slate-500">
+              Clique num dia para filtrar
+              {picoDia !== null ? ` · Pico: ${DIAS_SEMANA[picoDia]}` : ''}
+            </p>
+          </div>
+          <div className="h-60 w-full">
+            <ResponsiveContainer width="100%" height="100%">
+              <BarChart
+                data={dadosPorDiaSemana}
+                margin={{ top: 8, right: 8, left: -12, bottom: 0 }}
+                onClick={(state) => {
+                  const payload = (
+                    state as { activePayload?: Array<{ payload?: { dia?: number } }> } | null
+                  )?.activePayload?.[0]?.payload;
+                  if (typeof payload?.dia === 'number') toggleDia(payload.dia);
+                }}
+              >
+                <CartesianGrid strokeDasharray="3 3" vertical={false} stroke="#e2e8f0" />
+                <XAxis dataKey="nome" stroke="#94a3b8" fontSize={11} tickLine={false} />
+                <YAxis stroke="#94a3b8" fontSize={10} tickLine={false} tickFormatter={(v) => `R$${v}`} />
+                <Tooltip
+                  formatter={(val: number | string) => [
+                    `R$ ${Number(val).toLocaleString('pt-BR', { minimumFractionDigits: 2 })}`,
+                    'Receita',
+                  ]}
+                  contentStyle={{
+                    backgroundColor: '#0f172a',
+                    borderRadius: '8px',
+                    color: '#fff',
+                    fontSize: '11px',
+                    border: 'none',
+                  }}
+                />
+                <Bar dataKey="receita" radius={[4, 4, 0, 0]} cursor="pointer">
+                  {dadosPorDiaSemana.map((entry) => {
+                    const ativo = diaSemanaFiltro === entry.dia;
+                    const pico = picoDia === entry.dia;
+                    let fill = '#0ea5e9';
+                    if (pico) fill = '#f59e0b';
+                    if (ativo) fill = '#0369a1';
+                    return <Cell key={entry.nome} fill={fill} />;
+                  })}
+                </Bar>
+              </BarChart>
+            </ResponsiveContainer>
+          </div>
+        </div>
+
+        <div className="bg-[#eaecf0] rounded-xl p-4 border border-slate-200 shadow-xs">
+          <div className="mb-3">
+            <h3 className="font-bold text-sm text-slate-900 flex items-center gap-1.5">
+              <CreditCard className="w-4 h-4 text-blue-600" />
+              Receita por forma de pagamento
+            </h3>
+            <p className="text-[11px] text-slate-500">Clique numa fatia para filtrar a forma</p>
+          </div>
+          {dadosPorPagamento.length === 0 ? (
+            <div className="h-60 flex items-center justify-center text-xs text-slate-500 font-semibold">
+              Sem pagamentos no filtro atual.
+            </div>
+          ) : (
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 items-center">
+              <div className="h-56 w-full">
+                <ResponsiveContainer width="100%" height="100%">
+                  <PieChart>
+                    <Pie
+                      data={dadosPorPagamento}
+                      dataKey="receita"
+                      nameKey="nome"
+                      cx="50%"
+                      cy="50%"
+                      innerRadius={45}
+                      outerRadius={75}
+                      paddingAngle={2}
+                      cursor="pointer"
+                      onClick={(_, index) => {
+                        const item = dadosPorPagamento[index];
+                        if (item) togglePagamento(item.forma);
+                      }}
+                    >
+                      {dadosPorPagamento.map((entry) => (
+                        <Cell
+                          key={entry.forma}
+                          fill={entry.color}
+                          stroke={pagamento === entry.forma ? '#0f172a' : 'transparent'}
+                          strokeWidth={pagamento === entry.forma ? 2 : 0}
+                        />
+                      ))}
+                    </Pie>
+                    <Tooltip
+                      formatter={(val: number | string) => [
+                        `R$ ${Number(val).toLocaleString('pt-BR', { minimumFractionDigits: 2 })}`,
+                        'Receita',
+                      ]}
+                      contentStyle={{
+                        backgroundColor: '#0f172a',
+                        borderRadius: '8px',
+                        color: '#fff',
+                        fontSize: '11px',
+                        border: 'none',
+                      }}
+                    />
+                  </PieChart>
+                </ResponsiveContainer>
+              </div>
+              <div className="space-y-1.5">
+                {dadosPorPagamento.map((item) => (
+                  <button
+                    key={item.forma}
+                    type="button"
+                    onClick={() => togglePagamento(item.forma)}
+                    className={`w-full flex items-center gap-2 px-2 py-1.5 rounded-lg border text-left text-xs cursor-pointer ${
+                      pagamento === item.forma
+                        ? 'bg-blue-50 border-blue-200'
+                        : 'bg-white border-slate-200 hover:bg-slate-50'
+                    }`}
+                  >
+                    <span className="h-2.5 w-2.5 rounded-full shrink-0" style={{ backgroundColor: item.color }} />
+                    <span className="font-bold text-slate-700 truncate">{item.nome}</span>
+                    <strong className="text-slate-900 ml-auto whitespace-nowrap">
+                      R$ {item.receita.toFixed(0)}
+                    </strong>
+                  </button>
+                ))}
+              </div>
+            </div>
+          )}
         </div>
       </div>
     </div>
