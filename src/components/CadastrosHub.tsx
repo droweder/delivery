@@ -88,6 +88,8 @@ import {
   consultarCep,
   consultarCnpj,
   consultarDdd,
+  consultarMunicipios,
+  consultarUfs,
   formatarCep,
   formatarCpfCnpj,
   formatarTelefone,
@@ -95,6 +97,8 @@ import {
   isCnpj,
   isCpf,
   tipoDocumento,
+  IbgeMunicipio,
+  IbgeUf,
 } from '../services/consultaApi';
 
 interface Props {
@@ -291,6 +295,15 @@ export const CadastrosHub: React.FC<Props> = ({
   const [entregadorModal, setEntregadorModal] = useState<Partial<Entregador> | null>(null);
   const [bairroModal, setBairroModal] = useState<Partial<BairroTaxa> | null>(null);
   const [importandoBairrosCidade, setImportandoBairrosCidade] = useState(false);
+  const [modalImportarBairrosAberto, setModalImportarBairrosAberto] = useState(false);
+  const [ufsImportacao, setUfsImportacao] = useState<IbgeUf[]>([]);
+  const [municipiosImportacao, setMunicipiosImportacao] = useState<IbgeMunicipio[]>([]);
+  const [carregandoUfsImportacao, setCarregandoUfsImportacao] = useState(false);
+  const [carregandoMunicipiosImportacao, setCarregandoMunicipiosImportacao] = useState(false);
+  const [ufImportacao, setUfImportacao] = useState(ufPadraoEmpresa);
+  const [cidadeImportacao, setCidadeImportacao] = useState(cidadePadraoEmpresa);
+  const [taxaImportacao, setTaxaImportacao] = useState(5);
+  const [tempoImportacao, setTempoImportacao] = useState(25);
 
   // Filtro por Tipo de Produto
   const [filtroTipoProduto, setFiltroTipoProduto] = useState<string>('TODOS');
@@ -651,6 +664,11 @@ export const CadastrosHub: React.FC<Props> = ({
   const handleSalvarEntregador = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!entregadorModal?.nome) return;
+    const cpfDigits = apenasDigitos(entregadorModal.cpf || '');
+    if (cpfDigits && (cpfDigits.length !== 11 || !validarCpfDigitos(cpfDigits))) {
+      exibirNotificacao('erro', 'CPF do entregador inválido.');
+      return;
+    }
     try {
       setSalvando(true);
       await onSalvarEntregador(entregadorModal);
@@ -681,32 +699,74 @@ export const CadastrosHub: React.FC<Props> = ({
     }
   };
 
-  const handleImportarBairrosDaCidade = async () => {
+  const abrirModalImportarBairros = async () => {
     if (!onImportarBairrosCidade) return;
-    const cidade = cidadePadraoEmpresa;
-    const estado = ufPadraoEmpresa;
-    if (!cidade || !estado) {
-      exibirNotificacao('erro', 'Cadastre a cidade e o estado da empresa antes de importar os bairros.');
+    const taxaPadrao = Number(empresaRef?.configuracoes?.cobrarTaxaEntregaPadrao ?? 5);
+    setUfImportacao(ufPadraoEmpresa);
+    setCidadeImportacao(cidadePadraoEmpresa);
+    setTaxaImportacao(Number.isFinite(taxaPadrao) ? taxaPadrao : 5);
+    setTempoImportacao(25);
+    setModalImportarBairrosAberto(true);
+    setCarregandoUfsImportacao(true);
+    try {
+      const ufs = await consultarUfs();
+      setUfsImportacao(ufs);
+    } catch {
+      setUfsImportacao([]);
+    } finally {
+      setCarregandoUfsImportacao(false);
+    }
+  };
+
+  useEffect(() => {
+    if (!modalImportarBairrosAberto || !ufImportacao || ufImportacao.length !== 2) {
+      setMunicipiosImportacao([]);
       return;
     }
-    const taxaPadrao = Number(empresaRef?.configuracoes?.cobrarTaxaEntregaPadrao ?? 5);
-    const ok = await confirmDialog({
-      titulo: 'Importar bairros da cidade?',
-      mensagem: `Serão importados os bairros de ${cidade}/${estado}. Bairros já cadastrados serão ignorados. Taxa inicial: ${formatarMoeda(
-        Number.isFinite(taxaPadrao) ? taxaPadrao : 5
-      )} · Tempo médio: 25 min.`,
-      textoConfirmar: 'Importar',
-      variante: 'padrao',
-    });
-    if (!ok) return;
+    let ativo = true;
+    setCarregandoMunicipiosImportacao(true);
+    consultarMunicipios(ufImportacao)
+      .then((lista) => {
+        if (!ativo) return;
+        setMunicipiosImportacao(lista);
+        const existe = lista.some(
+          (m) => m.nome.localeCompare(cidadeImportacao, 'pt-BR', { sensitivity: 'accent' }) === 0
+        );
+        if (!existe && lista.length > 0) {
+          const padrao = lista.find(
+            (m) => m.nome.localeCompare(cidadePadraoEmpresa, 'pt-BR', { sensitivity: 'accent' }) === 0
+          );
+          setCidadeImportacao(padrao?.nome || lista[0].nome);
+        }
+      })
+      .catch(() => {
+        if (ativo) setMunicipiosImportacao([]);
+      })
+      .finally(() => {
+        if (ativo) setCarregandoMunicipiosImportacao(false);
+      });
+    return () => {
+      ativo = false;
+    };
+  }, [modalImportarBairrosAberto, ufImportacao]);
+
+  const handleConfirmarImportarBairros = async () => {
+    if (!onImportarBairrosCidade) return;
+    const cidade = cidadeImportacao.trim();
+    const estado = ufImportacao.trim().toUpperCase();
+    if (!cidade || estado.length !== 2) {
+      exibirNotificacao('erro', 'Selecione a UF e a cidade para importar os bairros.');
+      return;
+    }
     try {
       setImportandoBairrosCidade(true);
       const resultado = await onImportarBairrosCidade({
         cidade,
         estado,
-        taxaEntrega: Number.isFinite(taxaPadrao) ? taxaPadrao : 5,
-        tempoMedioMin: 25,
+        taxaEntrega: Number.isFinite(taxaImportacao) ? taxaImportacao : 5,
+        tempoMedioMin: Number.isFinite(tempoImportacao) && tempoImportacao > 0 ? tempoImportacao : 25,
       });
+      setModalImportarBairrosAberto(false);
       if (resultado.importados === 0) {
         exibirNotificacao(
           'aviso',
@@ -1008,10 +1068,10 @@ export const CadastrosHub: React.FC<Props> = ({
             {onImportarBairrosCidade && (
               <button
                 type="button"
-                onClick={handleImportarBairrosDaCidade}
+                onClick={abrirModalImportarBairros}
                 disabled={importandoBairrosCidade}
                 className="px-3 py-1.5 rounded-xl bg-emerald-600 hover:bg-emerald-500 disabled:opacity-60 text-white font-bold text-xs shadow-xs transition-all flex items-center gap-1.5 active:scale-95 shrink-0 cursor-pointer"
-                title={`Importar bairros de ${cidadePadraoEmpresa}/${ufPadraoEmpresa}`}
+                title="Escolher cidade e importar bairros"
               >
                 {importandoBairrosCidade ? (
                   <Loader2 className="w-3.5 h-3.5 animate-spin" />
@@ -2194,8 +2254,8 @@ export const CadastrosHub: React.FC<Props> = ({
       {/* ========================================================================= */}
       {entregadorModal && (
         <div className="fixed inset-0 bg-black/60 backdrop-blur-xs flex items-center justify-center p-3 sm:p-4 z-50 animate-fade-in">
-          <div className="bg-[#eaecf0] dark:bg-slate-900/90 border border-slate-300 dark:border-slate-800 rounded-2xl w-full max-w-md overflow-hidden shadow-2xl flex flex-col">
-            <div className="bg-slate-50 dark:bg-slate-800/80 p-4 border-b border-slate-200 dark:border-slate-700 flex items-center justify-between">
+          <div className="bg-[#eaecf0] dark:bg-slate-900/90 border border-slate-300 dark:border-slate-800 rounded-2xl w-full max-w-lg overflow-hidden shadow-2xl flex flex-col max-h-[90vh]">
+            <div className="bg-slate-50 dark:bg-slate-800/80 p-4 border-b border-slate-200 dark:border-slate-700 flex items-center justify-between shrink-0">
               <h3 className="font-black text-sm sm:text-base text-slate-900 dark:text-white">
                 {entregadorModal.id ? `Editar: ${entregadorModal.nome}` : 'Novo Colaborador / Entregador'}
               </h3>
@@ -2204,7 +2264,7 @@ export const CadastrosHub: React.FC<Props> = ({
               </button>
             </div>
 
-            <form onSubmit={handleSalvarEntregador} className="p-4 sm:p-6 space-y-4 text-xs">
+            <form onSubmit={handleSalvarEntregador} className="p-4 sm:p-6 space-y-4 text-xs overflow-y-auto">
               <div>
                 <label className="block font-bold text-slate-700 dark:text-slate-300 mb-1">Nome *</label>
                 <input
@@ -2217,15 +2277,83 @@ export const CadastrosHub: React.FC<Props> = ({
                 />
               </div>
 
-              <div>
-                <label className="block font-bold text-slate-700 dark:text-slate-300 mb-1">Telefone</label>
-                <input
-                  type="text"
-                  value={entregadorModal.telefone || ''}
-                  onChange={(e) => setEntregadorModal({ ...entregadorModal, telefone: e.target.value })}
-                  placeholder="(11) 98888-1111"
-                  className="w-full p-2.5 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 text-slate-900 dark:text-white"
-                />
+              <div className="grid grid-cols-2 gap-3">
+                <div>
+                  <label className="block font-bold text-slate-700 dark:text-slate-300 mb-1">Telefone</label>
+                  <input
+                    type="text"
+                    value={entregadorModal.telefone || ''}
+                    onChange={(e) =>
+                      setEntregadorModal({ ...entregadorModal, telefone: formatarTelefone(e.target.value) })
+                    }
+                    placeholder="(11) 98888-1111"
+                    className="w-full p-2.5 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 text-slate-900 dark:text-white"
+                  />
+                </div>
+                <div>
+                  <label className="block font-bold text-slate-700 dark:text-slate-300 mb-1">CPF</label>
+                  <input
+                    type="text"
+                    value={entregadorModal.cpf || ''}
+                    onChange={(e) =>
+                      setEntregadorModal({ ...entregadorModal, cpf: formatarCpfCnpj(e.target.value) })
+                    }
+                    placeholder="000.000.000-00"
+                    className="w-full p-2.5 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 text-slate-900 dark:text-white font-mono"
+                  />
+                </div>
+              </div>
+
+              <div className="grid grid-cols-2 gap-3">
+                <div>
+                  <label className="block font-bold text-slate-700 dark:text-slate-300 mb-1">RG</label>
+                  <input
+                    type="text"
+                    value={entregadorModal.rg || ''}
+                    onChange={(e) => setEntregadorModal({ ...entregadorModal, rg: e.target.value.toUpperCase() })}
+                    placeholder="0.000.000"
+                    className="w-full p-2.5 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 text-slate-900 dark:text-white font-mono"
+                  />
+                </div>
+                <div>
+                  <label className="block font-bold text-slate-700 dark:text-slate-300 mb-1">Nº CNH</label>
+                  <input
+                    type="text"
+                    value={entregadorModal.cnh || ''}
+                    onChange={(e) =>
+                      setEntregadorModal({ ...entregadorModal, cnh: apenasDigitos(e.target.value).slice(0, 11) })
+                    }
+                    placeholder="00000000000"
+                    className="w-full p-2.5 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 text-slate-900 dark:text-white font-mono"
+                  />
+                </div>
+              </div>
+
+              <div className="grid grid-cols-2 gap-3">
+                <div>
+                  <label className="block font-bold text-slate-700 dark:text-slate-300 mb-1">Categoria CNH</label>
+                  <select
+                    value={entregadorModal.categoriaCnh || ''}
+                    onChange={(e) => setEntregadorModal({ ...entregadorModal, categoriaCnh: e.target.value })}
+                    className="w-full p-2.5 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 text-slate-900 dark:text-white"
+                  >
+                    <option value="">Selecione</option>
+                    <option value="A">A (Moto)</option>
+                    <option value="B">B (Carro)</option>
+                    <option value="AB">AB (Moto e Carro)</option>
+                    <option value="C">C (Caminhão)</option>
+                    <option value="D">D (Passageiros)</option>
+                  </select>
+                </div>
+                <div>
+                  <label className="block font-bold text-slate-700 dark:text-slate-300 mb-1">Validade CNH</label>
+                  <input
+                    type="date"
+                    value={entregadorModal.validadeCnh || ''}
+                    onChange={(e) => setEntregadorModal({ ...entregadorModal, validadeCnh: e.target.value })}
+                    className="w-full p-2.5 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 text-slate-900 dark:text-white"
+                  />
+                </div>
               </div>
 
               {veiculos.length > 0 && (
@@ -2466,6 +2594,127 @@ export const CadastrosHub: React.FC<Props> = ({
         </div>
       )}
 
+      {modalImportarBairrosAberto && (
+        <div className="fixed inset-0 z-50 bg-black/50 backdrop-blur-xs flex items-center justify-center p-4">
+          <div className="bg-white dark:bg-slate-900 rounded-2xl shadow-xl border border-slate-200 dark:border-slate-700 w-full max-w-md overflow-hidden">
+            <div className="px-5 py-3.5 border-b border-slate-200 dark:border-slate-800 flex items-center justify-between bg-slate-50 dark:bg-slate-800/70">
+              <div>
+                <h3 className="font-black text-sm text-slate-900 dark:text-white">Importar bairros</h3>
+                <p className="text-[11px] text-slate-500">Escolha a cidade de origem dos bairros</p>
+              </div>
+              <button
+                type="button"
+                onClick={() => !importandoBairrosCidade && setModalImportarBairrosAberto(false)}
+                className="text-slate-400 hover:text-slate-600"
+              >
+                <X className="w-5 h-5" />
+              </button>
+            </div>
+
+            <div className="p-5 space-y-4 text-xs">
+              <div className="grid grid-cols-3 gap-3">
+                <div>
+                  <label className="block font-bold text-slate-700 dark:text-slate-300 mb-1">UF *</label>
+                  <select
+                    value={ufImportacao}
+                    disabled={carregandoUfsImportacao || importandoBairrosCidade}
+                    onChange={(e) => {
+                      setUfImportacao(e.target.value);
+                      setCidadeImportacao('');
+                    }}
+                    className="w-full p-2.5 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 text-slate-900 dark:text-white font-bold"
+                  >
+                    <option value="">—</option>
+                    {ufsImportacao.map((uf) => (
+                      <option key={uf.sigla} value={uf.sigla}>
+                        {uf.sigla}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+                <div className="col-span-2">
+                  <label className="block font-bold text-slate-700 dark:text-slate-300 mb-1">Cidade *</label>
+                  <select
+                    value={cidadeImportacao}
+                    disabled={!ufImportacao || carregandoMunicipiosImportacao || importandoBairrosCidade}
+                    onChange={(e) => setCidadeImportacao(e.target.value)}
+                    className="w-full p-2.5 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 text-slate-900 dark:text-white font-medium"
+                  >
+                    <option value="">
+                      {carregandoMunicipiosImportacao ? 'Carregando...' : 'Selecione a cidade'}
+                    </option>
+                    {municipiosImportacao.map((m) => (
+                      <option key={m.codigo_ibge || m.nome} value={m.nome}>
+                        {m.nome}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+              </div>
+
+              <div className="grid grid-cols-2 gap-3">
+                <div>
+                  <label className="block font-bold text-slate-700 dark:text-slate-300 mb-1">Taxa inicial (R$)</label>
+                  <input
+                    type="number"
+                    step="0.50"
+                    min="0"
+                    value={taxaImportacao}
+                    disabled={importandoBairrosCidade}
+                    onChange={(e) => setTaxaImportacao(parseFloat(e.target.value) || 0)}
+                    className="w-full p-2.5 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 text-slate-900 dark:text-white font-bold"
+                  />
+                </div>
+                <div>
+                  <label className="block font-bold text-slate-700 dark:text-slate-300 mb-1">Tempo médio (min)</label>
+                  <input
+                    type="number"
+                    min="1"
+                    value={tempoImportacao}
+                    disabled={importandoBairrosCidade}
+                    onChange={(e) => setTempoImportacao(parseInt(e.target.value, 10) || 25)}
+                    className="w-full p-2.5 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 text-slate-900 dark:text-white"
+                  />
+                </div>
+              </div>
+
+              <p className="text-[11px] text-slate-500 leading-relaxed">
+                Bairros já cadastrados nesta empresa serão ignorados. A cidade padrão da empresa continua sendo
+                usada só como sugestão inicial.
+              </p>
+
+              <div className="pt-2 flex justify-end gap-2">
+                <button
+                  type="button"
+                  disabled={importandoBairrosCidade}
+                  onClick={() => setModalImportarBairrosAberto(false)}
+                  className="px-4 py-2 rounded-xl bg-slate-100 dark:bg-slate-800 text-slate-700 dark:text-slate-300 font-bold"
+                >
+                  Cancelar
+                </button>
+                <button
+                  type="button"
+                  disabled={
+                    importandoBairrosCidade ||
+                    !ufImportacao ||
+                    !cidadeImportacao ||
+                    carregandoMunicipiosImportacao
+                  }
+                  onClick={handleConfirmarImportarBairros}
+                  className="px-5 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-500 disabled:opacity-60 text-white font-black shadow-md flex items-center gap-1.5"
+                >
+                  {importandoBairrosCidade ? (
+                    <Loader2 className="w-4 h-4 animate-spin" />
+                  ) : (
+                    <Download className="w-4 h-4" />
+                  )}
+                  <span>{importandoBairrosCidade ? 'Importando...' : 'Importar'}</span>
+                </button>
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
 
       {/* Modal: Extrato de Cashback do Cliente */}
       {clienteExtratoModal && (
