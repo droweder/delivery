@@ -3,7 +3,7 @@
 // Estratégia de Cache e Sincronização em Segundo Plano para Entregadores
 // ============================================================================
 
-const CACHE_NAME = 'movedelivery-v3';
+const CACHE_NAME = 'movedelivery-v4';
 const OSM_TILE_CACHE = 'movedelivery-osm-tiles-v1';
 const STATIC_ASSETS = ['/', '/manifest.json', '/favicon.svg'];
 

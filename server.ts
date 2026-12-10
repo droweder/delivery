@@ -14138,8 +14138,11 @@ out tags;`;
           res.sendFile(path.join(distPath, 'index.html'));
         });
       }
-      app.listen(PORT, '0.0.0.0', async () => {
-  await syncFromSupabase();
+      // Sem host explícito: Node faz dual-stack (:: + IPv4) quando IPv6 existe.
+      // Bind só em 0.0.0.0 quebrava browsers que resolvem localhost -> ::1
+      // (ERR_CONNECTION_REFUSED na tela de login /api/*).
+      app.listen(PORT, async () => {
+        await syncFromSupabase();
         console.log(`🚀 Disk Entrega Server rodando em http://localhost:${PORT}`);
       });
     })();
