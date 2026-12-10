@@ -222,6 +222,19 @@ export const MODULE_TABS: ModuleTabDefinition[] = [
       isSuper || u.perfil === 'ADMIN' || Boolean(u.permissoes?.verDashboardGerencial),
   },
   {
+    id: 'analise_vendas',
+    requiredModule: 'acerto_financeiro',
+    label: 'Análise de Vendas',
+    shortLabel: 'Vendas',
+    subtitle: 'Produtos, horários de pico e rendimento do período',
+    descricao: 'Análise de produtos vendidos, horários e receita',
+    group: 'gestao',
+    icon: FileSpreadsheet,
+    color: 'text-emerald-400',
+    canUserAccess: (u, isSuper) =>
+      isSuper || u.perfil === 'ADMIN' || Boolean(u.permissoes?.verDashboardGerencial),
+  },
+  {
     id: 'ger_produtividade',
     requiredModule: 'delivery_rotas',
     label: 'Produtividade',
@@ -434,6 +447,7 @@ export function getFirstAllowedTab(
     'contas_receber',
     'ger_dre',
     'gerencia',
+    'analise_vendas',
     'ger_produtividade',
     'estoque',
     'vasilhames',

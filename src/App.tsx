@@ -68,6 +68,9 @@ const EstoqueVasilhames = lazy(() =>
 const DashboardGerente = lazy(() =>
   import('./components/DashboardGerente').then((m) => ({ default: m.DashboardGerente }))
 );
+const AnaliseVendas = lazy(() =>
+  import('./components/AnaliseVendas').then((m) => ({ default: m.AnaliseVendas }))
+);
 const GestaoPedidos = lazy(() =>
   import('./components/GestaoPedidos').then((m) => ({ default: m.GestaoPedidos }))
 );
@@ -1318,6 +1321,10 @@ export default function App() {
                         : 'dashboard'
                     }
                   />
+                )}
+
+                {activeTab === 'analise_vendas' && (
+                  <AnaliseVendas pedidos={pedidos} produtos={produtos} />
                 )}
 
                 {(activeTab === 'cad_produtos' ||

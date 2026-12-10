@@ -126,6 +126,7 @@ export type MainTab =
   | 'estoque'
   | 'vasilhames'
   | 'gerencia'
+  | 'analise_vendas'
   | 'ger_produtividade'
   | 'cad_produtos'
   | 'cad_tabelas'
