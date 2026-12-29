@@ -119,6 +119,13 @@ export function closeTabState(
 
 export function closeOtherTabsState(state: OpenTabsState): OpenTabsState {
   const normalizedActive = normalizeTabId(state.activeTab);
+  if (
+    state.openTabs.length === 1 &&
+    state.openTabs[0] === normalizedActive &&
+    state.activeTab === normalizedActive
+  ) {
+    return state;
+  }
   return {
     ...state,
     openTabs: [normalizedActive],

@@ -34,6 +34,10 @@ export interface OpenOrFocusTabOptions {
   replaceHistory?: boolean;
 }
 
+function isKnownModuleTab(tab: string): tab is MainTab {
+  return Object.prototype.hasOwnProperty.call(MODULE_TABS_BY_ID, tab);
+}
+
 function getLocalStorage(): Storage | null {
   if (typeof window === 'undefined') return null;
   try {
@@ -90,7 +94,7 @@ export function useOpenTabs({
   const isStrictAllowed = useCallback(
     (tab: MainTab) =>
       Boolean(usuarioLogado) &&
-      tab in MODULE_TABS_BY_ID &&
+      isKnownModuleTab(tab) &&
       isTabAllowed(tab, usuarioLogado, empresaAtual, isSuperAdmin),
     [usuarioLogado, empresaAtual, isSuperAdmin]
   );
@@ -98,8 +102,8 @@ export function useOpenTabs({
   const canUserAccessTab = useCallback(
     (tab: MainTab) => {
       if (!usuarioLogado) return false;
+      if (!isKnownModuleTab(tab)) return false;
       const def = MODULE_TABS_BY_ID[tab];
-      if (!def) return false;
       return def.canUserAccess(usuarioLogado, effectiveSuperAdmin);
     },
     [usuarioLogado, effectiveSuperAdmin]
@@ -191,14 +195,17 @@ export function useOpenTabs({
       sanitized.openTabs.some((tab, index) => tab !== current.openTabs[index]);
 
     if (changed) {
-      applyState(sanitized, { syncHistory: true, replaceHistory: true });
+      const displayChanged =
+        resolveDisplayTab(sanitized.activeTab, sanitized.equipeSubTab) !==
+        resolveDisplayTab(current.activeTab, current.equipeSubTab);
+      applyState(sanitized, { syncHistory: displayChanged, replaceHistory: displayChanged });
     }
   }, [usuarioLogado, modoSuperAdminHub, scopeKey, canUserAccessTab, fallbackTab, applyState]);
 
   const openOrFocusTab = useCallback(
     (tab: MainTab, opts?: OpenOrFocusTabOptions): boolean => {
       if (!usuarioLogado) return false;
-      if (!(tab in MODULE_TABS_BY_ID)) return false;
+      if (!isKnownModuleTab(tab)) return false;
 
       const targetTab = canUserAccessTab(tab) ? tab : fallbackTabRef.current;
       const outcome = openOrFocusTabState(stateRef.current, targetTab, MAX_OPEN_TABS);
@@ -206,6 +213,16 @@ export function useOpenTabs({
       if (outcome.limitReached) {
         onLimitReachedRef.current();
         return false;
+      }
+
+      if (outcome.state === stateRef.current) {
+        if (opts?.replaceHistory) {
+          syncBrowserHistory(
+            resolveDisplayTab(outcome.state.activeTab, outcome.state.equipeSubTab),
+            true
+          );
+        }
+        return true;
       }
 
       applyState(outcome.state, {
@@ -228,6 +245,7 @@ export function useOpenTabs({
 
   const closeOtherTabs = useCallback(() => {
     const nextState = closeOtherTabsState(stateRef.current);
+    if (nextState === stateRef.current) return;
     applyState(nextState, { syncHistory: true });
   }, [applyState]);
 
