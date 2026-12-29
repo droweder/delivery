@@ -118,6 +118,24 @@ test('shouldDelayGroupSwitch protege diagonal para direita e libera movimento re
     false
   );
 
+  // Flyout colapsado ou vazio nao deve travar troca
+  assert.equal(
+    shouldDelayGroupSwitch({
+      anchorPoint: { x: 120, y: 140 },
+      currentPoint: { x: 185, y: 210 },
+      flyoutRect: { ...flyoutRect, width: 0 },
+    }),
+    false
+  );
+  assert.equal(
+    shouldDelayGroupSwitch({
+      anchorPoint: { x: 120, y: 140 },
+      currentPoint: { x: 185, y: 210 },
+      flyoutRect: { ...flyoutRect, height: 0 },
+    }),
+    false
+  );
+
   // Respeita tolerancePx customizada acima do topo do flyout
   assert.equal(
     shouldDelayGroupSwitch({

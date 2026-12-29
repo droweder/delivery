@@ -55,23 +55,28 @@ export function useMenuAim<T extends string>({
     pendingTargetRef.current = null;
   }, []);
 
-  const schedulePendingSwitch = useCallback((target: Exclude<PendingTarget<T>, null>) => {
-    if (dwellTimerRef.current !== null) {
-      clearTimeout(dwellTimerRef.current);
+  const flushPendingSwitch = useCallback(() => {
+    const pending = pendingTargetRef.current;
+    cancelPendingSwitch();
+    if (!pending) return;
+    if (pending.kind === 'close') {
+      historyRef.current = [];
+      onChangeGroupRef.current(null);
+    } else {
+      onChangeGroupRef.current(pending.group);
     }
-    pendingTargetRef.current = target;
-    dwellTimerRef.current = setTimeout(() => {
-      const pending = pendingTargetRef.current;
-      dwellTimerRef.current = null;
-      pendingTargetRef.current = null;
-      if (!pending) return;
-      if (pending.kind === 'close') {
-        onChangeGroupRef.current(null);
-      } else {
-        onChangeGroupRef.current(pending.group);
+  }, [cancelPendingSwitch]);
+
+  const schedulePendingSwitch = useCallback(
+    (target: Exclude<PendingTarget<T>, null>) => {
+      if (dwellTimerRef.current !== null) {
+        clearTimeout(dwellTimerRef.current);
       }
-    }, dwellMsRef.current);
-  }, []);
+      pendingTargetRef.current = target;
+      dwellTimerRef.current = setTimeout(flushPendingSwitch, dwellMsRef.current);
+    },
+    [flushPendingSwitch]
+  );
 
   const recordPoint = useCallback((point: Point): Point | null => {
     const history = historyRef.current;
@@ -94,6 +99,7 @@ export function useMenuAim<T extends string>({
   useEffect(() => {
     if (activeGroup === null) {
       cancelPendingSwitch();
+      historyRef.current = [];
     }
   }, [activeGroup, cancelPendingSwitch]);
 
@@ -115,6 +121,12 @@ export function useMenuAim<T extends string>({
       }
 
       const flyoutRect = getFlyoutRect();
+      if (isPointInRect(currentPoint, flyoutRect)) {
+        cancelPendingSwitch();
+        historyRef.current = [];
+        return;
+      }
+
       if (
         shouldDelayGroupSwitch({
           anchorPoint,
@@ -123,9 +135,12 @@ export function useMenuAim<T extends string>({
         })
       ) {
         schedulePendingSwitch(pendingTargetRef.current);
+        return;
       }
+
+      flushPendingSwitch();
     },
-    [cancelPendingSwitch, getFlyoutRect, recordPoint, schedulePendingSwitch]
+    [cancelPendingSwitch, flushPendingSwitch, getFlyoutRect, recordPoint, schedulePendingSwitch]
   );
 
   const onGroupMouseEnter = useCallback(
@@ -161,6 +176,7 @@ export function useMenuAim<T extends string>({
   const onGroupClick = useCallback(
     (group: T) => {
       cancelPendingSwitch();
+      historyRef.current = [];
       onChangeGroupRef.current(group);
     },
     [cancelPendingSwitch]
@@ -168,12 +184,14 @@ export function useMenuAim<T extends string>({
 
   const onFlyoutMouseEnter = useCallback(() => {
     cancelPendingSwitch();
+    historyRef.current = [];
   }, [cancelPendingSwitch]);
 
   const onGroupsAreaMouseLeave = useCallback(
     (event: MouseLeaveEvent) => {
       if (activeGroupRef.current === null) {
         cancelPendingSwitch();
+        historyRef.current = [];
         return;
       }
 
@@ -185,6 +203,7 @@ export function useMenuAim<T extends string>({
         flyoutEl.contains(event.relatedTarget)
       ) {
         cancelPendingSwitch();
+        historyRef.current = [];
         return;
       }
 
@@ -194,6 +213,7 @@ export function useMenuAim<T extends string>({
 
       if (isPointInRect(currentPoint, flyoutRect)) {
         cancelPendingSwitch();
+        historyRef.current = [];
         return;
       }
 
@@ -209,6 +229,7 @@ export function useMenuAim<T extends string>({
       }
 
       cancelPendingSwitch();
+      historyRef.current = [];
       onChangeGroupRef.current(null);
     },
     [cancelPendingSwitch, flyoutRef, getFlyoutRect, recordPoint, schedulePendingSwitch]

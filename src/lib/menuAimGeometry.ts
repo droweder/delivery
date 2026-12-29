@@ -64,6 +64,10 @@ export function shouldDelayGroupSwitch(params: {
     return false;
   }
 
+  if (flyoutRect.width <= 0 || flyoutRect.height <= 0) {
+    return false;
+  }
+
   if (currentPoint.x <= anchorPoint.x) {
     return false;
   }
