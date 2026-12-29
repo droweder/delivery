@@ -19,6 +19,37 @@ L.Icon.Default.mergeOptions({
   shadowUrl,
 });
 
+function coordenada(valor: number, fallback: number) {
+  const numero = Number(valor);
+  return Number.isFinite(numero) && numero !== 0 ? numero : fallback;
+}
+
+class MapaComFallback extends React.Component<
+  { children: React.ReactNode; onFalhar: () => void },
+  { falhou: boolean }
+> {
+  declare props: Readonly<{ children: React.ReactNode; onFalhar: () => void }>;
+  declare state: { falhou: boolean };
+
+  constructor(props: { children: React.ReactNode; onFalhar: () => void }) {
+    super(props);
+    this.state = { falhou: false };
+  }
+
+  static getDerivedStateFromError() {
+    return { falhou: true };
+  }
+
+  componentDidCatch() {
+    this.props.onFalhar();
+  }
+
+  render() {
+    if (this.state.falhou) return null;
+    return this.props.children;
+  }
+}
+
 interface LocationPickerMapProps {
   enderecoCompleto?: string;
   lat: number;
@@ -65,16 +96,23 @@ function LeafletMapEvents({
 
 export function LocationPickerMap({ enderecoCompleto, lat, lng, onChangeLocation }: LocationPickerMapProps) {
   const apiKey = import.meta.env.VITE_GOOGLE_MAPS_API_KEY;
-  const [markerPosition, setMarkerPosition] = useState({ lat: lat || -23.55052, lng: lng || -46.633308 });
-  const [mapCenter, setMapCenter] = useState({ lat: lat || -23.55052, lng: lng || -46.633308 });
+  const latInicial = coordenada(lat, -23.55052);
+  const lngInicial = coordenada(lng, -46.633308);
+  const [markerPosition, setMarkerPosition] = useState({ lat: latInicial, lng: lngInicial });
+  const [mapCenter, setMapCenter] = useState({ lat: latInicial, lng: lngInicial });
   const [isGeocoding, setIsGeocoding] = useState(false);
+  const [mapaIndisponivel, setMapaIndisponivel] = useState(false);
   const lastGeocodedAddress = useRef('');
+  const onChangeRef = useRef(onChangeLocation);
+  onChangeRef.current = onChangeLocation;
 
   // Update center when props change
   useEffect(() => {
-    if (lat && lng && (lat !== markerPosition.lat || lng !== markerPosition.lng)) {
-      setMarkerPosition({ lat, lng });
-      setMapCenter({ lat, lng });
+    const latNova = coordenada(lat, markerPosition.lat);
+    const lngNova = coordenada(lng, markerPosition.lng);
+    if (latNova !== markerPosition.lat || lngNova !== markerPosition.lng) {
+      setMarkerPosition({ lat: latNova, lng: lngNova });
+      setMapCenter({ lat: latNova, lng: lngNova });
     }
   }, [lat, lng]);
 
@@ -85,10 +123,10 @@ export function LocationPickerMap({ enderecoCompleto, lat, lng, onChangeLocation
         setIsGeocoding(true);
         try {
           const result = await geocodeAddress(enderecoCompleto);
-          if (result) {
+          if (result && Number.isFinite(result.lat) && Number.isFinite(result.lng)) {
             setMarkerPosition(result);
             setMapCenter(result);
-            onChangeLocation(result.lat, result.lng);
+            onChangeRef.current(result.lat, result.lng);
           }
         } finally {
           setIsGeocoding(false);
@@ -102,7 +140,7 @@ export function LocationPickerMap({ enderecoCompleto, lat, lng, onChangeLocation
     }, 1200);
     
     return () => clearTimeout(timeoutId);
-  }, [enderecoCompleto, onChangeLocation]);
+  }, [enderecoCompleto]);
 
   const handleManualCoordChange = (newLat: number, newLng: number) => {
     setMarkerPosition({ lat: newLat, lng: newLng });
@@ -110,10 +148,21 @@ export function LocationPickerMap({ enderecoCompleto, lat, lng, onChangeLocation
     onChangeLocation(newLat, newLng);
   };
 
+  const handleUsarMeuGps = () => {
+    if (typeof navigator === 'undefined' || !('geolocation' in navigator)) return;
+    navigator.geolocation.getCurrentPosition(
+      (pos) => {
+        handleManualCoordChange(pos.coords.latitude, pos.coords.longitude);
+      },
+      () => {},
+      { enableHighAccuracy: true, timeout: 10000 }
+    );
+  };
+
   // Se estiver rodando no Cloud Run (preview do AI Studio) e a chave não foi autorizada pra isso, pular o Google Maps
   const isPreview = typeof window !== 'undefined' && window.location.hostname.includes('run.app');
 
-  if (!apiKey || isPreview) {
+  if (!apiKey || isPreview || mapaIndisponivel) {
     return (
       <div className="w-full bg-slate-50 dark:bg-slate-900 rounded-xl border border-slate-200 dark:border-slate-800 p-3 space-y-3 text-slate-700 dark:text-slate-300 text-xs">
         <div>
@@ -154,14 +203,25 @@ export function LocationPickerMap({ enderecoCompleto, lat, lng, onChangeLocation
 
         {/* Coordenadas Manuais Fallback */}
         <div className="bg-white dark:bg-slate-800 p-2.5 rounded-lg border border-slate-200 dark:border-slate-700 space-y-2">
-          <div className="flex items-center justify-between text-[11px] font-semibold text-slate-800 dark:text-slate-200">
+          <div className="flex items-center justify-between text-[11px] font-semibold text-slate-800 dark:text-slate-200 gap-2 flex-wrap">
             <span className="flex items-center gap-1">
               <MapPin className="w-3.5 h-3.5 text-blue-500" />
               Coordenadas Selecionadas:
             </span>
-            <span className="font-mono text-[10px] text-slate-500">
-              {markerPosition.lat.toFixed(5)}, {markerPosition.lng.toFixed(5)}
-            </span>
+            <div className="flex items-center gap-2">
+              <span className="font-mono text-[10px] text-slate-500">
+                {markerPosition.lat.toFixed(5)}, {markerPosition.lng.toFixed(5)}
+              </span>
+              {typeof navigator !== 'undefined' && 'geolocation' in navigator && (
+                <button
+                  type="button"
+                  onClick={handleUsarMeuGps}
+                  className="px-2 py-0.5 rounded bg-blue-600 hover:bg-blue-700 text-white font-bold text-[10px] cursor-pointer"
+                >
+                  Usar meu GPS
+                </button>
+              )}
+            </div>
           </div>
           <div className="grid grid-cols-2 gap-2">
             <div>
@@ -209,17 +269,17 @@ export function LocationPickerMap({ enderecoCompleto, lat, lng, onChangeLocation
   };
 
   return (
+    <MapaComFallback onFalhar={() => setMapaIndisponivel(true)}>
     <div className="w-full h-full min-h-[150px] rounded-xl overflow-hidden border border-slate-300 dark:border-slate-700 relative shadow-inner">
-      <APIProvider apiKey={apiKey}>
+      <APIProvider apiKey={apiKey} disableUsageAttribution>
         <GoogleMap
+          key={`${mapCenter.lat.toFixed(5)}-${mapCenter.lng.toFixed(5)}`}
           defaultZoom={16}
-          center={mapCenter}
-          onCenterChanged={(ev) => setMapCenter(ev.detail.center)}
+          defaultCenter={mapCenter}
           onClick={handleMapClick}
           mapId="DEMO_MAP_ID"
           disableDefaultUI={true}
           gestureHandling="greedy"
-          internalUsageAttributionIds={['gmp_mcp_codeassist_v1_aistudio']}
         >
           <AdvancedMarker
             position={markerPosition}
@@ -234,6 +294,7 @@ export function LocationPickerMap({ enderecoCompleto, lat, lng, onChangeLocation
         </div>
       </div>
     </div>
+    </MapaComFallback>
   );
 }
 

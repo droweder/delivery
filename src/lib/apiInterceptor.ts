@@ -10,6 +10,8 @@ const isInternalApiRequest = (rawUrl: string): boolean => {
   }
 };
 
+let avisouSessaoExpirada = false;
+
 if (typeof window !== 'undefined' && window.fetch) {
   const originalFetch = window.fetch.bind(window);
 
@@ -58,8 +60,16 @@ if (typeof window !== 'undefined' && window.fetch) {
 
       const response = await originalFetch(input, modifiedInit);
 
-      if (response.status === 401 && !url.includes('/api/auth/login')) {
-        console.warn('[AuthInterceptor] Sessão não autorizada ou expirada (401).');
+      if (response.ok) {
+        avisouSessaoExpirada = false;
+      }
+
+      if (response.status === 401 && url.includes('/api/me/context')) {
+        if (!avisouSessaoExpirada) {
+          avisouSessaoExpirada = true;
+          console.warn('[Auth] Sessão não autorizada. Entre novamente.');
+        }
+        window.dispatchEvent(new CustomEvent('auth-unauthorized'));
       }
 
       return response;

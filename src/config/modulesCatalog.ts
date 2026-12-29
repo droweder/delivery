@@ -205,10 +205,12 @@ export function removerModuloComDependentes(
  * Empresas legadas sem `modulosAtivos` definido recebem todos os módulos.
  */
 export function obterModulosContratadosPermanentes(
-  empresa?: Pick<Empresa, 'modulosAtivos'> | null
+  empresa?: Pick<Empresa, 'modulosAtivos'> & { plano?: PlanoEmpresa } | null
 ): ModuloSistema[] {
-  if (!empresa || !Array.isArray(empresa.modulosAtivos)) {
-    return [...TODOS_MODULOS];
+  if (!empresa) return ['core_pdv'];
+  if (!Array.isArray(empresa.modulosAtivos)) {
+    const preset = empresa.plano ? PLANOS_PRESETS[empresa.plano] : undefined;
+    return normalizarModulosComDependencias(preset ? preset.modulos : ['core_pdv']);
   }
   return normalizarModulosComDependencias(empresa.modulosAtivos);
 }
@@ -284,14 +286,15 @@ export function isModuloEmTrial(
  * Mantém retrocompatibilidade: empresas legadas sem `modulosAtivos` definido recebem todos os módulos.
  */
 export function resolverModulosAtivosEmpresa(
-  empresa?: Pick<Empresa, 'modulosAtivos' | 'configuracoes'> | null,
+  empresa?: Pick<Empresa, 'modulosAtivos' | 'configuracoes'> & { plano?: PlanoEmpresa } | null,
   agoraMs = Date.now()
 ): ModuloSistema[] {
-  if (!empresa || !Array.isArray(empresa.modulosAtivos)) {
-    return [...TODOS_MODULOS];
-  }
+  if (!empresa) return ['core_pdv'];
+  const baseModulos = Array.isArray(empresa.modulosAtivos)
+    ? empresa.modulosAtivos
+    : (empresa.plano && PLANOS_PRESETS[empresa.plano]?.modulos) || ['core_pdv'];
   const trials = obterTrialsAtivosEmpresa(empresa, agoraMs).map((t) => t.moduloCodigo);
-  return normalizarModulosComDependencias([...empresa.modulosAtivos, ...trials]);
+  return normalizarModulosComDependencias([...baseModulos, ...trials]);
 }
 
 export function empresaPossuiModulo(

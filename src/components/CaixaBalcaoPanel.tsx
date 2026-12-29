@@ -52,11 +52,11 @@ export const CaixaBalcaoPanel: React.FC<Props> = ({ onAtualizado }) => {
         const ativo: CaixaBalcao | null = await resAtivo.json();
         setCaixaAtivo(ativo);
         if (ativo) {
-          setSaldoInformadoDinheiro(ativo.saldoEsperadoDinheiro.toFixed(2));
-          setTotalPixInformado(ativo.totalPixVendas.toFixed(2));
-          setTotalCartaoDebitoInformado(ativo.totalCartaoDebitoVendas.toFixed(2));
-          setTotalCartaoCreditoInformado(ativo.totalCartaoCreditoVendas.toFixed(2));
-          setTotalFiadoInformado(ativo.totalFiadoRecebido.toFixed(2));
+          setSaldoInformadoDinheiro((ativo.saldoEsperadoDinheiro ?? 0).toFixed(2));
+          setTotalPixInformado((ativo.totalPixVendas ?? 0).toFixed(2));
+          setTotalCartaoDebitoInformado((ativo.totalCartaoDebitoVendas ?? 0).toFixed(2));
+          setTotalCartaoCreditoInformado((ativo.totalCartaoCreditoVendas ?? 0).toFixed(2));
+          setTotalFiadoInformado((ativo.totalFiadoRecebido ?? 0).toFixed(2));
         }
       }
       if (resHist.ok) {

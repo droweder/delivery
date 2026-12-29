@@ -34,7 +34,7 @@ export const ModalDevolverPedido: React.FC<Props> = ({
   const [erro, setErro] = useState<string | null>(null);
 
   useEffect(() => {
-    if (isOpen) {
+    if (isOpen && pedido) {
       setMotivoSelecionado(MOTIVOS_PADRAO[0]);
       setObservacaoDetalhada('');
       setErro(null);

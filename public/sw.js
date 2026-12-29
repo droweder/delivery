@@ -3,21 +3,22 @@
 // Estratégia de Cache e Sincronização em Segundo Plano para Entregadores
 // ============================================================================
 
-const CACHE_NAME = 'movedelivery-v2';
-const STATIC_ASSETS = [
-  '/',
-  '/manifest.json',
-  '/favicon.svg'
-];
+const CACHE_NAME = 'movedelivery-v4';
+const OSM_TILE_CACHE = 'movedelivery-osm-tiles-v1';
+const STATIC_ASSETS = ['/', '/manifest.json', '/favicon.svg'];
 
 // 1. INSTALAÇÃO: Armazena o Shell da Aplicação no Cache do Navegador
 self.addEventListener('install', (event) => {
   event.waitUntil(
     caches.open(CACHE_NAME).then((cache) => {
-      console.log('[Service Worker] Pré-carregando arquivos estáticos para uso Offline');
-      return cache.addAll(STATIC_ASSETS).catch((err) => {
-        console.warn('[Service Worker] Falha ao pré-carregar alguns assets:', err);
-      });
+      console.log('[Service Worker] Pré-carregando shell PWA para todas as telas');
+      return Promise.all(
+        STATIC_ASSETS.map((asset) =>
+          cache.add(asset).catch((err) => {
+            console.warn('[Service Worker] Falha ao pré-carregar', asset, err);
+          })
+        )
+      );
     })
   );
   self.skipWaiting();
@@ -25,11 +26,12 @@ self.addEventListener('install', (event) => {
 
 // 2. ATIVAÇÃO: Limpa versões antigas de caches se houver atualização
 self.addEventListener('activate', (event) => {
+  const cachesValidos = new Set([CACHE_NAME, OSM_TILE_CACHE]);
   event.waitUntil(
     caches.keys().then((keys) => {
       return Promise.all(
         keys.map((key) => {
-          if (key !== CACHE_NAME) {
+          if (!cachesValidos.has(key)) {
             console.log('[Service Worker] Removendo cache antigo:', key);
             return caches.delete(key);
           }
@@ -40,12 +42,51 @@ self.addEventListener('activate', (event) => {
   self.clients.claim();
 });
 
+async function respostaShellOffline() {
+  const cachedPath = await caches.match('/');
+  if (cachedPath) return cachedPath;
+  return new Response(
+    '<!doctype html><html lang="pt-BR"><head><meta charset="utf-8"/><meta name="viewport" content="width=device-width,initial-scale=1"/><title>MoveDelivery Offline</title></head><body style="font-family:sans-serif;padding:2rem;background:#0f172a;color:#f8fafc"><h1>Sem conexão</h1><p>O MoveDelivery está offline. Reconecte-se para continuar.</p></body></html>',
+    { headers: { 'Content-Type': 'text/html; charset=utf-8' } }
+  );
+}
+
 // 3. FETCH INTERCEPTION: Network-First para navegação/carga e Cache-First para assets buildados
 self.addEventListener('fetch', (event) => {
   const url = new URL(event.request.url);
 
-  // Não interceptar requisições não-GET nem origens externas (mapas, CDNs, Supabase)
-  if (event.request.method !== 'GET' || url.origin !== self.location.origin) {
+  if (event.request.method !== 'GET') {
+    return;
+  }
+
+  // Tiles OpenStreetMap para mapas Leaflet offline (Stale-While-Revalidate seguro)
+  if (url.hostname.endsWith('.tile.openstreetmap.org')) {
+    event.respondWith(
+      caches.open(OSM_TILE_CACHE).then(async (cache) => {
+        const cachedTile = await cache.match(event.request);
+        const networkPromise = fetch(event.request)
+          .then((networkResponse) => {
+            if (networkResponse && (networkResponse.ok || networkResponse.type === 'opaque')) {
+              cache.put(event.request, networkResponse.clone()).catch(() => {});
+            }
+            return networkResponse;
+          })
+          .catch(() => null);
+
+        if (cachedTile) {
+          event.waitUntil(networkPromise);
+          return cachedTile;
+        }
+        const net = await networkPromise;
+        if (net) return net;
+        return new Response('', { status: 504, statusText: 'Tile offline indisponível' });
+      })
+    );
+    return;
+  }
+
+  // Não interceptar outras origens externas (APIs terceiras, Supabase, etc.)
+  if (url.origin !== self.location.origin) {
     return;
   }
 
@@ -75,24 +116,36 @@ self.addEventListener('fetch', (event) => {
     return;
   }
 
-  // Navegação HTML (SPA): Network-First para garantir bundle atualizado após deploys
+  // Navegação HTML (SPA em qualquer rota: /pdv, /estoque, /entregador...): Network-First
   if (event.request.mode === 'navigate') {
     event.respondWith(
       fetch(event.request)
         .then((networkResponse) => {
           if (networkResponse.ok) {
             const clone = networkResponse.clone();
-            caches.open(CACHE_NAME).then((cache) => cache.put('/', clone));
+            caches.open(CACHE_NAME).then((cache) => {
+              cache.put('/', clone);
+              cache.put(url.pathname, clone.clone()).catch(() => {});
+            });
           }
           return networkResponse;
         })
-        .catch(() => caches.match('/'))
+        .catch(async () => {
+          const rota = await caches.match(url.pathname);
+          if (rota) return rota;
+          return respostaShellOffline();
+        })
     );
     return;
   }
 
   // Assets estáticos (/assets/ com hash): Cache-First / Stale-While-Revalidate
-  if (url.pathname.startsWith('/assets/')) {
+  if (
+    url.pathname.startsWith('/assets/') ||
+    url.pathname === '/manifest.json' ||
+    url.pathname.endsWith('.js') ||
+    url.pathname.endsWith('.css')
+  ) {
     event.respondWith(
       caches.match(event.request).then((cachedResponse) => {
         if (cachedResponse) {
@@ -123,7 +176,7 @@ self.addEventListener('sync', (event) => {
   if (event.tag === 'sync-baixas-entregador') {
     console.log('[Service Worker] Evento de Background Sync disparado! Notificando clientes...');
     event.waitUntil(
-      self.clients.matchAll().then((clients) => {
+      self.clients.matchAll({ type: 'window', includeUncontrolled: true }).then((clients) => {
         clients.forEach((client) => {
           client.postMessage({ type: 'TRIGGER_OFFLINE_SYNC' });
         });
@@ -132,9 +185,8 @@ self.addEventListener('sync', (event) => {
   }
 });
 
-// 5. PUSH NOTIFICATIONS: Notificações Push em Segundo Plano (Supabase / Web Push)
+// 5. PUSH NOTIFICATIONS
 self.addEventListener('push', (event) => {
-  console.log('[Service Worker] Notificação Push recebida:', event);
   let data = {
     title: '🔔 Novo Pedido Atribuído!',
     body: 'Você recebeu um novo pedido na sua rota de entregas.',
@@ -142,54 +194,61 @@ self.addEventListener('push', (event) => {
     prioridade: 'ALTA',
     acoes: [
       { action: 'abrir', title: '👀 Ver Pedido' },
-      { action: 'fechar', title: '✕ Dispensar' }
-    ]
+      { action: 'fechar', title: '✕ Dispensar' },
+    ],
   };
 
   if (event.data) {
     try {
       const payload = event.data.json();
       data = { ...data, ...payload };
-    } catch (e) {
+    } catch {
       data.body = event.data.text();
     }
   }
 
+  const targetUrl = data.pedidoId
+    ? `/?tab=entregador&pedido=${encodeURIComponent(data.pedidoId)}`
+    : data.url || '/?tab=entregador';
+
   const options = {
     body: data.body || data.corpo,
-    icon: '/favicon.svg',
-    badge: '/favicon.svg',
+    icon: 'https://phofwpyxbeulodrzfdjq.supabase.co/storage/v1/object/public/imagens_app/movedelivery_favicom.png',
+    badge: 'https://phofwpyxbeulodrzfdjq.supabase.co/storage/v1/object/public/imagens_app/movedelivery_favicom.png',
     tag: `pedido-${data.pedidoId || Date.now()}`,
     vibrate: [300, 100, 300, 100, 400],
     data: {
-      url: data.url || '/?tab=entregador',
+      url: targetUrl,
       pedidoId: data.pedidoId,
-      timestamp: new Date().toISOString()
+      timestamp: new Date().toISOString(),
     },
     actions: data.acoes || [
       { action: 'abrir', title: '👀 Ver Rota' },
-      { action: 'fechar', title: '✕ Fechar' }
+      { action: 'fechar', title: '✕ Fechar' },
     ],
     requireInteraction: data.prioridade === 'URGENTE',
-    renotify: true
+    renotify: true,
   };
 
   event.waitUntil(
-    self.registration.showNotification(data.title || data.titulo || '🔔 MoveDelivery: Novo Pedido', options).then(() => {
-      // Notifica todas as janelas abertas do PWA
-      return self.clients.matchAll({ type: 'window', includeUncontrolled: true }).then((clientList) => {
-        clientList.forEach((client) => {
-          client.postMessage({
-            type: 'PUSH_NOTIFICATION_RECEIVED',
-            payload: data
+    self.registration
+      .showNotification(data.title || data.titulo || '🔔 MoveDelivery: Novo Pedido', options)
+      .then(() => {
+        return self.clients
+          .matchAll({ type: 'window', includeUncontrolled: true })
+          .then((clientList) => {
+            clientList.forEach((client) => {
+              client.postMessage({
+                type: 'PUSH_NOTIFICATION_RECEIVED',
+                payload: data,
+              });
+            });
           });
-        });
-      });
-    })
+      })
   );
 });
 
-// 6. NOTIFICATION CLICK: Ao clicar na notificação, abre o app na tela do entregador
+// 6. NOTIFICATION CLICK: Foca no pedido específico ao abrir o PWA
 self.addEventListener('notificationclick', (event) => {
   event.notification.close();
 
@@ -197,21 +256,23 @@ self.addEventListener('notificationclick', (event) => {
     return;
   }
 
-  const targetUrl = (event.notification.data && event.notification.data.url) || '/';
+  const pedidoId = event.notification.data?.pedidoId || null;
+  const targetUrl =
+    (event.notification.data && event.notification.data.url) ||
+    (pedidoId ? `/?tab=entregador&pedido=${encodeURIComponent(pedidoId)}` : '/?tab=entregador');
 
   event.waitUntil(
-    self.clients.matchAll({ type: 'window', includeUncontrolled: true }).then((clientList) => {
-      // Se já houver uma aba aberta, foca nela
+    self.clients.matchAll({ type: 'window', includeUncontrolled: true }).then(async (clientList) => {
       for (const client of clientList) {
         if ('focus' in client) {
           client.postMessage({
             type: 'NAVIGATE_TO_PEDIDO',
-            pedidoId: event.notification.data?.pedidoId
+            pedidoId,
+            url: targetUrl,
           });
           return client.focus();
         }
       }
-      // Se nenhuma aba estiver aberta, abre uma nova
       if (self.clients.openWindow) {
         return self.clients.openWindow(targetUrl);
       }

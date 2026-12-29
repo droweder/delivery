@@ -20,14 +20,14 @@ export const TopBarActions: React.FC<TopBarActionsProps> = ({ children }) => {
   if (!mounted) return null;
 
   const target = document.getElementById('topbar-actions-slot');
-  if (!target) return null;
+  if (!target) return <div className="acoes-da-tela">{children}</div>;
 
-  return createPortal(children, target);
+  return createPortal(<div className="acoes-da-tela">{children}</div>, target);
 };
 
 /**
  * TopBarTabs monta a barra de seleção de guias da tela ativa
- * diretamente na faixa inferior da TopBar fixa superior.
+ * na mesma faixa da TopBar, ao lado do título, na altura do PDV.
  */
 export const TopBarTabs: React.FC<TopBarActionsProps> = ({ children }) => {
   const [mounted, setMounted] = useState(false);

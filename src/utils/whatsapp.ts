@@ -1,5 +1,6 @@
 import { FormaPagamento, Pedido } from '../types';
 import { textoPrevisao } from '../lib/operacaoRegras';
+import { nomeItemComCodigo } from '../lib/produto';
 
 function obterNomeEmpresaWhatsApp(fallback: string = 'Disk Entrega & Conveniência'): string {
   if (typeof window !== 'undefined') {
@@ -26,8 +27,8 @@ function formatarNomeFormaPagamento(forma?: FormaPagamento | string): string {
       return 'Cartão de Débito';
     case 'A_PRAZO_FIADO':
       return 'À Prazo (Fiado)';
-    case 'VALE_GAS':
-      return 'Vale-Gás';
+    case 'VALE_PRE_PAGO':
+      return 'Vale Pré-Pago';
     case 'DINHEIRO':
       return 'Dinheiro';
     case 'PIX':
@@ -100,7 +101,7 @@ export function gerarMensagemConfirmacaoPedido(
         item.tipoVasilhame && item.tipoVasilhame !== 'NENHUM'
           ? ` (${item.tipoVenda === 'COMPLETO' ? 'C/ Casco Novo' : 'Troca de Vasilhame'})`
           : '';
-      return `  • ${item.quantidade}x *${item.nomeProduto}*${tipoCascoTxt} — R$ ${item.subtotal.toFixed(2)}`;
+      return `  • ${item.quantidade}x *${nomeItemComCodigo(item)}*${tipoCascoTxt} — R$ ${item.subtotal.toFixed(2)}`;
     })
     .join('\n');
 
@@ -250,13 +251,16 @@ export function gerarMensagemConclusaoEntrega(
 // 4. FUNÇÃO POLIMÓRFICA RETROCOMPATÍVEL
 export function gerarMensagemWhatsApp(
   pedido: Pedido,
-  tipoOuNome?: 'AUTO' | 'CONFIRMACAO' | 'ROTA' | 'CONCLUIDO' | string,
+  tipoOuNome?: 'AUTO' | 'CONFIRMACAO' | 'ROTA' | 'DESPACHADO' | 'CONCLUIDO' | string,
   nomeEmpresaParam?: string
 ): string {
   let tipo: 'AUTO' | 'CONFIRMACAO' | 'ROTA' | 'CONCLUIDO' = 'AUTO';
   let nomeEmpresa = obterNomeEmpresaWhatsApp();
 
-  if (tipoOuNome === 'CONFIRMACAO' || tipoOuNome === 'ROTA' || tipoOuNome === 'CONCLUIDO' || tipoOuNome === 'AUTO') {
+  if (tipoOuNome === 'DESPACHADO') {
+    tipo = 'ROTA';
+    if (nomeEmpresaParam) nomeEmpresa = nomeEmpresaParam;
+  } else if (tipoOuNome === 'CONFIRMACAO' || tipoOuNome === 'ROTA' || tipoOuNome === 'CONCLUIDO' || tipoOuNome === 'AUTO') {
     tipo = tipoOuNome;
     if (nomeEmpresaParam) nomeEmpresa = nomeEmpresaParam;
   } else if (typeof tipoOuNome === 'string') {
@@ -281,4 +285,30 @@ export function gerarMensagemWhatsApp(
     return gerarMensagemConclusaoEntrega(pedido, nomeEmpresa);
   }
   return gerarMensagemConfirmacaoPedido(pedido, nomeEmpresa);
+}
+
+export async function dispararWhatsAppServidor(params: {
+  telefone: string;
+  mensagem: string;
+  pedidoId?: string;
+  evento?: string;
+}): Promise<{ enviadoWebhook: boolean; linkWaMe: string }> {
+  const linkFallback = gerarLinkWhatsApp(params.telefone, params.mensagem);
+  try {
+    const res = await fetch('/api/whatsapp/disparar', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(params),
+    });
+    if (res.ok) {
+      const data = await res.json();
+      return {
+        enviadoWebhook: Boolean(data.enviadoWebhook),
+        linkWaMe: data.linkWaMe || linkFallback,
+      };
+    }
+  } catch {
+    // Fallback para link wa.me
+  }
+  return { enviadoWebhook: false, linkWaMe: linkFallback };
 }

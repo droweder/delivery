@@ -1,16 +1,74 @@
 {
+  "id": "/",
   "name": "MoveDelivery - Gestão & Entregas",
   "short_name": "MoveDelivery",
   "description": "Plataforma de Gestão de Entregas, PDV e Logística Offline-First",
   "start_url": "/",
+  "scope": "/",
   "display": "standalone",
+  "display_override": ["standalone", "minimal-ui", "browser"],
+  "orientation": "any",
   "background_color": "#0f172a",
   "theme_color": "#0284c7",
+  "lang": "pt-BR",
+  "dir": "ltr",
+  "categories": ["business", "productivity", "shopping"],
   "icons": [
     {
       "src": "https://phofwpyxbeulodrzfdjq.supabase.co/storage/v1/object/public/imagens_app/movedelivery_favicom.png",
-      "sizes": "192x192 512x512",
-      "type": "image/png"
+      "sizes": "192x192",
+      "type": "image/png",
+      "purpose": "any"
+    },
+    {
+      "src": "https://phofwpyxbeulodrzfdjq.supabase.co/storage/v1/object/public/imagens_app/movedelivery_favicom.png",
+      "sizes": "512x512",
+      "type": "image/png",
+      "purpose": "any"
+    },
+    {
+      "src": "https://phofwpyxbeulodrzfdjq.supabase.co/storage/v1/object/public/imagens_app/movedelivery_favicom.png",
+      "sizes": "512x512",
+      "type": "image/png",
+      "purpose": "maskable"
+    }
+  ],
+  "shortcuts": [
+    {
+      "name": "Frente de Caixa",
+      "short_name": "PDV",
+      "description": "Abrir a loja / frente de caixa",
+      "url": "/pdv",
+      "icons": [
+        {
+          "src": "https://phofwpyxbeulodrzfdjq.supabase.co/storage/v1/object/public/imagens_app/movedelivery_favicom.png",
+          "sizes": "192x192"
+        }
+      ]
+    },
+    {
+      "name": "App Entregador",
+      "short_name": "Entregas",
+      "description": "Abrir rota e pedidos do entregador",
+      "url": "/entregador",
+      "icons": [
+        {
+          "src": "https://phofwpyxbeulodrzfdjq.supabase.co/storage/v1/object/public/imagens_app/movedelivery_favicom.png",
+          "sizes": "192x192"
+        }
+      ]
+    },
+    {
+      "name": "Expedição",
+      "short_name": "Despacho",
+      "description": "Abrir kanban de despacho",
+      "url": "/despacho",
+      "icons": [
+        {
+          "src": "https://phofwpyxbeulodrzfdjq.supabase.co/storage/v1/object/public/imagens_app/movedelivery_favicom.png",
+          "sizes": "192x192"
+        }
+      ]
     }
   ]
 }

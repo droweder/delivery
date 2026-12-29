@@ -20,25 +20,37 @@ import {
   INITIAL_VEICULOS,
 } from './src/data/initialData.js';
 import { SQL_SCHEMA_POSTGRESQL, SQL_TRIGGER_ESTOQUE } from './src/data/schemaSql.js';
-import { gerarBrCodePix } from './src/lib/pixBrcode.js';
+import { normalizarCodigoProduto } from './src/lib/produto.js';
+import { gerarPixCopiaCola, sanitizarTxid } from './src/lib/pixPayload.js';
+import { TRANSICOES_OP, quantidadeNaUnidadeEstoque, calcularConsumoMedioDiarioProduto, calcularQtdOpAutomatica } from './src/lib/producao.js';
+import { regrasOperacaoDaEmpresa } from './src/lib/operacaoRegras.js';
 import { encontrarColaboradorDoEntregador } from './src/lib/vinculoRh.js';
 import {
+  AuditLogRegistro,
   BairroTaxa,
   CaixaBalcao,
   Cliente,
   Colaborador,
+  ComodatoVasilhame,
+  CompraEstoque,
+  ContaPagar,
+  CupomDesconto,
   Empresa,
   Entregador,
+  FaturaSaas,
   FechamentoCaixaEntregador,
   FormaPagamento,
+  FrotaAbastecimento,
+  FrotaManutencao,
   ItemPedido,
-  MovimentacaoCaixaBalcao,
   MovimentacaoEstoque,
   NotificacaoPush,
   PagamentoItem,
   Pedido,
+  PedidoEvento,
   Produto,
   PushSubscriptionData,
+  RecebimentoFiado,
   StatusPedido,
   SyncQueueItem,
   TipoEntrega,
@@ -65,6 +77,11 @@ import {
   UserRoleAssignment,
   RoleHolderResolution,
 } from './src/types.js';
+import type { ServerInMemoryState, ServerRouteContext } from './src/server/types.js';
+import { registerSaasAuthSecurityRoutes } from './src/server/routes/saasAuthRoutes.js';
+import { registerPdvCatalogoRoutes } from './src/server/routes/pdvCatalogoRoutes.js';
+import { registerLogisticaFrotaRoutes } from './src/server/routes/logisticaFrotaRoutes.js';
+import { registerEstoqueFinProducaoRoutes } from './src/server/routes/estoqueFinRoutes.js';
 import {
   CATALOGO_MODULOS,
   DIAS_TRIAL_PADRAO,
@@ -81,20 +98,38 @@ import {
   resolverModulosAtivosEmpresa,
 } from './src/config/modulesCatalog.js';
 import {
+  aplicarPromocao,
   avaliarNovoFiado,
   calcularCashback,
   cargaDeItens,
+  chaveCasco,
+  dataNoFuso,
   diasBloqueioFiado,
   diasDividaFiado,
   empresaPodeVender,
   excessoDeCapacidade,
+  fusoDaEmpresa,
+  isoNoFuso,
   minutosAntecedenciaAgenda,
+  motivoLimiteVenda,
+  normalizarLimitesVenda,
   normalizarPedidoRecorrente,
+  normalizarPromocoes,
+  normalizarSaldoCasco,
+  quantidadesTotaisPorProduto,
+  quantidadeVendidaNoDia,
   pedidoDentroDaJanela,
   somarCarga,
   unificarSaldoCasco,
+  validarDisponibilidadeItens,
   valorFiadoDePagamentos,
 } from './src/lib/operacaoRegras.js';
+import {
+  filtrarProdutosNaoSobEncomenda,
+  liberarReservaCarrinhoSessao,
+  montarFonteCompromisso,
+  registerEstoqueCompromissoRoutes,
+} from './src/server/estoqueCompromisso.js';
 
 // In-Memory Relational Store
 let empresas: Empresa[] = [...INITIAL_EMPRESAS];
@@ -108,27 +143,27 @@ let turnos: TurnoEntregador[] = [...INITIAL_TURNOS];
 let usuarios: Usuario[] = [...INITIAL_USUARIOS];
 let pedidos: Pedido[] = [...INITIAL_PEDIDOS];
 let fechamentos: FechamentoCaixaEntregador[] = [];
-let caixasBalcao: CaixaBalcao[] = [];
 let solicitacoesUpgrade: SolicitacaoUpgrade[] = [];
 let billingEventos: BillingEvento[] = [];
-let recebimentosFiado: Array<{
-  id: string;
-  empresaId: string;
-  clienteId: string;
-  clienteNome: string;
-  valorAbatido: number;
-  saldoAnterior: number;
-  saldoAtual: number;
-  formaPagamento: FormaPagamento;
-  usuarioResponsavel: string;
-  caixaBalcaoId?: string;
-  criadoEm: string;
-}> = [];
+let recebimentosFiado: RecebimentoFiado[] = [];
 let produtosEstruturas: ItemEstruturaProduto[] = [];
 let ordensProducao: OrdemProducao[] = [];
 let ordensProducaoInsumos: InsumoOrdemProducao[] = [];
 let roles: Role[] = [];
 let userRoleAssignments: UserRoleAssignment[] = [];
+let caixasBalcao: CaixaBalcao[] = [];
+let comprasEstoque: CompraEstoque[] = [];
+let contasPagar: ContaPagar[] = [];
+let cuponsDesconto: CupomDesconto[] = [];
+let comodatosVasilhames: ComodatoVasilhame[] = [];
+let frotaAbastecimentos: FrotaAbastecimento[] = [];
+let frotaManutencoes: FrotaManutencao[] = [];
+let faturasSaas: FaturaSaas[] = [];
+let pedidosEventos: PedidoEvento[] = [];
+let auditLogs: AuditLogRegistro[] = [];
+
+let orderCounter = 1045;
+let opCounter = 2000;
 
 function inferirDepartamentoPorPerfil(perfil: string): string {
   switch (perfil) {
@@ -404,6 +439,7 @@ let syncAuditLog: Array<{
   idempotencyKey: string;
   entregadorId: string;
   pedidoId: string;
+  tipoAcao?: string;
   timestampOffline: string;
   timestampServidor: string;
 }> = [];
@@ -415,11 +451,17 @@ const defaultPermissoes = {
     cancelarPedidos: true,
     editarPedidos: true,
     devolverPedidos: true,
+    operarCaixaBalcao: true,
     realizarAcertoCaixa: true,
+    gerenciarJornadas: true,
+    gerenciarContasPagar: true,
+    gerenciarContasReceber: true,
+    verDreFinanceiro: true,
     ajustarEstoque: true,
     verDashboardGerencial: true,
     acessarCadastros: true,
     gerenciarUsuarios: true,
+    configurarRegrasNegocio: true,
     importarErp: true,
   },
   GERENTE: {
@@ -428,11 +470,17 @@ const defaultPermissoes = {
     cancelarPedidos: true,
     editarPedidos: true,
     devolverPedidos: true,
+    operarCaixaBalcao: true,
     realizarAcertoCaixa: true,
+    gerenciarJornadas: true,
+    gerenciarContasPagar: false,
+    gerenciarContasReceber: true,
+    verDreFinanceiro: false,
     ajustarEstoque: true,
     verDashboardGerencial: true,
     acessarCadastros: true,
     gerenciarUsuarios: false,
+    configurarRegrasNegocio: false,
     importarErp: true,
   },
   ATENDENTE_PDV: {
@@ -441,11 +489,17 @@ const defaultPermissoes = {
     cancelarPedidos: false,
     editarPedidos: true,
     devolverPedidos: false,
+    operarCaixaBalcao: false,
     realizarAcertoCaixa: false,
+    gerenciarJornadas: false,
+    gerenciarContasPagar: false,
+    gerenciarContasReceber: false,
+    verDreFinanceiro: false,
     ajustarEstoque: false,
     verDashboardGerencial: false,
-    acessarCadastros: true,
+    acessarCadastros: false,
     gerenciarUsuarios: false,
+    configurarRegrasNegocio: false,
     importarErp: false,
   },
   ENTREGADOR: {
@@ -454,11 +508,17 @@ const defaultPermissoes = {
     cancelarPedidos: false,
     editarPedidos: false,
     devolverPedidos: true,
+    operarCaixaBalcao: false,
     realizarAcertoCaixa: false,
+    gerenciarJornadas: false,
+    gerenciarContasPagar: false,
+    gerenciarContasReceber: false,
+    verDreFinanceiro: false,
     ajustarEstoque: false,
     verDashboardGerencial: false,
     acessarCadastros: false,
     gerenciarUsuarios: false,
+    configurarRegrasNegocio: false,
     importarErp: false,
   },
   SUPER_ADMIN: {
@@ -467,47 +527,62 @@ const defaultPermissoes = {
     cancelarPedidos: true,
     editarPedidos: true,
     devolverPedidos: true,
+    operarCaixaBalcao: true,
     realizarAcertoCaixa: true,
+    gerenciarJornadas: true,
+    gerenciarContasPagar: true,
+    gerenciarContasReceber: true,
+    verDreFinanceiro: true,
     ajustarEstoque: true,
     verDashboardGerencial: true,
     acessarCadastros: true,
     gerenciarUsuarios: true,
+    configurarRegrasNegocio: true,
     importarErp: true,
   },
 };
 
-// Helper para Registrar Movimentações de Estoque e Vasilhames (Atômico)
-function registrarMovimentacaoEstoque(dados: {
+// Helper para Registrar Movimentações de Estoque e Vasilhames (Atômico e Assíncrono)
+async function registrarMovimentacaoEstoque(dados: {
   produtoId: string;
+  empresaId?: string;
   tipoMovimentacao: TipoMovimentacaoEstoque;
   deltaCheio: number; // positivo aumenta, negativo reduz
-  deltaVazio: number; // positivo aumenta, negativo reduz
+  deltaVazio?: number; // positivo aumenta, negativo reduz
   pedidoId?: string;
   pedidoCodigo?: string;
   entregadorId?: string;
   entregadorNome?: string;
   usuarioResponsavel?: string;
   motivo?: string;
-}): MovimentacaoEstoque | null {
-  const prod = produtos.find((p) => p.id === dados.produtoId);
+  ordemProducaoId?: string;
+  executedByUserId?: string;
+}): Promise<MovimentacaoEstoque | null> {
+  const prod = produtos.find(
+    (p) => p.id === dados.produtoId && (!dados.empresaId || belongsToTenant(p.empresaId, dados.empresaId))
+  );
   if (!prod) return null;
 
-  const estoqueCheioAnterior = prod.estoqueCheio;
-  const estoqueVazioAnterior = prod.estoqueVazio;
+  const deltaCheio = Number(dados.deltaCheio) || 0;
+  const deltaVazio = Number(dados.deltaVazio ?? 0) || 0;
+  const estoqueCheioAnterior = Number(prod.estoqueCheio ?? prod.estoqueAtual ?? 0);
+  const estoqueVazioAnterior = Number(prod.estoqueVazio ?? 0);
 
-  prod.estoqueCheio = Math.max(0, prod.estoqueCheio + dados.deltaCheio);
+  prod.estoqueCheio = Math.max(0, estoqueCheioAnterior + deltaCheio);
   prod.estoqueAtual = prod.estoqueCheio;
-  prod.estoqueVazio = Math.max(0, prod.estoqueVazio + dados.deltaVazio);
+  prod.estoqueVazio = Math.max(0, estoqueVazioAnterior + deltaVazio);
+  prod.atualizadoEm = new Date().toISOString();
 
+  const empIdMov = prod.empresaId || dados.empresaId || 'emp1';
   const mov: MovimentacaoEstoque = {
     id: `mov_${Date.now()}_${Math.random().toString(36).substring(2, 6)}`,
-    empresaId: prod.empresaId || 'emp1',
+    empresaId: empIdMov,
     produtoId: prod.id,
     produtoNome: prod.nome,
     tipoVasilhame: prod.tipoVasilhame,
     tipoMovimentacao: dados.tipoMovimentacao,
-    quantidadeCheio: Math.abs(dados.deltaCheio),
-    quantidadeVazio: Math.abs(dados.deltaVazio),
+    quantidadeCheio: Math.abs(deltaCheio),
+    quantidadeVazio: Math.abs(deltaVazio),
     estoqueCheioAnterior,
     estoqueCheioAtual: prod.estoqueCheio,
     estoqueVazioAnterior,
@@ -524,50 +599,149 @@ function registrarMovimentacaoEstoque(dados: {
   movimentacoesEstoque.unshift(mov);
   if (movimentacoesEstoque.length > 500) movimentacoesEstoque.pop();
 
-  // Tenta sincronizar com Supabase se configurado
   try {
     const supabase = getSupabase();
     if (supabase) {
-      const movDb = {
+      const movDb: Record<string, any> = {
         id: mov.id,
-        empresa_id: prod.empresaId || 'emp1',
+        empresa_id: empIdMov,
         produto_id: prod.id,
         produto_nome: prod.nome,
         tipo_vasilhame: prod.tipoVasilhame,
         tipo_movimentacao: dados.tipoMovimentacao,
-        quantidade: Math.abs(dados.deltaCheio) || Math.abs(dados.deltaVazio),
-        quantidade_cheio: Math.abs(dados.deltaCheio),
-        quantidade_vazio: Math.abs(dados.deltaVazio),
+        quantidade: Math.abs(deltaCheio) || Math.abs(deltaVazio),
+        quantidade_cheio: Math.abs(deltaCheio),
+        quantidade_vazio: Math.abs(deltaVazio),
         estoque_anterior: estoqueCheioAnterior,
         estoque_atual: prod.estoqueCheio,
         estoque_cheio_anterior: estoqueCheioAnterior,
         estoque_cheio_atual: prod.estoqueCheio,
         estoque_vazio_anterior: estoqueVazioAnterior,
         estoque_vazio_atual: prod.estoqueVazio,
-        pedido_id: dados.pedidoId,
-        pedido_codigo: dados.pedidoCodigo,
-        entregador_id: dados.entregadorId,
-        entregador_nome: dados.entregadorNome,
+        pedido_id: dados.pedidoId || null,
+        pedido_codigo: dados.pedidoCodigo || null,
+        entregador_id: dados.entregadorId || null,
+        entregador_nome: dados.entregadorNome || null,
         usuario_responsavel: dados.usuarioResponsavel || 'Sistema',
-        motivo: dados.motivo,
+        executed_by_user_id: dados.executedByUserId || null,
+        motivo: dados.motivo || null,
         timestamp: mov.timestamp,
       };
-      Promise.resolve(supabase.from('movimentacoes_estoque').insert([movDb])).catch(() => {});
-      Promise.resolve(
-        supabase
-          .from('produtos')
-          .update({
-            estoque_cheio: prod.estoqueCheio,
-            estoque_vazio: prod.estoqueVazio,
-            estoque_atual: prod.estoqueCheio,
-            atualizado_em: new Date().toISOString(),
-          })
-          .eq('id', prod.id)
-      ).catch(() => {});
+      const { error: movErr } = await supabase.from('movimentacoes_estoque').insert([movDb]);
+      if (movErr && /executed_by_user_id/i.test(movErr.message || '')) {
+        delete movDb.executed_by_user_id;
+        await supabase.from('movimentacoes_estoque').insert([movDb]);
+      }
+      await supabase
+        .from('produtos')
+        .update({
+          estoque_cheio: prod.estoqueCheio,
+          estoque_vazio: prod.estoqueVazio,
+          estoque_atual: prod.estoqueCheio,
+          atualizado_em: prod.atualizadoEm,
+        })
+        .eq('id', prod.id);
     }
-  } catch (e) {}
+  } catch (e: any) {
+    console.warn('[Supabase Movimentação] Erro:', e?.message || e);
+  }
 
   return mov;
+}
+
+async function registrarEventoPedido(params: {
+  empresaId: string;
+  pedidoId: string;
+  tipo: string;
+  descricao: string;
+  metadata?: Record<string, any>;
+  usuarioId?: string;
+  usuarioNome?: string;
+}): Promise<PedidoEvento> {
+  const ev: PedidoEvento = {
+    id: `pev_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+    empresaId: params.empresaId || 'emp1',
+    pedidoId: params.pedidoId,
+    tipo: params.tipo,
+    descricao: params.descricao,
+    metadata: params.metadata || undefined,
+    usuarioId: params.usuarioId,
+    usuarioNome: params.usuarioNome,
+    criadoEm: new Date().toISOString(),
+  };
+  pedidosEventos.push(ev);
+  if (pedidosEventos.length > 3000) pedidosEventos.shift();
+
+  try {
+    const supabase = getSupabase();
+    if (supabase) {
+      await supabase.from('pedidos_eventos').insert([
+        {
+          id: ev.id,
+          empresa_id: ev.empresaId,
+          pedido_id: ev.pedidoId,
+          tipo: ev.tipo,
+          descricao: ev.descricao,
+          metadata: ev.metadata || {},
+          usuario_id: ev.usuarioId || null,
+          usuario_nome: ev.usuarioNome || null,
+          criado_em: ev.criadoEm,
+        },
+      ]);
+    }
+  } catch (e: any) {
+    console.warn('[Supabase PedidoEvento] Erro:', e?.message || e);
+  }
+  return ev;
+}
+
+async function registrarAuditLog(params: {
+  empresaId?: string;
+  usuarioId?: string;
+  usuarioNome?: string;
+  acao: string;
+  entidade: string;
+  entidadeId?: string;
+  detalhes?: Record<string, any>;
+  ip?: string;
+}): Promise<AuditLogRegistro> {
+  const reg: AuditLogRegistro = {
+    id: `aud_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+    empresaId: params.empresaId,
+    usuarioId: params.usuarioId,
+    usuarioNome: params.usuarioNome,
+    acao: params.acao,
+    entidade: params.entidade,
+    entidadeId: params.entidadeId,
+    detalhes: params.detalhes || undefined,
+    ip: params.ip,
+    criadoEm: new Date().toISOString(),
+  };
+  auditLogs.unshift(reg);
+  if (auditLogs.length > 2000) auditLogs.pop();
+
+  try {
+    const supabase = getSupabase();
+    if (supabase) {
+      await supabase.from('audit_logs').insert([
+        {
+          id: reg.id,
+          empresa_id: reg.empresaId || null,
+          usuario_id: reg.usuarioId || null,
+          usuario_nome: reg.usuarioNome || null,
+          acao: reg.acao,
+          entidade: reg.entidade,
+          entidade_id: reg.entidadeId || null,
+          detalhes: reg.detalhes || {},
+          ip: reg.ip || null,
+          criado_em: reg.criadoEm,
+        },
+      ]);
+    }
+  } catch (e: any) {
+    console.warn('[Supabase AuditLog] Erro:', e?.message || e);
+  }
+  return reg;
 }
 
 function sincronizarContagemEntregadores(ids: Array<string | undefined>) {
@@ -595,42 +769,72 @@ function sincronizarContagemEntregadores(ids: Array<string | undefined>) {
   });
 }
 
-function reverterEfeitosPedidoAoCancelar(
+async function registrarExtratoCashbackDb(params: {
+  empresaId: string;
+  clienteId: string;
+  pedidoId?: string;
+  tipo: 'CREDITO' | 'DEBITO';
+  valor: number;
+  saldoApos: number;
+  descricao: string;
+}) {
+  try {
+    const supabase = getSupabase();
+    if (supabase) {
+      await supabase.from('extratos_cashback').insert([
+        {
+          id: `cb_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+          empresa_id: params.empresaId,
+          cliente_id: params.clienteId,
+          pedido_id: params.pedidoId || null,
+          tipo: params.tipo,
+          valor: params.valor,
+          saldo_apos: params.saldoApos,
+          descricao: params.descricao,
+          criado_em: new Date().toISOString(),
+        },
+      ]);
+    }
+  } catch (e: any) {
+    console.warn('[Supabase Cashback Extrato] Erro:', e?.message || e);
+  }
+}
+
+async function reverterEfeitosPedidoAoCancelar(
   pedido: Pedido,
   statusAnterior: StatusPedido,
   responsavel: string
 ) {
-  if (
-    statusAnterior !== 'EM_ROTA' &&
-    statusAnterior !== 'ENTREGUE' &&
-    statusAnterior !== 'CONCLUIDO'
-  ) {
-    return;
-  }
-
+  const empIdPed = pedido.empresaId || 'emp1';
   const jaBaixouEntrega = statusAnterior === 'ENTREGUE' || statusAnterior === 'CONCLUIDO';
+  const jaSaiuEstoque =
+    statusAnterior === 'EM_ROTA' || statusAnterior === 'ENTREGUE' || statusAnterior === 'CONCLUIDO';
 
   // 1. Estorna estoque cheio (e descontos de vazio recolhido caso já tivesse dado baixa)
-  pedido.itens.forEach((it) => {
-    const vaziosRecolhidos = jaBaixouEntrega ? Number(it.vasilhamesRecolhidosReais || 0) : 0;
-    registrarMovimentacaoEstoque({
-      produtoId: it.produtoId,
-      tipoMovimentacao: 'CANCELAMENTO_ESTORNO',
-      deltaCheio: it.quantidade,
-      deltaVazio: -vaziosRecolhidos,
-      pedidoId: pedido.id,
-      pedidoCodigo: pedido.codigo,
-      entregadorId: pedido.entregadorId,
-      entregadorNome: pedido.entregadorNome,
-      usuarioResponsavel: responsavel,
-      motivo: `Estorno por cancelamento do pedido ${pedido.codigo} (estava ${statusAnterior})`,
-    });
-  });
+  if (jaSaiuEstoque) {
+    for (const it of pedido.itens || []) {
+      const vaziosRecolhidos = jaBaixouEntrega ? Number(it.vasilhamesRecolhidosReais || 0) : 0;
+      await registrarMovimentacaoEstoque({
+        produtoId: it.produtoId,
+        empresaId: empIdPed,
+        tipoMovimentacao: 'CANCELAMENTO_ESTORNO',
+        deltaCheio: it.quantidade,
+        deltaVazio: -vaziosRecolhidos,
+        pedidoId: pedido.id,
+        pedidoCodigo: pedido.codigo,
+        entregadorId: pedido.entregadorId,
+        entregadorNome: pedido.entregadorNome,
+        usuarioResponsavel: responsavel,
+        motivo: `Estorno por cancelamento do pedido ${pedido.codigo} (estava ${statusAnterior})`,
+      });
+    }
+  }
 
-  // 2. Se já tinha concluído/entregue, estorna Fiado e Vale-Casco lançados no cliente
-  if (jaBaixouEntrega) {
-    const cli = clientes.find((c) => c.id === pedido.clienteId);
-    if (cli) {
+  // 2. Se já tinha concluído/entregue, estorna Fiado, Vale-Casco, Comodato e Cashback ganho
+  const cli = clientes.find((c) => c.id === pedido.clienteId && belongsToTenant(c.empresaId, empIdPed));
+  if (cli) {
+    let alterouCli = false;
+    if (jaBaixouEntrega) {
       const listaPg: PagamentoItem[] =
         pedido.pagamentosRealizados && pedido.pagamentosRealizados.length > 0
           ? pedido.pagamentosRealizados
@@ -649,43 +853,114 @@ function reverterEfeitosPedidoAoCancelar(
 
       if (valorFiado > 0) {
         cli.saldoDevedor = Number(Math.max(0, (cli.saldoDevedor || 0) - valorFiado).toFixed(2));
+        alterouCli = true;
       }
 
       if (pedido.valeCascoGerado && cli.vasilhamesPendentes) {
-        pedido.itens.forEach((it) => {
+        for (const it of pedido.itens || []) {
           const pend = Number(it.vasilhamesPendentes || 0);
-          if (pend > 0) {
-            if (it.tipoVasilhame === 'P13') {
-              cli.vasilhamesPendentes.P13 = Math.max(0, (cli.vasilhamesPendentes.P13 || 0) - pend);
-            } else if (it.tipoVasilhame === 'P20L') {
-              cli.vasilhamesPendentes.P20L = Math.max(0, (cli.vasilhamesPendentes.P20L || 0) - pend);
-            } else if (it.tipoVasilhame === 'P45') {
-              cli.vasilhamesPendentes.P45 = Math.max(0, (cli.vasilhamesPendentes.P45 || 0) - pend);
-            }
+          const chave = chaveCasco(it.tipoVasilhame);
+          if (pend > 0 && chave) {
+            cli.vasilhamesPendentes[chave] = Math.max(0, (cli.vasilhamesPendentes[chave] || 0) - pend);
+            alterouCli = true;
           }
-        });
-        cli.vasilhamesComCliente = { ...cli.vasilhamesPendentes };
+        }
       }
 
+      if (pedido.tipoEntrega === 'RETIRADA_BALCAO' && cli.vasilhamesComCliente) {
+        for (const it of pedido.itens || []) {
+          const chave = chaveCasco(it.tipoVasilhame);
+          if (it.tipoVenda === 'COMPLETO' && chave) {
+            cli.vasilhamesComCliente[chave] = Math.max(0, (cli.vasilhamesComCliente[chave] || 0) - Number(it.quantidade || 0));
+            alterouCli = true;
+          }
+        }
+      }
+
+      if (pedido.cashbackGanho && pedido.cashbackGanho > 0) {
+        const cbEstorno = Number(pedido.cashbackGanho);
+        cli.saldoCashback = Number(Math.max(0, (cli.saldoCashback || 0) - cbEstorno).toFixed(2));
+        cli.pontosFidelidade = Math.max(0, (cli.pontosFidelidade || 0) - Math.max(1, Math.round(cbEstorno)));
+        pedido.cashbackGanho = 0;
+        alterouCli = true;
+        await registrarExtratoCashbackDb({
+          empresaId: empIdPed,
+          clienteId: cli.id,
+          pedidoId: pedido.id,
+          tipo: 'DEBITO',
+          valor: cbEstorno,
+          saldoApos: cli.saldoCashback,
+          descricao: `Estorno de cashback por cancelamento do pedido ${pedido.codigo}`,
+        });
+      }
+    }
+
+    if ((pedido.descontoCashbackUsado || 0) > 0) {
+      const cbRestaurado = Number(pedido.descontoCashbackUsado || 0);
+      cli.saldoCashback = Number(((cli.saldoCashback || 0) + cbRestaurado).toFixed(2));
+      pedido.descontoCashbackUsado = 0;
+      alterouCli = true;
+      await registrarExtratoCashbackDb({
+        empresaId: empIdPed,
+        clienteId: cli.id,
+        pedidoId: pedido.id,
+        tipo: 'CREDITO',
+        valor: cbRestaurado,
+        saldoApos: cli.saldoCashback,
+        descricao: `Devolução de cashback resgatado no pedido ${pedido.codigo}`,
+      });
+    }
+
+    if (alterouCli) {
       if (pedido.cliente) {
         pedido.cliente.saldoDevedor = cli.saldoDevedor;
+        pedido.cliente.saldoCashback = cli.saldoCashback;
+        pedido.cliente.pontosFidelidade = cli.pontosFidelidade;
         pedido.cliente.vasilhamesPendentes = { ...cli.vasilhamesPendentes };
-        pedido.cliente.vasilhamesComCliente = { ...cli.vasilhamesPendentes };
+        if (cli.vasilhamesComCliente) pedido.cliente.vasilhamesComCliente = { ...cli.vasilhamesComCliente };
       }
+      await persistirFinanceiroCliente(cli);
+    }
+  }
 
-      persistirFinanceiroCliente(cli);
+  // 3. Reverte uso de cupom e cancela OPs vinculadas ainda não concluídas
+  if (pedido.cupomCodigo) {
+    const cupom = cuponsDesconto.find(
+      (cp) => belongsToTenant(cp.empresaId, empIdPed) && cp.codigo.toUpperCase() === pedido.cupomCodigo!.toUpperCase()
+    );
+    if (cupom && cupom.usosAtuais > 0) {
+      cupom.usosAtuais -= 1;
+      const supabase = getSupabase();
+      if (supabase) {
+        await supabase.from('cupons_desconto').update({ usos_atuais: cupom.usosAtuais }).eq('id', cupom.id).then(() => {}, () => {});
+      }
+    }
+  }
+
+  const opsVinculadas = ordensProducao.filter(
+    (op) => op.pedidoId === pedido.id && op.status !== 'CONCLUIDA' && op.status !== 'CANCELADA'
+  );
+  if (opsVinculadas.length > 0) {
+    const supabase = getSupabase();
+    for (const op of opsVinculadas) {
+      op.status = 'CANCELADA';
+      op.observacoes = `${op.observacoes ? `${op.observacoes} | ` : ''}Cancelada junto ao pedido ${pedido.codigo}`.trim();
+      if (supabase) {
+        await supabase.from('ordens_producao').update({ status: 'CANCELADA', observacoes: op.observacoes }).eq('id', op.id).then(() => {}, () => {});
+      }
     }
   }
 }
 
-function aplicarAjusteItensEGpsNaBaixa(pedido: Pedido, payload: any) {
+async function aplicarAjusteItensEGpsNaBaixa(pedido: Pedido, payload: any) {
   if (!payload) return;
+  const empIdPed = pedido.empresaId || 'emp1';
 
   if (Array.isArray(payload.itensEntregues) && payload.itensEntregues.length > 0) {
     const itensOriginais = [...pedido.itens];
     const novosItens: ItemPedido[] = [];
 
-    itensOriginais.forEach((orig) => {
+    for (const orig of itensOriginais) {
       const match = payload.itensEntregues.find(
         (it: any) => (it.id && it.id === orig.id) || it.produtoId === orig.produtoId
       );
@@ -693,8 +968,9 @@ function aplicarAjusteItensEGpsNaBaixa(pedido: Pedido, payload: any) {
 
       if (qtdEntregue < orig.quantidade) {
         const diffRetorno = orig.quantidade - qtdEntregue;
-        registrarMovimentacaoEstoque({
+        await registrarMovimentacaoEstoque({
           produtoId: orig.produtoId,
+          empresaId: empIdPed,
           tipoMovimentacao: 'RETORNO_ROTA',
           deltaCheio: diffRetorno,
           deltaVazio: 0,
@@ -706,8 +982,9 @@ function aplicarAjusteItensEGpsNaBaixa(pedido: Pedido, payload: any) {
         });
       } else if (qtdEntregue > orig.quantidade) {
         const diffExtra = qtdEntregue - orig.quantidade;
-        registrarMovimentacaoEstoque({
+        await registrarMovimentacaoEstoque({
           produtoId: orig.produtoId,
+          empresaId: empIdPed,
           tipoMovimentacao: 'SAIDA_VENDA',
           deltaCheio: -diffExtra,
           deltaVazio: 0,
@@ -728,7 +1005,7 @@ function aplicarAjusteItensEGpsNaBaixa(pedido: Pedido, payload: any) {
           vasilhamesRecolhidosEsperados: precisaCasco ? qtdEntregue : 0,
         });
       }
-    });
+    }
 
     if (novosItens.length > 0) {
       pedido.itens = novosItens;
@@ -738,11 +1015,24 @@ function aplicarAjusteItensEGpsNaBaixa(pedido: Pedido, payload: any) {
       pedido.total = Number(
         Math.max(0, pedido.subtotal + (pedido.taxaEntrega || 0) - (pedido.desconto || 0)).toFixed(2)
       );
-      const notaParcial = `[ENTREGA PARCIAL NA PORTA: ${novosItens
-        .map((it) => `${it.quantidade}x ${it.nomeProduto}`)
-        .join(', ')}]`;
-      pedido.observacoes = (pedido.observacoes ? `${pedido.observacoes} | ` : '') + notaParcial;
     }
+  }
+
+  const valorCascoCobrado = Number(payload.valorCascoCobrado || 0);
+  if (Number.isFinite(valorCascoCobrado) && valorCascoCobrado > 0) {
+    pedido.valorCascoCobrado = Number(valorCascoCobrado.toFixed(2));
+    pedido.total = Number(
+      Math.max(0, pedido.subtotal + (pedido.taxaEntrega || 0) - (pedido.desconto || 0) + pedido.valorCascoCobrado).toFixed(2)
+    );
+  }
+  if (payload.totalAjustado !== undefined && payload.totalAjustado !== null && Number.isFinite(Number(payload.totalAjustado))) {
+    pedido.total = Number(Math.max(0, Number(payload.totalAjustado)).toFixed(2));
+  }
+  if (payload.comprovanteEntrega && typeof payload.comprovanteEntrega === 'object') {
+    pedido.comprovanteEntrega = {
+      ...payload.comprovanteEntrega,
+      registradoEm: payload.comprovanteEntrega.registradoEm || new Date().toISOString(),
+    };
   }
 
   if (
@@ -754,18 +1044,17 @@ function aplicarAjusteItensEGpsNaBaixa(pedido: Pedido, payload: any) {
       pedido.cliente.lat = payload.latConfirmacao;
       pedido.cliente.lng = payload.lngConfirmacao;
     }
-    const cli = clientes.find((c) => c.id === pedido.clienteId);
+    const cli = clientes.find((c) => c.id === pedido.clienteId && belongsToTenant(c.empresaId, empIdPed));
     if (cli) {
       cli.lat = payload.latConfirmacao;
       cli.lng = payload.lngConfirmacao;
       const supabase = getSupabase();
       if (supabase) {
-        Promise.resolve(
-          supabase
-            .from('clientes')
-            .update({ lat: cli.lat, lng: cli.lng })
-            .eq('id', cli.id)
-        ).catch(() => {});
+        await supabase
+          .from('clientes')
+          .update({ lat: cli.lat, lng: cli.lng })
+          .eq('id', cli.id)
+          .then(() => {}, () => {});
       }
     }
   }
@@ -774,15 +1063,33 @@ function aplicarAjusteItensEGpsNaBaixa(pedido: Pedido, payload: any) {
 
 // Supabase Lazy Client
 let supabaseClient: any = null;
+let supabaseKeyRoleStatus: 'service_role' | 'anon' | 'missing' | 'unknown' = 'missing';
+let supabaseServiceRoleWarningShown = false;
+
+// Seed local opcional de senha do Super Admin via variável de ambiente (nunca em initialData.ts)
+if (process.env.SUPER_ADMIN_PASSWORD) {
+  const sa = usuarios.find((u) => u.id === 'super_admin_master');
+  if (sa && !sa.senha) {
+    sa.senha = hashSenha(process.env.SUPER_ADMIN_PASSWORD);
+    if (process.env.SUPER_ADMIN_PIN) {
+      sa.pinAcesso = normalizarPinAcesso(process.env.SUPER_ADMIN_PIN);
+    }
+  }
+}
 
 // --------------------------------------------------------------------------
 // JWT AUTH & MULTI-TENANT ISOLATION UTILITIES
 // --------------------------------------------------------------------------
 const JWT_SECRET = (() => {
-  const envSecret = process.env.JWT_SECRET || process.env.SUPABASE_SERVICE_ROLE_KEY;
-  if (envSecret && envSecret.trim()) return envSecret.trim();
-  console.warn('[Security] JWT_SECRET não definido — usando segredo efêmero em memória para esta instância.');
-  return crypto.randomBytes(32).toString('hex');
+  const secret = (process.env.JWT_SECRET || '').trim();
+  if (secret) return secret;
+  if (process.env.NODE_ENV === 'production' || process.env.VERCEL) {
+    console.warn('[Security] JWT_SECRET não configurado em produção! Gerando segredo efêmero para este processo.');
+    return crypto.randomBytes(48).toString('hex');
+  }
+  const devSeed = (process.env.SUPABASE_SERVICE_ROLE_KEY || process.env.VITE_SUPABASE_ANON_KEY || 'movedelivery-dev-secret').trim();
+  console.warn('[Security] JWT_SECRET não configurado. Usando segredo determinístico de desenvolvimento.');
+  return crypto.createHash('sha256').update(devSeed).digest('hex');
 })();
 
 export interface JwtTokenPayload {
@@ -790,6 +1097,7 @@ export interface JwtTokenPayload {
   empresaId?: string;
   perfil: string;
   login: string;
+  tokenVersion?: number;
   iat?: number;
   exp?: number;
 }
@@ -815,6 +1123,7 @@ function gerarTokenJwt(payload: JwtTokenPayload, expiresInSeconds = 7 * 24 * 360
   const now = Math.floor(Date.now() / 1000);
   const fullPayload = {
     ...payload,
+    tokenVersion: Number(payload.tokenVersion ?? 1),
     iat: now,
     exp: now + expiresInSeconds,
   };
@@ -1025,10 +1334,15 @@ async function authMiddleware(req: any, res: express.Response, next: express.Nex
     const isPublic =
       normalizedPath === '/auth/login' ||
       normalizedPath === '/auth/esqueci-senha' ||
+      normalizedPath === '/auth/cadastro-gratis' ||
+      normalizedPath === '/auth/redefinir-senha' ||
+      normalizedPath === '/public' ||
+      normalizedPath.startsWith('/public/') ||
       normalizedPath === '/health' ||
+      normalizedPath === '/status/supabase' ||
       normalizedPath === '/push/vapid-public-key' ||
       normalizedPath === '/billing/webhook' ||
-      normalizedPath.startsWith('/public/rastreio/');
+      normalizedPath.startsWith('/consulta/');
 
     if (isPublic) {
       return next();
@@ -1051,7 +1365,7 @@ async function authMiddleware(req: any, res: express.Response, next: express.Nex
     }
 
     const payload = verificarTokenJwt(token);
-    if (!payload) {
+    if (!payload || (payload as any).scope === 'CLIENTE_LOJA') {
       return res.status(401).json({ error: 'Token de autenticação inválido ou expirado.' });
     }
 
@@ -1060,16 +1374,23 @@ async function authMiddleware(req: any, res: express.Response, next: express.Nex
       await getFreshUsuarios();
       user = usuarios.find((u) => u.id === payload.userId && u.ativo);
     }
-    if (!user && payload.userId === 'super_admin_master') {
+    if (!user && payload.login) {
+      const loginLower = String(payload.login).toLowerCase().trim();
       user = usuarios.find(
         (u) =>
-          u.perfil === 'SUPER_ADMIN' &&
           u.ativo &&
-          (!payload.login || u.login?.toLowerCase() === String(payload.login).toLowerCase())
+          ((u.login && u.login.toLowerCase().trim() === loginLower) ||
+            (u.email && u.email.toLowerCase().trim() === loginLower))
       );
     }
     if (!user) {
       return res.status(401).json({ error: 'Usuário associado à sessão não encontrado ou inativo.' });
+    }
+
+    const userTokenVersion = Number((user as any).tokenVersion ?? 1);
+    const payloadTokenVersion = Number(payload.tokenVersion ?? 1);
+    if (payloadTokenVersion !== userTokenVersion) {
+      return res.status(401).json({ error: 'Sessão revogada ou expirada. Faça login novamente.' });
     }
 
     req.user = user;
@@ -1171,6 +1492,13 @@ function requirePermission(...perms: Array<keyof PermissoesUsuario>) {
     }
     next();
   };
+}
+
+function requireSuperAdmin(req: any, res: express.Response, next: express.NextFunction) {
+  if (!req.isSuperAdmin) {
+    return res.status(403).json({ error: 'Acesso restrito ao Super Admin da plataforma.' });
+  }
+  return next();
 }
 
 async function sincronizarEmpresaModulosSupabase(
@@ -1416,6 +1744,17 @@ function mapEmpresaFromDb(r: any): Empresa {
     ultimoAcesso: r.ultimo_acesso || r.ultimoAcesso || new Date().toISOString(),
     modulosAtivos: rawModulos,
     configuracoes: r.configuracoes || {},
+    slug: r.slug || undefined,
+    chavePix: r.chave_pix || r.chavePix || undefined,
+    nomeRecebedorPix: r.nome_recebedor_pix || r.nomeRecebedorPix || undefined,
+    cidadePix: r.cidade_pix || r.cidadePix || undefined,
+    webhookWhatsappUrl: r.webhook_whatsapp_url || r.webhookWhatsappUrl || undefined,
+    webhookWhatsappToken: r.webhook_whatsapp_token || r.webhookWhatsappToken || undefined,
+    assinaturaStatus: r.assinatura_status || r.assinaturaStatus || 'ATIVA',
+    proximoVencimento: r.proximo_vencimento || r.proximoVencimento || undefined,
+    gatewayCustomerId: r.gateway_customer_id || r.gatewayCustomerId || undefined,
+    gatewaySubscriptionId: r.gateway_subscription_id || r.gatewaySubscriptionId || undefined,
+    permissoesCustomPerfil: r.permissoes_custom_perfil || r.permissoesCustomPerfil || undefined,
   };
 }
 
@@ -1432,11 +1771,19 @@ function mapBairroFromDb(r: any): BairroTaxa {
 
 function mapProdutoFromDb(r: any): Produto {
   const precoRecarga = Number(r.preco_recarga ?? r.precoRecarga ?? r.preco ?? 0);
-  const precoCompleto = Number(r.preco_completo ?? r.precoCompleto ?? (r.tipo_vasilhame && r.tipo_vasilhame !== 'NENHUM' ? precoRecarga * 2.5 : precoRecarga));
+  const precoCompleto = Number(
+    r.preco_completo != null
+      ? r.preco_completo
+      : r.precoCompleto != null
+      ? r.precoCompleto
+      : precoRecarga
+  );
+  const estoqueCheio = Number(r.estoque_cheio ?? r.estoqueCheio ?? r.estoque_atual ?? r.estoqueAtual ?? 0);
   return {
     id: r.id,
     empresaId: r.empresa_id || r.empresaId || 'emp1',
     codigo: r.codigo || `PROD-${r.id}`,
+    codigoBarras: r.codigo_barras || r.codigoBarras || undefined,
     nome: r.nome || 'Produto',
     marca: r.marca || 'Conveniência',
     tipoItem: r.tipo_item || r.tipoItem || (r.tipo_vasilhame && r.tipo_vasilhame !== 'NENHUM' ? 'PRODUTO_FINAL' : (r.categoria === 'INSUMOS' ? 'INSUMO_MATERIA_PRIMA' : 'PRODUTO_FINAL')),
@@ -1445,15 +1792,34 @@ function mapProdutoFromDb(r: any): Produto {
     tipoVasilhame: r.tipo_vasilhame || r.tipoVasilhame || 'NENHUM',
     precoRecarga,
     precoCompleto,
+    precoBalcao: r.preco_balcao != null ? Number(r.preco_balcao) : r.precoBalcao != null ? Number(r.precoBalcao) : undefined,
+    precoAtacado: r.preco_atacado != null ? Number(r.preco_atacado) : r.precoAtacado != null ? Number(r.precoAtacado) : undefined,
+    qtdMinimaAtacado: r.qtd_minima_atacado != null ? Number(r.qtd_minima_atacado) : r.qtdMinimaAtacado != null ? Number(r.qtdMinimaAtacado) : undefined,
+    precosTabelas:
+      r.precos_tabelas && typeof r.precos_tabelas === 'object'
+        ? r.precos_tabelas
+        : r.precosTabelas && typeof r.precosTabelas === 'object'
+          ? r.precosTabelas
+          : undefined,
     precoCusto: Number(r.preco_custo ?? r.precoCusto ?? 0),
-    estoqueAtual: Number(r.estoque_atual ?? r.estoqueAtual ?? r.estoque_cheio ?? r.estoqueCheio ?? 0),
-    estoqueCheio: Number(r.estoque_cheio ?? r.estoqueCheio ?? r.estoque_atual ?? 0),
+    estoqueAtual: estoqueCheio,
+    estoqueCheio,
     estoqueVazio: Number(r.estoque_vazio ?? r.estoqueVazio ?? 0),
     estoqueMinimo: Number(r.estoque_minimo ?? r.estoqueMinimo ?? 5),
     imagemUrl: r.imagem_url || r.imagemUrl,
+    descricao: r.descricao || undefined,
+    exibirNoCatalogo: r.exibir_no_catalogo ?? r.exibirNoCatalogo ?? (r.tipo_item !== 'INSUMO_MATERIA_PRIMA'),
     permiteVendaCasco: r.permite_venda_casco ?? r.permiteVendaCasco ?? (r.tipo_vasilhame && r.tipo_vasilhame !== 'NENHUM'),
     maisUtilizado: Boolean(r.mais_utilizado ?? r.maisUtilizado ?? false),
+    ehCombo: Boolean(r.eh_combo ?? r.ehCombo ?? false),
+    itensCombo: Array.isArray(r.itens_combo) ? r.itens_combo : Array.isArray(r.itensCombo) ? r.itensCombo : undefined,
+    geraOpAutomatica: Boolean(r.gera_op_automatica ?? r.geraOpAutomatica ?? false),
+    rendimentoReceita: r.rendimento_receita != null ? Number(r.rendimento_receita) : r.rendimentoReceita != null ? Number(r.rendimentoReceita) : 1,
+    loteMinimoProducao: r.lote_minimo_producao != null ? Number(r.lote_minimo_producao) : r.loteMinimoProducao != null ? Number(r.loteMinimoProducao) : undefined,
+    roleIdProducaoPadrao: r.role_id_producao_padrao || r.roleIdProducaoPadrao || undefined,
+    instrucoesProducao: r.instrucoes_producao || r.instrucoesProducao || undefined,
     vendasCount: Number(r.vendas_count ?? r.vendasCount ?? 0),
+    atualizadoEm: r.atualizado_em || r.atualizadoEm || undefined,
   };
 }
 
@@ -1464,6 +1830,9 @@ function mapProdutoEstruturaFromDb(r: any): ItemEstruturaProduto {
     produtoPaiId: r.produto_pai_id || r.produtoPaiId,
     insumoId: r.insumo_id || r.insumoId,
     quantidadeNecessaria: Number(r.quantidade_necessaria ?? r.quantidadeNecessaria ?? 1),
+    quantidadeBrutaLote: r.quantidade_bruta_lote != null ? Number(r.quantidade_bruta_lote) : r.quantidadeBrutaLote != null ? Number(r.quantidadeBrutaLote) : undefined,
+    rendimentoLote: r.rendimento_lote != null ? Number(r.rendimento_lote) : r.rendimentoLote != null ? Number(r.rendimentoLote) : 1,
+    perdaPercentual: r.perda_percentual != null ? Number(r.perda_percentual) : r.perdaPercentual != null ? Number(r.perdaPercentual) : 0,
     unidadeMedida: r.unidade_medida || r.unidadeMedida || 'UN',
     custoEstimado: Number(r.custo_estimado ?? r.custoEstimado ?? 0),
     criadoEm: r.criado_em || r.criadoEm || new Date().toISOString(),
@@ -1486,8 +1855,11 @@ function mapOrdemProducaoFromDb(r: any): OrdemProducao {
     dataPrevisaoEntrega: r.data_previsao_entrega || r.dataPrevisaoEntrega,
     status: r.status || 'PLANEJADA',
     tipoOrigem: r.tipo_origem || r.tipoOrigem || 'SOB_ENCOMENDA',
+    roleId: r.role_id || r.roleId || undefined,
     responsavelId: r.responsavel_id || r.responsavelId,
     responsavelNome: r.responsavel_nome || r.responsavelNome,
+    createdByUserId: r.created_by_user_id || r.createdByUserId || undefined,
+    executedByUserId: r.executed_by_user_id || r.executedByUserId || undefined,
     observacoes: r.observacoes || '',
     criadoEm: r.criado_em || r.criadoEm || new Date().toISOString(),
     iniciadoEm: r.iniciado_em || r.iniciadoEm,
@@ -1509,6 +1881,8 @@ function mapOrdemProducaoInsumoFromDb(r: any): InsumoOrdemProducao {
 }
 
 function mapClienteFromDb(r: any): Cliente {
+  const pend = normalizarSaldoCasco(r.vasilhames_pendentes || r.vasilhamesPendentes);
+  const comCli = normalizarSaldoCasco(r.vasilhames_com_cliente || r.vasilhamesComCliente);
   return {
     id: r.id,
     empresaId: r.empresa_id || r.empresaId || 'emp1',
@@ -1516,6 +1890,7 @@ function mapClienteFromDb(r: any): Cliente {
     telefone: r.telefone || '',
     cpfCnpj: r.cpf_cnpj || r.cpfCnpj || '',
     email: r.email || '',
+    senhaHash: r.senha_hash || r.senhaHash || undefined,
     cep: r.cep || '',
     endereco: r.endereco || '',
     numero: r.numero || '',
@@ -1537,50 +1912,47 @@ function mapClienteFromDb(r: any): Cliente {
     totalPedidos: Number(r.total_pedidos ?? r.totalPedidos ?? 0),
     saldoCashback: Number(r.saldo_cashback ?? r.saldoCashback ?? 0),
     pontosFidelidade: Number(r.pontos_fidelidade ?? r.pontosFidelidade ?? 0),
-    vasilhamesPendentes: unificarSaldoCasco(r.vasilhames_com_cliente || r.vasilhamesComCliente, r.vasilhames_pendentes || r.vasilhamesPendentes),
-    vasilhamesComCliente: unificarSaldoCasco(r.vasilhames_com_cliente || r.vasilhamesComCliente, r.vasilhames_pendentes || r.vasilhamesPendentes),
+    vasilhamesPendentes: pend,
+    vasilhamesComCliente: comCli,
     pedidoRecorrente: normalizarPedidoRecorrente(r.pedido_recorrente || r.pedidoRecorrente),
   };
 }
 
 function espelharSaldoCasco(cli: Cliente) {
-  const saldo = unificarSaldoCasco(cli.vasilhamesComCliente, cli.vasilhamesPendentes);
-  cli.vasilhamesPendentes = saldo;
-  cli.vasilhamesComCliente = saldo;
-  return saldo;
+  cli.vasilhamesPendentes = normalizarSaldoCasco(cli.vasilhamesPendentes);
+  cli.vasilhamesComCliente = normalizarSaldoCasco(cli.vasilhamesComCliente);
+  return cli.vasilhamesPendentes;
 }
 
-function persistirFinanceiroCliente(cli: Cliente) {
-  const saldo = espelharSaldoCasco(cli);
+async function persistirFinanceiroCliente(cli: Cliente) {
+  espelharSaldoCasco(cli);
   const supabase = getSupabase();
   if (!supabase) return;
   const patch: Record<string, unknown> = {
     saldo_devedor: cli.saldoDevedor || 0,
     saldo_cashback: cli.saldoCashback || 0,
     pontos_fidelidade: cli.pontosFidelidade || 0,
-    vasilhames_pendentes: saldo,
-    vasilhames_com_cliente: saldo,
+    total_pedidos: cli.totalPedidos || 0,
+    vasilhames_pendentes: normalizarSaldoCasco(cli.vasilhamesPendentes),
+    vasilhames_com_cliente: normalizarSaldoCasco(cli.vasilhamesComCliente),
   };
   if (cli.limiteCredito !== undefined) patch.limite_credito = cli.limiteCredito;
-  supabase
-    .from('clientes')
-    .update(patch)
-    .eq('id', cli.id)
-    .then(({ error }) => {
-      if (error && /limite_credito/i.test(error.message || '')) {
-        delete patch.limite_credito;
-        supabase.from('clientes').update(patch).eq('id', cli.id).then();
-      }
-    });
+  try {
+    const { error } = await supabase.from('clientes').update(patch).eq('id', cli.id);
+    if (error && /limite_credito/i.test(error.message || '')) {
+      delete patch.limite_credito;
+      await supabase.from('clientes').update(patch).eq('id', cli.id);
+    }
+  } catch (e) {}
 }
 
 function aplicarCashbackNoPedido(pedido: Pedido) {
-  if ((pedido.cashbackGanho && pedido.cashbackGanho > 0) || (pedido.observacoes || '').includes('[CASHBACK')) return;
-  const emp = empresas.find((e) => e.id === (pedido.empresaId || 'emp1'));
+  if (pedido.cashbackGanho && pedido.cashbackGanho > 0) return;
+  const empIdPed = pedido.empresaId || 'emp1';
+  const emp = empresas.find((e) => e.id === empIdPed);
   const valor = calcularCashback(pedido.total, emp?.configuracoes?.percentualCashback);
   if (valor <= 0) return;
   pedido.cashbackGanho = valor;
-  pedido.observacoes = `${pedido.observacoes || ''} [CASHBACK R$ ${valor.toFixed(2)}]`.trim();
   const cli = clientes.find((c) => c.id === pedido.clienteId && belongsToTenant(c.empresaId, pedido.empresaId));
   if (!cli) return;
   cli.saldoCashback = Number(((cli.saldoCashback || 0) + valor).toFixed(2));
@@ -1589,13 +1961,29 @@ function aplicarCashbackNoPedido(pedido: Pedido) {
     pedido.cliente.saldoCashback = cli.saldoCashback;
     pedido.cliente.pontosFidelidade = cli.pontosFidelidade;
   }
-  persistirFinanceiroCliente(cli);
+  void persistirFinanceiroCliente(cli);
+  void registrarExtratoCashbackDb({
+    empresaId: empIdPed,
+    clienteId: cli.id,
+    pedidoId: pedido.id,
+    tipo: 'CREDITO',
+    valor,
+    saldoApos: cli.saldoCashback,
+    descricao: `Cashback ganho no pedido ${pedido.codigo}`,
+  });
 }
 
 function motivoRecusaFiado(empId: string | undefined, cliente: Cliente, valorNovo: number): string | null {
   if (valorNovo <= 0.009) return null;
-  const emp = empresas.find((e) => e.id === (empId || cliente.empresaId || 'emp1'));
-  const dias = diasDividaFiado(pedidos, cliente.id, Number(cliente.saldoDevedor || 0));
+  const targetEmp = empId || cliente.empresaId || 'emp1';
+  const emp = empresas.find((e) => e.id === targetEmp);
+  const dias = diasDividaFiado(
+    pedidos.filter((p) => belongsToTenant(p.empresaId, targetEmp)),
+    cliente.id,
+    Number(cliente.saldoDevedor || 0),
+    Date.now(),
+    recebimentosFiado.filter((r) => belongsToTenant(r.empresaId, targetEmp))
+  );
   return avaliarNovoFiado({
     saldoAtual: Number(cliente.saldoDevedor || 0),
     limiteCredito: cliente.limiteCredito,
@@ -1632,8 +2020,8 @@ function mapEntregadorFromDb(r: any): Entregador {
     trocoInicialAtual: r.troco_inicial_atual ? Number(r.troco_inicial_atual) : undefined,
     kmInicialAtual: r.km_inicial_atual ? Number(r.km_inicial_atual) : undefined,
     turnoAtivoId: r.turno_ativo_id || r.turnoAtivoId,
-    latAtual: r.lat_atual !== undefined && r.lat_atual !== null ? Number(r.lat_atual) : (r.lat !== undefined && r.lat !== null ? Number(r.lat) : undefined),
-    lngAtual: r.lng_atual !== undefined && r.lng_atual !== null ? Number(r.lng_atual) : (r.lng !== undefined && r.lng !== null ? Number(r.lng) : undefined),
+    latAtual: r.lat_atual !== undefined ? Number(r.lat_atual) : (r.lat !== undefined ? Number(r.lat) : undefined),
+    lngAtual: r.lng_atual !== undefined ? Number(r.lng_atual) : (r.lng !== undefined ? Number(r.lng) : undefined),
     ultimaAtualizacaoGps: r.ultima_atualizacao_gps || r.ultimaAtualizacaoGps,
   };
 }
@@ -1677,6 +2065,43 @@ function mapEntregadorToDb(e: Partial<Entregador>) {
   return obj;
 }
 
+function codigoProdutoDuplicado(codigo: string, empId: string, ignorarId?: string): boolean {
+  const alvo = normalizarCodigoProduto(codigo);
+  if (!alvo) return false;
+  return produtos.some(
+    (p) =>
+      p.id !== ignorarId &&
+      (p.empresaId || 'emp1') === (empId || 'emp1') &&
+      normalizarCodigoProduto(p.codigo) === alvo
+  );
+}
+
+function codigoProdutoPorId(produtoId?: string): string | undefined {
+  if (!produtoId) return undefined;
+  const codigo = normalizarCodigoProduto(produtos.find((p) => p.id === produtoId)?.codigo);
+  return codigo || undefined;
+}
+
+function mapItemPedidoFromDb(it: any, pedidoId: string) {
+  const produtoId = it.produtoId || it.produto_id;
+  return {
+    id: it.id,
+    empresaId: it.empresaId || it.empresa_id,
+    produtoId,
+    codigoProduto: it.codigoProduto || it.codigo_produto || codigoProdutoPorId(produtoId),
+    nomeProduto: it.nomeProduto || it.nome_produto || it.produto_nome || 'Produto',
+    categoria: it.categoria || 'OUTROS',
+    tipoVasilhame: it.tipoVasilhame || it.tipo_vasilhame || 'NENHUM',
+    quantidade: Number(it.quantidade || 1),
+    tipoVenda: it.tipoVenda || it.tipo_venda || 'RECARGA',
+    precoUnitario: Number(it.precoUnitario ?? it.preco_unitario ?? 0),
+    subtotal: Number(it.subtotal || 0),
+    vasilhamesRecolhidosEsperados: Number(it.vasilhamesRecolhidosEsperados ?? it.vasilhames_recolhidos_esperados ?? 0),
+    vasilhamesRecolhidosReais: Number(it.vasilhamesRecolhidosReais ?? it.vasilhames_recolhidos_reais ?? 0),
+    vasilhamesPendentes: Number(it.vasilhamesPendentes ?? it.vasilhames_pendentes ?? 0),
+  };
+}
+
 function mapPedidoFromDb(r: any): Pedido {
   let clienteObj: Cliente = r.cliente;
   if (!clienteObj || !clienteObj.nome) {
@@ -1707,25 +2132,12 @@ function mapPedidoFromDb(r: any): Pedido {
     entregadorId: r.entregador_id || r.entregadorId,
     entregadorNome: r.entregador_nome || r.entregadorNome,
     status: r.status || 'PENDENTE',
-    itens: Array.isArray(r.itens) && r.itens.length > 0
+    itens: (Array.isArray(r.itens) && r.itens.length > 0
       ? r.itens
       : Array.isArray(r.itens_pedido)
-      ? r.itens_pedido.map((it: any) => ({
-          id: it.id,
-          pedidoId: it.pedido_id || r.id,
-          produtoId: it.produto_id,
-          nomeProduto: it.nome_produto || it.produto_nome || 'Produto',
-          categoria: it.categoria || 'OUTROS',
-          tipoVasilhame: it.tipo_vasilhame || 'NENHUM',
-          quantidade: Number(it.quantidade || 1),
-          tipoVenda: it.tipo_venda || 'RECARGA',
-          precoUnitario: Number(it.preco_unitario || 0),
-          subtotal: Number(it.subtotal || 0),
-          vasilhamesRecolhidosEsperados: Number(it.vasilhames_recolhidos_esperados || 0),
-          vasilhamesRecolhidosReais: Number(it.vasilhames_recolhidos_reais || 0),
-          vasilhamesPendentes: Number(it.vasilhames_pendentes || 0),
-        }))
-      : [],
+      ? r.itens_pedido
+      : []
+    ).map((it: any) => mapItemPedidoFromDb(it, r.id)),
     subtotal: Number(r.subtotal || 0),
     taxaEntrega: Number(r.taxa_entrega ?? r.taxaEntrega ?? 0),
     desconto: Number(r.desconto || 0),
@@ -1752,31 +2164,43 @@ function mapPedidoFromDb(r: any): Pedido {
     devolvidoEm: r.devolvido_em || r.devolvidoEm,
     devolvidoPorId: r.devolvido_por_id || r.devolvidoPorId,
     devolvidoPorNome: r.devolvido_por_nome || r.devolvidoPorNome,
-    cascosRecolhidos: r.cascos_recolhidos || r.cascosRecolhidos,
+    cascosRecolhidos: Array.isArray(r.cascos_recolhidos) ? r.cascos_recolhidos : r.cascosRecolhidos,
     totalCascosRecolhidos: r.total_cascos_recolhidos != null ? Number(r.total_cascos_recolhidos) : r.totalCascosRecolhidos,
     totalCascosPendentes: r.total_cascos_pendentes != null ? Number(r.total_cascos_pendentes) : r.totalCascosPendentes,
-    valeCascoGerado: Boolean(r.vale_casco_gerado ?? r.valeCascoGerado),
+    valeCascoGerado: r.vale_casco_gerado !== undefined ? Boolean(r.vale_casco_gerado) : r.valeCascoGerado,
+    valorCascoCobrado: r.valor_casco_cobrado != null ? Number(r.valor_casco_cobrado) : r.valorCascoCobrado,
+    cupomCodigo: r.cupom_codigo || r.cupomCodigo,
+    descontoCupom: r.desconto_cupom != null ? Number(r.desconto_cupom) : r.descontoCupom,
     rastreioToken: r.rastreio_token || r.rastreioToken,
-    ordemRota: r.ordem_rota != null ? Number(r.ordem_rota) : r.ordemRota,
+    origemCanal: r.origem_canal || r.origemCanal || 'PDV',
     etapaRota: r.etapa_rota || r.etapaRota,
+    ordemRota: r.ordem_rota != null ? Number(r.ordem_rota) : r.ordemRota,
     aceitoEntregadorEm: r.aceito_entregador_em || r.aceitoEntregadorEm,
     chegadaClienteEm: r.chegada_cliente_em || r.chegadaClienteEm,
+    comprovanteEntrega: r.comprovante_entrega || r.comprovanteEntrega,
     pixTxid: r.pix_txid || r.pixTxid,
     pixCopiaCola: r.pix_copia_cola || r.pixCopiaCola,
     pixStatus: r.pix_status || r.pixStatus,
+    canceladoEm: r.cancelado_em || r.canceladoEm,
+    motivoCancelamento: r.motivo_cancelamento || r.motivoCancelamento,
+    dataVencimentoFiado: r.data_vencimento_fiado || r.dataVencimentoFiado,
     caixaBalcaoId: r.caixa_balcao_id || r.caixaBalcaoId,
-    origemOffline: Boolean(r.origem_offline ?? r.origemOffline),
     criadoEm: r.criado_em || r.criadoEm || new Date().toISOString(),
     despachadoEm: r.despachado_em || r.despachadoEm,
     entregueEm: r.entregue_em || r.entregueEm,
     concluidoEm: r.concluido_em || r.concluidoEm,
+    origemOffline: r.origem_offline !== undefined ? Boolean(r.origem_offline) : r.origemOffline,
     sincronizado: r.sincronizado !== undefined ? Boolean(r.sincronizado) : true,
     versao: Number(r.versao || 1),
   };
 }
 
 function mapUsuarioFromDb(r: any): Usuario {
-  return {
+  const user: Usuario & {
+    tokenVersion?: number;
+    resetTokenHash?: string;
+    resetTokenExpiraEm?: string;
+  } = {
     id: r.id,
     empresaId: r.empresa_id !== undefined ? r.empresa_id : r.empresaId,
     nome: r.nome || 'Usuário',
@@ -1795,16 +2219,26 @@ function mapUsuarioFromDb(r: any): Usuario {
       cancelarPedidos: false,
       editarPedidos: true,
       devolverPedidos: false,
+      operarCaixaBalcao: false,
       realizarAcertoCaixa: false,
+      gerenciarJornadas: false,
+      gerenciarContasPagar: false,
+      gerenciarContasReceber: false,
+      verDreFinanceiro: false,
       ajustarEstoque: false,
       verDashboardGerencial: false,
       acessarCadastros: false,
       gerenciarUsuarios: false,
+      configurarRegrasNegocio: false,
       importarErp: false,
     },
     criadoEm: r.criado_em || r.criadoEm || new Date().toISOString(),
     ultimoAcesso: r.ultimo_acesso || r.ultimoAcesso,
+    tokenVersion: Number(r.token_version ?? r.tokenVersion ?? 1),
+    resetTokenHash: r.reset_token_hash || r.resetTokenHash || undefined,
+    resetTokenExpiraEm: r.reset_token_expira_em || r.resetTokenExpiraEm || undefined,
   };
+  return user;
 }
 
 function sanitizeUsuario(u: Usuario): Omit<Usuario, 'senha'> {
@@ -1888,9 +2322,10 @@ function mapTurnoFromDb(r: any): TurnoEntregador {
     totalPixVendas: r.total_pix_vendas ? Number(r.total_pix_vendas) : undefined,
     totalCartaoVendas: r.total_cartao_vendas ? Number(r.total_cartao_vendas) : undefined,
     totalPrazoVendas: r.total_prazo_vendas ? Number(r.total_prazo_vendas) : undefined,
+    totalDinheiroSangrado: r.total_dinheiro_sangrado != null ? Number(r.total_dinheiro_sangrado) : undefined,
     totalDinheiroEsperadoComTroco: r.total_dinheiro_esperado_com_troco ? Number(r.total_dinheiro_esperado_com_troco) : undefined,
     totalDinheiroInformado: r.total_dinheiro_informado ? Number(r.total_dinheiro_informado) : undefined,
-    diferencaDinheiro: r.diferenca_dinheiro ? Number(r.diferenca_dinheiro) : undefined,
+    diferencaDinheiro: r.diferenca_dinheiro != null ? Number(r.diferenca_dinheiro) : undefined,
     cascosP13Recolhidos: r.cascos_p13_recolhidos ? Number(r.cascos_p13_recolhidos) : undefined,
     cascosP20LRecolhidos: r.cascos_p20l_recolhidos ? Number(r.cascos_p20l_recolhidos) : undefined,
     status: r.status || 'EM_ANDAMENTO',
@@ -1904,6 +2339,7 @@ function mapFechamentoFromDb(r: any): FechamentoCaixaEntregador {
   return {
     id: r.id,
     empresaId: r.empresa_id || r.empresaId || 'emp1',
+    turnoId: r.turno_id || r.turnoId || undefined,
     entregadorId: r.entregador_id || r.entregadorId,
     entregadorNome: r.entregador_nome || r.entregadorNome || 'Entregador',
     data: r.data_inicio || r.criado_em || r.data || new Date().toISOString(),
@@ -1912,13 +2348,349 @@ function mapFechamentoFromDb(r: any): FechamentoCaixaEntregador {
     totalDinheiroInformado: Number(r.total_dinheiro_informado ?? r.totalDinheiroInformado ?? 0),
     totalPix: Number(r.total_pix ?? r.totalPix ?? 0),
     totalCartao: Number(r.total_cartao ?? r.totalCartao ?? 0),
+    totalCartaoDebito: r.total_cartao_debito != null ? Number(r.total_cartao_debito) : r.totalCartaoDebito,
+    totalCartaoCredito: r.total_cartao_credito != null ? Number(r.total_cartao_credito) : r.totalCartaoCredito,
+    totalFiado: r.total_fiado != null ? Number(r.total_fiado) : r.totalFiado,
     diferenca: Number(r.diferenca_dinheiro ?? r.diferenca ?? 0),
     cascosP13Recolhidos: Number(r.cascos_p13_recolhidos ?? r.cascosP13Recolhidos ?? 0),
     cascosP20LRecolhidos: Number(r.cascos_p20l_recolhidos ?? r.cascosP20LRecolhidos ?? 0),
+    cascosP45Recolhidos: Number(r.cascos_p45_recolhidos ?? r.cascosP45Recolhidos ?? 0),
     cascosP13Pendentes: Number(r.cascos_p13_pendentes ?? r.cascosP13Pendentes ?? 0),
     cascosP20LPendentes: Number(r.cascos_p20l_pendentes ?? r.cascosP20LPendentes ?? 0),
+    cascosP45Pendentes: Number(r.cascos_p45_pendentes ?? r.cascosP45Pendentes ?? 0),
     status: r.status || 'CONCLUIDO',
     observacoes: r.observacoes,
+    justificativaDivergencia: r.justificativa_divergencia || r.justificativaDivergencia || undefined,
+    romaneioResumo: r.romaneio_resumo || r.romaneioResumo || undefined,
+  };
+}
+
+function mapMovimentacaoEstoqueFromDb(r: any): MovimentacaoEstoque {
+  return {
+    id: r.id,
+    empresaId: r.empresa_id || r.empresaId || 'emp1',
+    produtoId: r.produto_id || r.produtoId,
+    produtoNome: r.produto_nome || r.produtoNome || 'Produto',
+    tipoVasilhame: r.tipo_vasilhame || r.tipoVasilhame || 'NENHUM',
+    tipoMovimentacao: r.tipo_movimentacao || r.tipoMovimentacao || 'AJUSTE_MANUAL',
+    quantidadeCheio: Number(r.quantidade_cheio ?? r.quantidadeCheio ?? r.quantidade ?? 0),
+    quantidadeVazio: Number(r.quantidade_vazio ?? r.quantidadeVazio ?? 0),
+    estoqueCheioAnterior: Number(r.estoque_cheio_anterior ?? r.estoqueCheioAnterior ?? r.estoque_anterior ?? 0),
+    estoqueCheioAtual: Number(r.estoque_cheio_atual ?? r.estoqueCheioAtual ?? r.estoque_atual ?? 0),
+    estoqueVazioAnterior: Number(r.estoque_vazio_anterior ?? r.estoqueVazioAnterior ?? 0),
+    estoqueVazioAtual: Number(r.estoque_vazio_atual ?? r.estoqueVazioAtual ?? 0),
+    pedidoId: r.pedido_id || r.pedidoId || undefined,
+    pedidoCodigo: r.pedido_codigo || r.pedidoCodigo || undefined,
+    entregadorId: r.entregador_id || r.entregadorId || undefined,
+    entregadorNome: r.entregador_nome || r.entregadorNome || undefined,
+    usuarioResponsavel: r.usuario_responsavel || r.usuarioResponsavel || 'Sistema',
+    motivo: r.motivo || undefined,
+    timestamp: r.timestamp || new Date().toISOString(),
+  };
+}
+
+function mapPushSubscriptionFromDb(r: any): PushSubscriptionData {
+  return {
+    id: r.id,
+    entregadorId: r.entregador_id || r.entregadorId,
+    endpoint: r.endpoint,
+    p256dh: r.p256dh || undefined,
+    authKey: r.auth_key || r.authKey || undefined,
+    userAgent: r.user_agent || r.userAgent || undefined,
+    plataforma: r.plataforma || 'WEB',
+    ativo: r.ativo !== undefined ? Boolean(r.ativo) : true,
+    criadoEm: r.criado_em || r.criadoEm || new Date().toISOString(),
+  };
+}
+
+function mapNotificacaoPushFromDb(r: any): NotificacaoPush {
+  return {
+    id: r.id,
+    entregadorId: r.entregador_id || r.entregadorId,
+    titulo: r.titulo || '',
+    corpo: r.corpo || '',
+    tipo: r.tipo || 'NOVO_PEDIDO',
+    pedidoId: r.pedido_id || r.pedidoId || undefined,
+    pedidoCodigo: r.pedido_codigo || r.pedidoCodigo || undefined,
+    valorTotal: r.valor_total != null ? Number(r.valor_total) : undefined,
+    bairroNome: r.bairro_nome || r.bairroNome || undefined,
+    endereco: r.endereco || undefined,
+    itensResumo: r.itens_resumo || r.itensResumo || undefined,
+    prioridade: r.prioridade || 'ALTA',
+    canal: r.canal || 'SUPABASE_REALTIME',
+    timestamp: r.timestamp || new Date().toISOString(),
+    lida: Boolean(r.lida),
+    acoes: Array.isArray(r.payload_json) ? r.payload_json : undefined,
+  };
+}
+
+function mapSolicitacaoUpgradeFromDb(r: any): SolicitacaoUpgrade {
+  return {
+    id: r.id,
+    empresaId: r.empresa_id,
+    empresaNome: r.empresa_nome || '',
+    usuarioSolicitanteId: r.usuario_solicitante_id || undefined,
+    usuarioSolicitanteNome: r.usuario_solicitante_nome || undefined,
+    planoAtual: r.plano_atual || 'PRO',
+    planoDesejado: r.plano_desejado || undefined,
+    modulosAtuais: Array.isArray(r.modulos_atuais) ? r.modulos_atuais : [],
+    modulosDesejados: Array.isArray(r.modulos_desejados) ? r.modulos_desejados : [],
+    valorAtual: Number(r.valor_atual ?? 0),
+    valorEstimado: Number(r.valor_estimado ?? 0),
+    observacao: r.observacao || undefined,
+    contatoWhatsApp: r.contato_whatsapp || undefined,
+    status: r.status || 'PENDENTE',
+    motivoDecisao: r.motivo_decisao || undefined,
+    criadoEm: r.criado_em || new Date().toISOString(),
+    decididoEm: r.decidido_em || undefined,
+  };
+}
+
+function mapBillingEventoFromDb(r: any): BillingEvento {
+  return {
+    id: r.id,
+    eventId: r.event_id || undefined,
+    empresaId: r.empresa_id || undefined,
+    empresaNome: r.empresa_nome || undefined,
+    provedor: r.provedor || 'SISTEMA',
+    tipoEvento: r.tipo_evento || 'EVENTO',
+    status: r.status || 'PROCESSADO',
+    resumo: r.resumo || '',
+    payload: r.payload || undefined,
+    criadoEm: r.criado_em || new Date().toISOString(),
+  };
+}
+
+function mapRecebimentoFiadoFromDb(r: any): RecebimentoFiado {
+  return {
+    id: r.id,
+    empresaId: r.empresa_id || r.empresaId || 'emp1',
+    clienteId: r.cliente_id || r.clienteId,
+    clienteNome: r.cliente_nome || r.clienteNome || 'Cliente',
+    pedidoId: r.pedido_id || r.pedidoId || undefined,
+    valorAbatido: Number(r.valor ?? r.valor_abatido ?? r.valorAbatido ?? 0),
+    saldoAnterior: r.saldo_anterior != null ? Number(r.saldo_anterior) : undefined,
+    saldoAtual: r.saldo_atual != null ? Number(r.saldo_atual) : undefined,
+    formaPagamento: r.forma_pagamento || r.formaPagamento || 'DINHEIRO',
+    observacao: r.observacao || undefined,
+    usuarioId: r.usuario_id || r.usuarioId || undefined,
+    usuarioResponsavel: r.usuario_nome || r.usuario_responsavel || r.usuarioResponsavel || 'Operador',
+    caixaBalcaoId: r.caixa_balcao_id || r.caixaBalcaoId || undefined,
+    criadoEm: r.criado_em || r.criadoEm || new Date().toISOString(),
+  };
+}
+
+function mapSyncQueueAuditFromDb(r: any) {
+  return {
+    id: r.id,
+    idempotencyKey: r.sync_key || r.idempotency_key || r.id,
+    entregadorId: r.entregador_id || r.entregadorId || '',
+    pedidoId: r.pedido_id || r.pedidoId || '',
+    tipoAcao: r.operacao || r.tipo_acao || undefined,
+    timestampOffline: r.timestamp_offline || r.processado_em || new Date().toISOString(),
+    timestampServidor: r.processado_em || r.timestamp_servidor || new Date().toISOString(),
+  };
+}
+
+function mapCaixaBalcaoFromDb(r: any): CaixaBalcao {
+  return {
+    id: r.id,
+    empresaId: r.empresa_id || r.empresaId || 'emp1',
+    operadorId: r.operador_id || r.operadorId || undefined,
+    operadorNome: r.operador_nome || r.operadorNome || 'Operador',
+    status: r.status || 'ABERTO',
+    saldoInicial: Number(r.saldo_inicial ?? 0),
+    totalSuprimentos: Number(r.total_suprimentos ?? 0),
+    totalSangrias: Number(r.total_sangrias ?? 0),
+    totalDinheiroVendas: Number(r.total_dinheiro_vendas ?? 0),
+    totalPixVendas: Number(r.total_pix_vendas ?? 0),
+    totalCartaoVendas: Number(r.total_cartao_vendas ?? 0),
+    totalFiadoRecebido: Number(r.total_fiado_recebido ?? 0),
+    saldoEsperadoDinheiro: Number(r.saldo_esperado_dinheiro ?? 0),
+    saldoInformadoDinheiro: r.saldo_informado_dinheiro != null ? Number(r.saldo_informado_dinheiro) : undefined,
+    diferencaDinheiro: r.diferenca_dinheiro != null ? Number(r.diferenca_dinheiro) : undefined,
+    justificativaDivergencia: r.justificativa_divergencia || undefined,
+    movimentacoes: Array.isArray(r.movimentacoes) ? r.movimentacoes : [],
+    abertoEm: r.aberto_em || new Date().toISOString(),
+    fechadoEm: r.fechado_em || undefined,
+    fechadoPorNome: r.fechado_por_nome || undefined,
+    observacoes: r.observacoes || undefined,
+  };
+}
+
+function mapCompraEstoqueFromDb(r: any): CompraEstoque {
+  return {
+    id: r.id,
+    empresaId: r.empresa_id || r.empresaId || 'emp1',
+    fornecedorNome: r.fornecedor_nome || '',
+    numeroReferencia: r.numero_referencia || undefined,
+    itens: Array.isArray(r.itens) ? r.itens : [],
+    valorTotal: Number(r.valor_total ?? 0),
+    formaPagamento: r.forma_pagamento || 'PIX',
+    gerarContaPagar: Boolean(r.gerar_conta_pagar),
+    dataVencimento: r.data_vencimento || undefined,
+    status: r.status || 'CONCLUIDA',
+    observacoes: r.observacoes || undefined,
+    usuarioNome: r.usuario_nome || undefined,
+    criadoEm: r.criado_em || new Date().toISOString(),
+  };
+}
+
+function mapContaPagarFromDb(r: any): ContaPagar {
+  return {
+    id: r.id,
+    empresaId: r.empresa_id || r.empresaId || 'emp1',
+    descricao: r.descricao || '',
+    categoria: r.categoria || 'OUTROS',
+    fornecedorNome: r.fornecedor_nome || undefined,
+    valor: Number(r.valor ?? 0),
+    dataVencimento: r.data_vencimento || new Date().toISOString().slice(0, 10),
+    dataPagamento: r.data_pagamento || undefined,
+    formaPagamento: r.forma_pagamento || undefined,
+    status: r.status || 'PENDENTE',
+    compraId: r.compra_id || undefined,
+    veiculoId: r.veiculo_id || undefined,
+    recorrente: Boolean(r.recorrente),
+    observacoes: r.observacoes || undefined,
+    criadoPorNome: r.criado_por_nome || undefined,
+    criadoEm: r.criado_em || new Date().toISOString(),
+  };
+}
+
+function mapCupomDescontoFromDb(r: any): CupomDesconto {
+  return {
+    id: r.id,
+    empresaId: r.empresa_id || r.empresaId || 'emp1',
+    codigo: r.codigo || '',
+    tipo: r.tipo || 'PERCENTUAL',
+    valor: Number(r.valor ?? 0),
+    pedidoMinimo: Number(r.pedido_minimo ?? 0),
+    limiteUsos: r.limite_usos != null ? Number(r.limite_usos) : null,
+    usosAtuais: Number(r.usos_atuais ?? 0),
+    validoAte: r.valido_ate || null,
+    ativo: r.ativo !== undefined ? Boolean(r.ativo) : true,
+    criadoEm: r.criado_em || new Date().toISOString(),
+  };
+}
+
+function mapComodatoVasilhameFromDb(r: any): ComodatoVasilhame {
+  return {
+    id: r.id,
+    empresaId: r.empresa_id || r.empresaId || 'emp1',
+    clienteId: r.cliente_id,
+    clienteNome: r.cliente_nome || '',
+    tipoRegistro: r.tipo_registro || 'COMODATO',
+    tipoVasilhame: r.tipo_vasilhame || 'P13',
+    produtoId: r.produto_id || undefined,
+    quantidadeContratada: Number(r.quantidade_contratada ?? 0),
+    quantidadeSaldo: Number(r.quantidade_saldo ?? 0),
+    valorCaucaoOuPago: Number(r.valor_caucao_ou_pago ?? 0),
+    status: r.status || 'ATIVO',
+    observacoes: r.observacoes || undefined,
+    criadoEm: r.criado_em || new Date().toISOString(),
+    atualizadoEm: r.atualizado_em || r.criado_em || new Date().toISOString(),
+  };
+}
+
+function mapFrotaAbastecimentoFromDb(r: any): FrotaAbastecimento {
+  return {
+    id: r.id,
+    empresaId: r.empresa_id || r.empresaId || 'emp1',
+    veiculoId: r.veiculo_id,
+    veiculoPlaca: r.veiculo_placa || '',
+    entregadorId: r.entregador_id || undefined,
+    entregadorNome: r.entregador_nome || undefined,
+    litros: Number(r.litros ?? 0),
+    valorTotal: Number(r.valor_total ?? 0),
+    kmOdometro: Number(r.km_odometro ?? 0),
+    consumoKml: r.consumo_kml != null ? Number(r.consumo_kml) : undefined,
+    posto: r.posto || undefined,
+    contaPagarId: r.conta_pagar_id || undefined,
+    dataAbastecimento: r.data_abastecimento || new Date().toISOString(),
+    criadoEm: r.criado_em || new Date().toISOString(),
+  };
+}
+
+function mapFrotaManutencaoFromDb(r: any): FrotaManutencao {
+  return {
+    id: r.id,
+    empresaId: r.empresa_id || r.empresaId || 'emp1',
+    veiculoId: r.veiculo_id,
+    veiculoPlaca: r.veiculo_placa || '',
+    tipo: r.tipo || 'PREVENTIVA',
+    descricao: r.descricao || '',
+    oficina: r.oficina || undefined,
+    valorTotal: Number(r.valor_total ?? 0),
+    kmOdometro: Number(r.km_odometro ?? 0),
+    proximoKmRevisao: r.proximo_km_revisao != null ? Number(r.proximo_km_revisao) : undefined,
+    status: r.status || 'CONCLUIDA',
+    contaPagarId: r.conta_pagar_id || undefined,
+    dataManutencao: r.data_manutencao || new Date().toISOString(),
+    criadoEm: r.criado_em || new Date().toISOString(),
+  };
+}
+
+function mapFaturaSaasFromDb(r: any): FaturaSaas {
+  return {
+    id: r.id,
+    empresaId: r.empresa_id,
+    empresaNome: r.empresa_nome || '',
+    competencia: r.competencia || '',
+    valor: Number(r.valor ?? 0),
+    vencimento: r.vencimento || new Date().toISOString().slice(0, 10),
+    status: r.status || 'PENDENTE',
+    metodoPagamento: r.metodo_pagamento || 'PIX',
+    pixCopiaCola: r.pix_copia_cola || undefined,
+    externalId: r.external_id || undefined,
+    pagoEm: r.pago_em || undefined,
+    criadoEm: r.criado_em || new Date().toISOString(),
+  };
+}
+
+function mapPedidoEventoFromDb(r: any): PedidoEvento {
+  return {
+    id: r.id,
+    empresaId: r.empresa_id || 'emp1',
+    pedidoId: r.pedido_id,
+    tipo: r.tipo || 'EVENTO',
+    descricao: r.descricao || '',
+    metadata: r.metadata || undefined,
+    usuarioId: r.usuario_id || undefined,
+    usuarioNome: r.usuario_nome || undefined,
+    criadoEm: r.criado_em || new Date().toISOString(),
+  };
+}
+
+function mapAuditLogFromDb(r: any): AuditLogRegistro {
+  return {
+    id: r.id,
+    empresaId: r.empresa_id || undefined,
+    usuarioId: r.usuario_id || undefined,
+    usuarioNome: r.usuario_nome || undefined,
+    acao: r.acao || '',
+    entidade: r.entidade || '',
+    entidadeId: r.entidade_id || undefined,
+    detalhes: r.detalhes || undefined,
+    ip: r.ip || undefined,
+    criadoEm: r.criado_em || new Date().toISOString(),
+  };
+}
+
+function mapHistoricoLocalizacaoFromDb(r: any): PontoLocalizacaoHistorico {
+  return {
+    id: r.id,
+    empresaId: r.empresa_id || 'emp1',
+    entregadorId: r.entregador_id,
+    entregadorNome: r.entregador_nome || undefined,
+    lat: Number(r.lat),
+    lng: Number(r.lng),
+    velocidadeKmh: r.velocidade_kmh != null ? Number(r.velocidade_kmh) : 0,
+    bateriaNivel: r.bateria_nivel != null ? Number(r.bateria_nivel) : 100,
+    precisaoMetros: r.precisao_metros != null ? Number(r.precisao_metros) : 10,
+    pedidoIdEmAndamento: r.pedido_id_em_andamento || undefined,
+    pedidoCodigoEmAndamento: r.pedido_codigo_em_andamento || undefined,
+    statusEntregador: r.status_entregador || 'EM_ROTA',
+    timestamp: r.timestamp || new Date().toISOString(),
   };
 }
 
@@ -1986,6 +2758,7 @@ function mapTurnoToDb(t: Partial<TurnoEntregador>) {
   if (t.totalPixVendas !== undefined) obj.total_pix_vendas = t.totalPixVendas;
   if (t.totalCartaoVendas !== undefined) obj.total_cartao_vendas = t.totalCartaoVendas;
   if (t.totalPrazoVendas !== undefined) obj.total_prazo_vendas = t.totalPrazoVendas;
+  if (t.totalDinheiroSangrado !== undefined) obj.total_dinheiro_sangrado = t.totalDinheiroSangrado;
   if (t.totalDinheiroEsperadoComTroco !== undefined) obj.total_dinheiro_esperado_com_troco = t.totalDinheiroEsperadoComTroco;
   if (t.totalDinheiroInformado !== undefined) obj.total_dinheiro_informado = t.totalDinheiroInformado;
   if (t.diferencaDinheiro !== undefined) obj.diferenca_dinheiro = t.diferencaDinheiro;
@@ -1998,271 +2771,107 @@ function mapTurnoToDb(t: Partial<TurnoEntregador>) {
   return obj;
 }
 
-function mapCaixaBalcaoFromDb(r: any): CaixaBalcao {
-  return {
-    id: r.id,
-    empresaId: r.empresa_id || r.empresaId || 'emp1',
-    operadorId: r.operador_id || r.operadorId,
-    operadorNome: r.operador_nome || r.operadorNome || 'Operador',
-    status: r.status || 'ABERTO',
-    saldoInicial: Number(r.saldo_inicial ?? r.saldoInicial ?? 0),
-    totalSuprimentos: Number(r.total_suprimentos ?? r.totalSuprimentos ?? 0),
-    totalSangrias: Number(r.total_sangrias ?? r.totalSangrias ?? 0),
-    totalDinheiroVendas: Number(r.total_dinheiro_vendas ?? r.totalDinheiroVendas ?? 0),
-    totalPixVendas: Number(r.total_pix_vendas ?? r.totalPixVendas ?? 0),
-    totalCartaoVendas: Number(r.total_cartao_vendas ?? r.totalCartaoVendas ?? 0),
-    totalCartaoDebitoVendas: Number(r.total_cartao_debito_vendas ?? r.totalCartaoDebitoVendas ?? 0),
-    totalCartaoCreditoVendas: Number(r.total_cartao_credito_vendas ?? r.totalCartaoCreditoVendas ?? 0),
-    totalFiadoRecebido: Number(r.total_fiado_recebido ?? r.totalFiadoRecebido ?? 0),
-    saldoEsperadoDinheiro: Number(r.saldo_esperado_dinheiro ?? r.saldoEsperadoDinheiro ?? 0),
-    saldoInformadoDinheiro: r.saldo_informado_dinheiro != null ? Number(r.saldo_informado_dinheiro) : undefined,
-    diferencaDinheiro: r.diferenca_dinheiro != null ? Number(r.diferenca_dinheiro) : undefined,
-    totalPixInformado: r.total_pix_informado != null ? Number(r.total_pix_informado) : undefined,
-    totalCartaoDebitoInformado: r.total_cartao_debito_informado != null ? Number(r.total_cartao_debito_informado) : undefined,
-    totalCartaoCreditoInformado: r.total_cartao_credito_informado != null ? Number(r.total_cartao_credito_informado) : undefined,
-    totalFiadoInformado: r.total_fiado_informado != null ? Number(r.total_fiado_informado) : undefined,
-    diferencaPix: r.diferenca_pix != null ? Number(r.diferenca_pix) : undefined,
-    diferencaCartaoDebito: r.diferenca_cartao_debito != null ? Number(r.diferenca_cartao_debito) : undefined,
-    diferencaCartaoCredito: r.diferenca_cartao_credito != null ? Number(r.diferenca_cartao_credito) : undefined,
-    diferencaFiado: r.diferenca_fiado != null ? Number(r.diferenca_fiado) : undefined,
-    diferencaTotal: r.diferenca_total != null ? Number(r.diferenca_total) : undefined,
-    justificativaDivergencia: r.justificativa_divergencia || undefined,
-    movimentacoes: Array.isArray(r.movimentacoes) ? r.movimentacoes : [],
-    abertoEm: r.aberto_em || r.abertoEm || new Date().toISOString(),
-    fechadoEm: r.fechado_em || r.fechadoEm || undefined,
-    fechadoPorNome: r.fechado_por_nome || r.fechadoPorNome || undefined,
-    observacoes: r.observacoes || undefined,
-  };
-}
-
-function mapCaixaBalcaoToDb(c: CaixaBalcao) {
-  return {
-    id: c.id,
-    empresa_id: c.empresaId,
-    operador_id: c.operadorId || null,
-    operador_nome: c.operadorNome || 'Operador',
-    status: c.status,
-    saldo_inicial: c.saldoInicial,
-    total_suprimentos: c.totalSuprimentos,
-    total_sangrias: c.totalSangrias,
-    total_dinheiro_vendas: c.totalDinheiroVendas,
-    total_pix_vendas: c.totalPixVendas,
-    total_cartao_vendas: c.totalCartaoVendas,
-    total_cartao_debito_vendas: c.totalCartaoDebitoVendas,
-    total_cartao_credito_vendas: c.totalCartaoCreditoVendas,
-    total_fiado_recebido: c.totalFiadoRecebido,
-    saldo_esperado_dinheiro: c.saldoEsperadoDinheiro,
-    saldo_informado_dinheiro: c.saldoInformadoDinheiro ?? null,
-    diferenca_dinheiro: c.diferencaDinheiro ?? null,
-    total_pix_informado: c.totalPixInformado ?? null,
-    total_cartao_debito_informado: c.totalCartaoDebitoInformado ?? null,
-    total_cartao_credito_informado: c.totalCartaoCreditoInformado ?? null,
-    total_fiado_informado: c.totalFiadoInformado ?? null,
-    diferenca_pix: c.diferencaPix ?? null,
-    diferenca_cartao_debito: c.diferencaCartaoDebito ?? null,
-    diferenca_cartao_credito: c.diferencaCartaoCredito ?? null,
-    diferenca_fiado: c.diferencaFiado ?? null,
-    diferenca_total: c.diferencaTotal ?? null,
-    justificativa_divergencia: c.justificativaDivergencia || null,
-    movimentacoes: c.movimentacoes || [],
-    aberto_em: c.abertoEm,
-    fechado_em: c.fechadoEm || null,
-    fechado_por_nome: c.fechadoPorNome || null,
-    observacoes: c.observacoes || null,
-  };
-}
-
-async function getFreshCaixasBalcao(): Promise<CaixaBalcao[]> {
-  const sb = getSupabase();
-  if (sb) {
-    try {
-      const { data, error } = await sb.from('caixas_balcao').select('*').order('aberto_em', { ascending: false }).limit(200);
-      if (!error && Array.isArray(data)) {
-        const mapped = data.map(mapCaixaBalcaoFromDb);
-        caixasBalcao.splice(0, caixasBalcao.length, ...mapped);
-      }
-    } catch {}
-  }
-  return caixasBalcao;
-}
-
-async function getFreshRecebimentosFiado() {
-  const sb = getSupabase();
-  if (sb) {
-    try {
-      const { data, error } = await sb.from('recebimentos_fiado').select('*').order('criado_em', { ascending: false }).limit(500);
-      if (!error && Array.isArray(data)) {
-        const mapped = data.map((r: any) => ({
-          id: r.id,
-          empresaId: r.empresa_id || 'emp1',
-          clienteId: r.cliente_id,
-          clienteNome: r.cliente_nome,
-          valorAbatido: Number(r.valor_abatido || r.valor || 0),
-          saldoAnterior: Number(r.saldo_anterior || 0),
-          saldoAtual: Number(r.saldo_atual || 0),
-          formaPagamento: (r.forma_pagamento || 'DINHEIRO') as FormaPagamento,
-          usuarioResponsavel: r.usuario_responsavel || r.usuario_nome || 'Atendente',
-          caixaBalcaoId: r.caixa_balcao_id || undefined,
-          criadoEm: r.criado_em,
-        }));
-        recebimentosFiado.splice(0, recebimentosFiado.length, ...mapped);
-      }
-    } catch {}
-  }
-  return recebimentosFiado;
-}
-
-function recalcularResumoCaixaBalcao(caixa: CaixaBalcao): CaixaBalcao {
-  const movs = Array.isArray(caixa.movimentacoes) ? caixa.movimentacoes : [];
-  const totalSuprimentos = movs
-    .filter((m) => m.tipo === 'SUPRIMENTO')
-    .reduce((acc, m) => acc + (Number(m.valor) || 0), 0);
-  const totalSangrias = movs
-    .filter((m) => m.tipo === 'SANGRIA')
-    .reduce((acc, m) => acc + (Number(m.valor) || 0), 0);
-
-  const aberturaMs = new Date(caixa.abertoEm).getTime();
-  const fechamentoMs = caixa.fechadoEm ? new Date(caixa.fechadoEm).getTime() : Date.now() + 60_000;
-
-  let totalDinheiroVendas = 0;
-  let totalPixVendas = 0;
-  let totalCartaoDebitoVendas = 0;
-  let totalCartaoCreditoVendas = 0;
-  let totalFiadoVendas = 0;
-
-  pedidos
-    .filter((p) => {
-      if ((p.empresaId || 'emp1') !== caixa.empresaId) return false;
-      if (p.status === 'CANCELADO') return false;
-      if (p.caixaBalcaoId) return p.caixaBalcaoId === caixa.id;
-      if (p.tipoEntrega !== 'RETIRADA_BALCAO') return false;
-      const t = new Date(p.criadoEm).getTime();
-      return t >= aberturaMs && t <= fechamentoMs;
-    })
-    .forEach((p) => {
-      const pgs: PagamentoItem[] =
-        p.pagamentosRealizados && p.pagamentosRealizados.length > 0
-          ? p.pagamentosRealizados
-          : p.pagamentosPrevistos && p.pagamentosPrevistos.length > 0
-          ? p.pagamentosPrevistos
-          : [{ forma: p.formaPagamentoRealizada || p.formaPagamentoPrevista, valor: p.valorRecebido ?? p.total }];
-      pgs.forEach((pg) => {
-        const v = Number(pg.valor) || 0;
-        if (pg.forma === 'DINHEIRO') totalDinheiroVendas += v;
-        else if (pg.forma === 'PIX') totalPixVendas += v;
-        else if (pg.forma === 'CARTAO_DEBITO') totalCartaoDebitoVendas += v;
-        else if (pg.forma === 'CARTAO_CREDITO') totalCartaoCreditoVendas += v;
-        else if (pg.forma === 'A_PRAZO_FIADO') totalFiadoVendas += v;
-      });
-    });
-
-  let totalFiadoRecebidoDinheiro = 0;
-  let totalFiadoRecebido = 0;
-  recebimentosFiado
-    .filter((r) => {
-      if ((r.empresaId || 'emp1') !== caixa.empresaId) return false;
-      if (r.caixaBalcaoId) return r.caixaBalcaoId === caixa.id;
-      const t = new Date(r.criadoEm).getTime();
-      return t >= aberturaMs && t <= fechamentoMs;
-    })
-    .forEach((r) => {
-      const v = Number(r.valorAbatido) || 0;
-      totalFiadoRecebido += v;
-      if (r.formaPagamento === 'DINHEIRO') totalFiadoRecebidoDinheiro += v;
-      else if (r.formaPagamento === 'PIX') totalPixVendas += v;
-      else if (r.formaPagamento === 'CARTAO_DEBITO') totalCartaoDebitoVendas += v;
-      else if (r.formaPagamento === 'CARTAO_CREDITO') totalCartaoCreditoVendas += v;
-    });
-
-  const totalCartaoVendas = totalCartaoDebitoVendas + totalCartaoCreditoVendas;
-  const saldoEsperadoDinheiro = Number(
-    (caixa.saldoInicial + totalSuprimentos - totalSangrias + totalDinheiroVendas + totalFiadoRecebidoDinheiro).toFixed(2)
-  );
-
-  return {
-    ...caixa,
-    totalSuprimentos: Number(totalSuprimentos.toFixed(2)),
-    totalSangrias: Number(totalSangrias.toFixed(2)),
-    totalDinheiroVendas: Number(totalDinheiroVendas.toFixed(2)),
-    totalPixVendas: Number(totalPixVendas.toFixed(2)),
-    totalCartaoDebitoVendas: Number(totalCartaoDebitoVendas.toFixed(2)),
-    totalCartaoCreditoVendas: Number(totalCartaoCreditoVendas.toFixed(2)),
-    totalCartaoVendas: Number(totalCartaoVendas.toFixed(2)),
-    totalFiadoRecebido: Number((totalFiadoRecebido > 0 ? totalFiadoRecebido : totalFiadoVendas).toFixed(2)),
-    saldoEsperadoDinheiro,
-  };
-}
-
-function gerarPixParaPedido(pedido: Pedido, emp?: Empresa | null) {
-  const chavePix = emp?.configuracoes?.chavePix?.trim();
-  if (!chavePix) return null;
-  const valorPix =
-    pedido.pagamentosPrevistos && pedido.pagamentosPrevistos.length > 0
-      ? pedido.pagamentosPrevistos
-          .filter((pg) => pg.forma === 'PIX')
-          .reduce((acc, pg) => acc + (Number(pg.valor) || 0), 0)
-      : pedido.formaPagamentoPrevista === 'PIX'
-      ? Number(pedido.total || 0)
-      : Number(pedido.total || 0);
-  const valorCobrar = valorPix > 0 ? valorPix : Number(pedido.total || 0);
-  const txid = `MD${String(pedido.codigo || pedido.id).replace(/[^a-zA-Z0-9]/g, '').slice(0, 20)}`;
-  const copiaCola = gerarBrCodePix({
-    chavePix,
-    nomeRecebedor: emp?.configuracoes?.nomeRecebedorPix || emp?.nomeFantasia || 'MoveDelivery',
-    cidadeRecebedor: emp?.configuracoes?.cidadePix || emp?.cidade || 'Sao Paulo',
-    valor: valorCobrar,
-    txid,
-    descricao: `Pedido ${pedido.codigo}`,
-  });
-  return { txid, copiaCola, valor: valorCobrar };
-}
-
-function mapMovimentacaoFromDb(r: any): MovimentacaoEstoque {
-  return {
-    id: r.id,
-    empresaId: r.empresa_id || r.empresaId || 'emp1',
-    produtoId: r.produto_id || r.produtoId,
-    produtoNome: r.produto_nome || r.produtoNome || 'Produto',
-    tipoVasilhame: r.tipo_vasilhame || r.tipoVasilhame || 'NENHUM',
-    tipoMovimentacao: r.tipo_movimentacao || r.tipoMovimentacao || 'AJUSTE_MANUAL',
-    quantidadeCheio: Number(r.quantidade_cheio ?? r.quantidadeCheio ?? 0),
-    quantidadeVazio: Number(r.quantidade_vazio ?? r.quantidadeVazio ?? 0),
-    estoqueCheioAnterior: Number(r.estoque_cheio_anterior ?? r.estoqueCheioAnterior ?? r.estoque_anterior ?? 0),
-    estoqueCheioAtual: Number(r.estoque_cheio_atual ?? r.estoqueCheioAtual ?? r.estoque_atual ?? 0),
-    estoqueVazioAnterior: Number(r.estoque_vazio_anterior ?? r.estoqueVazioAnterior ?? 0),
-    estoqueVazioAtual: Number(r.estoque_vazio_atual ?? r.estoqueVazioAtual ?? 0),
-    pedidoId: r.pedido_id || r.pedidoId,
-    pedidoCodigo: r.pedido_codigo || r.pedidoCodigo,
-    entregadorId: r.entregador_id || r.entregadorId,
-    entregadorNome: r.entregador_nome || r.entregadorNome,
-    usuarioResponsavel: r.usuario_responsavel || r.usuarioResponsavel || 'Sistema',
-    motivo: r.motivo,
-    timestamp: r.timestamp || r.criado_em || new Date().toISOString(),
-  };
-}
+let initialSyncPromise: Promise<void> | null = null;
 
 async function syncFromSupabase() {
   const supabase = getSupabase();
   if (!supabase) return { success: false, error: 'Supabase não configurado ou chaves ausentes' };
   try {
     console.log('[Supabase] Sincronizando dados do schema delivery com isolamento multi-tenant...');
-    const tables = [
+    const tables: Array<{
+      name: string;
+      ref: any[];
+      mapper?: (r: any) => any;
+      select?: string;
+      orderCol?: string;
+      ascending?: boolean;
+      limit?: number;
+      reverseAfter?: boolean;
+    }> = [
       { name: 'empresas', ref: empresas, mapper: mapEmpresaFromDb },
       { name: 'bairros_taxas', ref: bairros, mapper: mapBairroFromDb },
       { name: 'produtos', ref: produtos, mapper: mapProdutoFromDb },
       { name: 'clientes', ref: clientes, mapper: mapClienteFromDb },
       { name: 'entregadores', ref: entregadores, mapper: mapEntregadorFromDb },
-      { name: 'pedidos', ref: pedidos, mapper: mapPedidoFromDb },
+      {
+        name: 'pedidos',
+        ref: pedidos,
+        mapper: mapPedidoFromDb,
+        select: '*, itens_pedido(*)',
+        orderCol: 'criado_em',
+        ascending: false,
+      },
       { name: 'usuarios', ref: usuarios, mapper: mapUsuarioFromDb },
+      { name: 'roles', ref: roles, mapper: mapRoleFromDb },
+      { name: 'user_role_assignments', ref: userRoleAssignments, mapper: mapAssignmentFromDb },
       { name: 'veiculos', ref: veiculos, mapper: mapVeiculoFromDb },
       { name: 'colaboradores', ref: colaboradores, mapper: mapColaboradorFromDb },
       { name: 'turnos_entregador', ref: turnos, mapper: mapTurnoFromDb },
       { name: 'fechamentos_caixa', ref: fechamentos, mapper: mapFechamentoFromDb },
-      { name: 'caixas_balcao', ref: caixasBalcao, mapper: mapCaixaBalcaoFromDb },
-      { name: 'movimentacoes_estoque', ref: movimentacoesEstoque, mapper: mapMovimentacaoFromDb },
+      {
+        name: 'movimentacoes_estoque',
+        ref: movimentacoesEstoque,
+        mapper: mapMovimentacaoEstoqueFromDb,
+        orderCol: 'timestamp',
+        ascending: false,
+        limit: 500,
+      },
       { name: 'produtos_estruturas', ref: produtosEstruturas, mapper: mapProdutoEstruturaFromDb },
       { name: 'ordens_producao', ref: ordensProducao, mapper: mapOrdemProducaoFromDb },
-      { name: 'ordens_producao_insumos', ref: ordensProducaoInsumos, mapper: mapOrdemProducaoInsumoFromDb }
+      { name: 'ordens_producao_insumos', ref: ordensProducaoInsumos, mapper: mapOrdemProducaoInsumoFromDb },
+      { name: 'push_subscriptions', ref: pushSubscriptions, mapper: mapPushSubscriptionFromDb },
+      {
+        name: 'notificacoes_push',
+        ref: pushNotificationsLog,
+        mapper: mapNotificacaoPushFromDb,
+        orderCol: 'timestamp',
+        ascending: false,
+        limit: 200,
+      },
+      {
+        name: 'solicitacoes_upgrade',
+        ref: solicitacoesUpgrade,
+        mapper: mapSolicitacaoUpgradeFromDb,
+        orderCol: 'criado_em',
+        ascending: false,
+        limit: 200,
+      },
+      {
+        name: 'billing_eventos',
+        ref: billingEventos,
+        mapper: mapBillingEventoFromDb,
+        orderCol: 'criado_em',
+        ascending: false,
+        limit: 300,
+      },
+      {
+        name: 'recebimentos_fiado',
+        ref: recebimentosFiado,
+        mapper: mapRecebimentoFiadoFromDb,
+        orderCol: 'criado_em',
+        ascending: false,
+        limit: 500,
+      },
+      { name: 'sync_queue_audit', ref: syncAuditLog, mapper: mapSyncQueueAuditFromDb, limit: 1000 },
+      {
+        name: 'historico_localizacoes',
+        ref: historicoLocalizacoes,
+        mapper: mapHistoricoLocalizacaoFromDb,
+        orderCol: 'timestamp',
+        ascending: false,
+        limit: 500,
+        reverseAfter: true,
+      },
+      { name: 'caixas_balcao', ref: caixasBalcao, mapper: mapCaixaBalcaoFromDb, orderCol: 'aberto_em', ascending: false },
+      { name: 'compras_estoque', ref: comprasEstoque, mapper: mapCompraEstoqueFromDb, orderCol: 'criado_em', ascending: false },
+      { name: 'contas_pagar', ref: contasPagar, mapper: mapContaPagarFromDb, orderCol: 'data_vencimento', ascending: true },
+      { name: 'cupons_desconto', ref: cuponsDesconto, mapper: mapCupomDescontoFromDb },
+      { name: 'comodatos_vasilhames', ref: comodatosVasilhames, mapper: mapComodatoVasilhameFromDb },
+      { name: 'frota_abastecimentos', ref: frotaAbastecimentos, mapper: mapFrotaAbastecimentoFromDb, orderCol: 'data_abastecimento', ascending: false },
+      { name: 'frota_manutencoes', ref: frotaManutencoes, mapper: mapFrotaManutencaoFromDb, orderCol: 'data_manutencao', ascending: false },
+      { name: 'faturas_saas', ref: faturasSaas, mapper: mapFaturaSaasFromDb, orderCol: 'vencimento', ascending: false },
+      { name: 'pedidos_eventos', ref: pedidosEventos, mapper: mapPedidoEventoFromDb, orderCol: 'criado_em', ascending: true, limit: 2000 },
+      { name: 'audit_logs', ref: auditLogs, mapper: mapAuditLogFromDb, orderCol: 'criado_em', ascending: false, limit: 1000 },
     ];
     const details: Record<string, any> = {};
     let hasError = false;
@@ -2271,31 +2880,66 @@ async function syncFromSupabase() {
     const summary: string[] = [];
     for (const t of tables) {
       try {
-        const { data, error } = await supabase.from(t.name).select('*');
+        let query = supabase.from(t.name).select(t.select || '*');
+        if (t.orderCol) {
+          query = query.order(t.orderCol, { ascending: t.ascending ?? true });
+        }
+        if (t.limit) {
+          query = query.limit(t.limit);
+        }
+        const { data, error } = await query;
         if (error) {
           details[t.name] = { status: 'erro', message: error.message, code: error.code };
           if (['bairros_taxas', 'produtos', 'clientes', 'pedidos'].includes(t.name)) {
             hasError = true;
             errorMessage = error.message;
           }
-        } else if (data) {
+        } else if (Array.isArray(data)) {
           details[t.name] = { status: 'ok', count: data.length };
+          let mapped = t.mapper ? data.map(t.mapper) : data;
+          if (t.reverseAfter) mapped = mapped.reverse();
+          if (t.name === 'usuarios') {
+            const superAdminsPreservados = usuarios.filter((u) => u.perfil === 'SUPER_ADMIN');
+            const mappedIds = new Set(mapped.map((m: any) => m.id));
+            const mappedEmails = new Set(
+              mapped.map((m: any) => String(m.email || '').toLowerCase()).filter(Boolean)
+            );
+            for (const sa of superAdminsPreservados) {
+              const saEmail = String(sa.email || '').toLowerCase();
+              if (!mappedIds.has(sa.id) && (!saEmail || !mappedEmails.has(saEmail))) {
+                mapped.push(sa);
+              }
+            }
+          }
+          t.ref.splice(0, t.ref.length, ...mapped);
           if (data.length > 0) {
-            const mapped = t.mapper ? data.map(t.mapper) : data;
-            t.ref.splice(0, t.ref.length, ...mapped);
             summary.push(`${data.length} ${t.name}`);
+          }
 
-            if (t.name === 'pedidos') {
-              for (const p of mapped) {
-                const match = String(p.codigo || p.numero_pedido || '').match(/\d+/);
-                if (match) {
-                  const num = parseInt(match[0], 10);
-                  if (num >= orderCounter && num < 1000000) {
-                    orderCounter = num + 1;
-                  }
+          if (t.name === 'pedidos') {
+            for (const p of mapped) {
+              const match = String(p.codigo || p.numero_pedido || '').match(/\d+/);
+              if (match) {
+                const num = parseInt(match[0], 10);
+                if (num >= orderCounter && num < 1000000) {
+                  orderCounter = num + 1;
                 }
               }
             }
+          }
+          if (t.name === 'ordens_producao') {
+            for (const op of mapped) {
+              const match = String(op.numeroOp || op.numero_op || '').match(/\d+/);
+              if (match) {
+                const num = parseInt(match[0], 10);
+                if (num >= opCounter && num < 1000000) {
+                  opCounter = num + 1;
+                }
+              }
+            }
+          }
+          if (t.name === 'solicitacoes_upgrade' || t.name === 'billing_eventos') {
+            comercializacaoCarregada = true;
           }
         }
       } catch (errInner: any) {
@@ -2308,7 +2952,7 @@ async function syncFromSupabase() {
       mensagem: summary.length > 0 ? `Sincronizados com sucesso: ${summary.join(', ')}.` : 'Dados sincronizados do Supabase.',
       error: hasError ? errorMessage : undefined,
       details,
-      timestamp: new Date().toISOString()
+      timestamp: new Date().toISOString(),
     };
   } catch (err: any) {
     console.error('[Supabase] Erro na sincronizacao:', err);
@@ -2316,8 +2960,22 @@ async function syncFromSupabase() {
   }
 }
 
-let supabaseServiceRoleWarningShown = false;
-let supabaseKeyRoleStatus: 'service_role' | 'anon' | 'missing' | 'unknown' = 'unknown';
+async function ensureInitialSync(): Promise<void> {
+  if (!getSupabase()) return;
+  if (!initialSyncPromise) {
+    initialSyncPromise = syncFromSupabase()
+      .then((res) => {
+        if (!res.success) {
+          console.warn('[ensureInitialSync] Sync inicial completou com alertas:', res.error);
+        }
+      })
+      .catch((err) => {
+        console.warn('[ensureInitialSync] Falha no sync inicial:', err?.message || err);
+        initialSyncPromise = null;
+      });
+  }
+  await initialSyncPromise;
+}
 
 function detectSupabaseKeyRole(key?: string): 'service_role' | 'anon' | 'missing' | 'unknown' {
   if (!key) return 'missing';
@@ -2351,7 +3009,7 @@ function getSupabase() {
     }
     supabaseClient = createClient(url, key, {
       db: { schema: 'delivery' },
-      auth: { persistSession: false, autoRefreshToken: false },
+      auth: { persistSession: false, autoRefreshToken: false, detectSessionInUrl: false },
     });
   }
   return supabaseClient;
@@ -2364,7 +3022,7 @@ function getSupabaseAuthClient() {
   if (!url || !anonOrFallbackKey) return null;
   return createClient(url, anonOrFallbackKey, {
     db: { schema: 'delivery' },
-    auth: { persistSession: false, autoRefreshToken: false },
+    auth: { persistSession: false, autoRefreshToken: false, detectSessionInUrl: false },
   });
 }
 
@@ -2443,8 +3101,19 @@ async function getFreshUsuarios(): Promise<Usuario[]> {
   if (sb) {
     try {
       const { data, error } = await sb.from('usuarios').select('*');
-      if (!error && data && data.length > 0) {
+      if (!error && Array.isArray(data)) {
         const mapped = data.map(mapUsuarioFromDb);
+        const superAdminsPreservados = usuarios.filter((u) => u.perfil === 'SUPER_ADMIN');
+        const mappedIds = new Set(mapped.map((m) => m.id));
+        const mappedEmails = new Set(
+          mapped.map((m) => String(m.email || '').toLowerCase()).filter(Boolean)
+        );
+        for (const sa of superAdminsPreservados) {
+          const saEmail = String(sa.email || '').toLowerCase();
+          if (!mappedIds.has(sa.id) && (!saEmail || !mappedEmails.has(saEmail))) {
+            mapped.push(sa);
+          }
+        }
         usuarios.splice(0, usuarios.length, ...mapped);
       }
     } catch (e) {}
@@ -2485,7 +3154,9 @@ async function getFreshRoles(): Promise<Role[]> {
   if (sb) {
     try {
       const { data, error } = await sb.from('roles').select('*');
-      if (!error && data && data.length > 0) {
+      if (error) {
+        console.warn('[Supabase] roles:', error.message);
+      } else if (Array.isArray(data) && (data.length > 0 || roles.length === 0)) {
         const mapped = data.map(mapRoleFromDb);
         roles.splice(0, roles.length, ...mapped);
       }
@@ -2502,7 +3173,9 @@ async function getFreshUserRoleAssignments(): Promise<UserRoleAssignment[]> {
   if (sb) {
     try {
       const { data, error } = await sb.from('user_role_assignments').select('*');
-      if (!error && data && data.length > 0) {
+      if (error) {
+        console.warn('[Supabase] user_role_assignments:', error.message);
+      } else if (Array.isArray(data) && (data.length > 0 || userRoleAssignments.length === 0)) {
         const mapped = data.map(mapAssignmentFromDb);
         userRoleAssignments.splice(0, userRoleAssignments.length, ...mapped);
       }
@@ -2584,19 +3257,29 @@ function getUserActiveRoles(userId: string, empresaId?: string): Role[] {
 }
 
 function resolveEffectivePermissions(user?: Usuario | null): PermissoesUsuario {
+  const emp = user?.empresaId ? empresas.find((e) => e.id === user.empresaId) : undefined;
+  const customPerfil =
+    user && user.perfil !== 'SUPER_ADMIN' ? emp?.permissoesCustomPerfil?.[user.perfil] || {} : {};
   const base: PermissoesUsuario = {
     emitirPedidos: false,
     despacharPedidos: false,
     cancelarPedidos: false,
     editarPedidos: false,
     devolverPedidos: false,
+    operarCaixaBalcao: false,
     realizarAcertoCaixa: false,
+    gerenciarJornadas: false,
+    gerenciarContasPagar: false,
+    gerenciarContasReceber: false,
+    verDreFinanceiro: false,
     ajustarEstoque: false,
     verDashboardGerencial: false,
     acessarCadastros: false,
     gerenciarUsuarios: false,
+    configurarRegrasNegocio: false,
     importarErp: false,
     ...(user?.permissoes || {}),
+    ...customPerfil,
   };
 
   if (!user) return base;
@@ -2664,93 +3347,6 @@ async function getFreshTurnos(): Promise<TurnoEntregador[]> {
   return turnos;
 }
 
-async function getFreshMovimentacoesEstoque(): Promise<MovimentacaoEstoque[]> {
-  const sb = getSupabase();
-  if (sb) {
-    try {
-      const { data, error } = await sb.from('movimentacoes_estoque').select('*').order('timestamp', { ascending: false }).limit(500);
-      if (!error && Array.isArray(data)) {
-        const mapped = data.map(mapMovimentacaoFromDb);
-        movimentacoesEstoque.splice(0, movimentacoesEstoque.length, ...mapped);
-      }
-    } catch (e) {}
-  }
-  return movimentacoesEstoque;
-}
-
-async function getFreshFechamentos(): Promise<FechamentoCaixaEntregador[]> {
-  const sb = getSupabase();
-  if (sb) {
-    try {
-      const { data, error } = await sb.from('fechamentos_caixa').select('*').order('criado_em', { ascending: false }).limit(500);
-      if (!error && Array.isArray(data)) {
-        const mapped = data.map(mapFechamentoFromDb);
-        fechamentos.splice(0, fechamentos.length, ...mapped);
-      }
-    } catch (e) {}
-  }
-  return fechamentos;
-}
-
-async function getFreshOrdensProducao(): Promise<OrdemProducao[]> {
-  const sb = getSupabase();
-  if (sb) {
-    try {
-      const [opsRes, insRes] = await Promise.all([
-        sb.from('ordens_producao').select('*').order('criado_em', { ascending: false }),
-        sb.from('ordens_producao_insumos').select('*'),
-      ]);
-      if (!opsRes.error && Array.isArray(opsRes.data)) {
-        const mappedOps = opsRes.data.map(mapOrdemProducaoFromDb);
-        ordensProducao.splice(0, ordensProducao.length, ...mappedOps);
-      }
-      if (!insRes.error && Array.isArray(insRes.data)) {
-        const mappedIns = insRes.data.map(mapOrdemProducaoInsumoFromDb);
-        ordensProducaoInsumos.splice(0, ordensProducaoInsumos.length, ...mappedIns);
-      }
-    } catch (e) {}
-  }
-  return ordensProducao;
-}
-
-async function getFreshProdutosEstruturas(): Promise<ItemEstruturaProduto[]> {
-  const sb = getSupabase();
-  if (sb) {
-    try {
-      const { data, error } = await sb.from('produtos_estruturas').select('*');
-      if (!error && Array.isArray(data)) {
-        const mapped = data.map(mapProdutoEstruturaFromDb);
-        produtosEstruturas.splice(0, produtosEstruturas.length, ...mapped);
-      }
-    } catch (e) {}
-  }
-  return produtosEstruturas;
-}
-
-let hydrationPromise: Promise<any> | null = null;
-let hydratedOnce = false;
-let lastHydratedAt = 0;
-
-async function ensureHydratedFromSupabase() {
-  const sb = getSupabase();
-  if (!sb) return;
-  const now = Date.now();
-  const isStaleVercel = Boolean(process.env.VERCEL) && now - lastHydratedAt > 15000;
-  if (hydratedOnce && !isStaleVercel) return;
-  if (!hydrationPromise) {
-    hydrationPromise = syncFromSupabase()
-      .then((r) => {
-        hydratedOnce = true;
-        lastHydratedAt = Date.now();
-        return r;
-      })
-      .finally(() => {
-        hydrationPromise = null;
-      });
-  }
-  await hydrationPromise;
-}
-
 async function getFreshPedidos(): Promise<Pedido[]> {
   const sb = getSupabase();
   if (sb) {
@@ -2758,11 +3354,9 @@ async function getFreshPedidos(): Promise<Pedido[]> {
       const { data, error } = await sb.from('pedidos').select('*, itens_pedido(*)').order('criado_em', { ascending: false });
       if (!error && Array.isArray(data)) {
         const mapped = data.map(mapPedidoFromDb);
-        // Preserva pedidos criados localmente que ainda não foram gravados no Supabase
         const idsDb = new Set(mapped.map((p) => p.id));
-        const pedidosLocaisNaoNoDb = pedidos.filter((p) => !idsDb.has(p.id));
-        
-        // Para pedidos em ambos, preserva o estado local se tiver status mais avançado ou versão maior
+        const pedidosLocaisNaoNoDb = pedidos.filter((p) => !idsDb.has(p.id) && p.sincronizado === false);
+
         const merged = mapped.map((dbPed) => {
           const localPed = pedidos.find((lp) => lp.id === dbPed.id);
           if (localPed) {
@@ -2904,25 +3498,28 @@ async function dispararNotificacaoPush(
         id: notificacao.id,
         empresa_id: empresaNotif,
         entregador_id: notificacao.entregadorId,
-        pedido_id: notificacao.pedidoId,
-        pedido_codigo: notificacao.pedidoCodigo,
+        pedido_id: notificacao.pedidoId || null,
+        pedido_codigo: notificacao.pedidoCodigo || null,
         titulo: notificacao.titulo,
         corpo: notificacao.corpo,
         tipo: notificacao.tipo,
         prioridade: notificacao.prioridade,
         canal: notificacao.canal,
-        valor_total: notificacao.valorTotal,
-        bairro_nome: notificacao.bairroNome,
-        endereco: notificacao.endereco,
-        itens_resumo: notificacao.itensResumo,
+        valor_total: notificacao.valorTotal ?? null,
+        bairro_nome: notificacao.bairroNome || null,
+        endereco: notificacao.endereco || null,
+        itens_resumo: notificacao.itensResumo || null,
         lida: notificacao.lida,
-        payload_json: notificacao.acoes,
+        payload_json: notificacao.acoes || null,
         timestamp: notificacao.timestamp,
       };
-      Promise.resolve(supabase.from('notificacoes_push').insert([notifDb])).catch(() => {});
+      const { error: notifErr } = await supabase.from('notificacoes_push').insert([notifDb]);
+      if (notifErr) {
+        console.warn('[Supabase Push Log] Erro:', notifErr.message);
+      }
     }
-  } catch (e) {
-    // Modo fallback
+  } catch (e: any) {
+    console.warn('[Supabase Push Log] Exceção:', e?.message || e);
   }
 
   // 2. Disparo Web Push Real (W3C Push via VAPID para os navegadores do entregador)
@@ -2983,8 +3580,6 @@ async function dispararNotificacaoPush(
 
 }
 
-let orderCounter = 1045;
-
 async function gerarProximoCodigoPedido(empresaId?: string): Promise<string> {
   const sb = getSupabase();
   let maiorNumero = 1044;
@@ -3038,11 +3633,209 @@ async function gerarProximoCodigoPedido(empresaId?: string): Promise<string> {
   return `#${proximoNumero}`;
 }
 
+async function gerarProximoNumeroOp(empresaId?: string): Promise<string> {
+  const sb = getSupabase();
+  let maiorNumero = 2000;
+
+  for (const op of ordensProducao) {
+    if (!empresaId || (op.empresaId || 'emp1') === empresaId) {
+      const match = String(op.numeroOp || '').match(/\d+/);
+      if (match) {
+        const num = parseInt(match[0], 10);
+        if (num > maiorNumero && num < 1000000) {
+          maiorNumero = num;
+        }
+      }
+    }
+  }
+
+  if (sb) {
+    try {
+      let query = sb
+        .from('ordens_producao')
+        .select('numero_op')
+        .order('criado_em', { ascending: false })
+        .limit(30);
+      if (empresaId) {
+        query = query.eq('empresa_id', empresaId);
+      }
+      const { data, error } = await query;
+      if (!error && data) {
+        for (const row of data) {
+          const match = String(row.numero_op || '').match(/\d+/);
+          if (match) {
+            const num = parseInt(match[0], 10);
+            if (num > maiorNumero && num < 1000000) {
+              maiorNumero = num;
+            }
+          }
+        }
+      }
+    } catch (err: any) {
+      console.warn('[Gerador OP] Erro ao consultar último número no Supabase:', err?.message || err);
+    }
+  }
+
+  const proximoNumero = Math.max(opCounter + 1, maiorNumero + 1);
+  opCounter = proximoNumero;
+  return `#OP-${proximoNumero}`;
+}
+
+async function gerarOpsAutomaticasParaPedido(params: {
+  pedido: Pedido;
+  empId: string;
+  origemLabel?: string;
+  estoqueAntesPorProduto?: Map<string, number>;
+  persistirSupabase?: boolean;
+}): Promise<OrdemProducao[]> {
+  const { pedido, empId, origemLabel = 'PDV', estoqueAntesPorProduto, persistirSupabase = true } = params;
+  const emp = empresas.find((e) => e.id === empId);
+  const regras = regrasOperacaoDaEmpresa(emp);
+  if (!regras.gerarOpAutomaticaSemEstoque) return [];
+
+  const opsCriadas: OrdemProducao[] = [];
+  const agoraIso = new Date().toISOString();
+  const pedidosTenant =
+    regras.modoQtdOpAutomatica === 'CONSUMO_MEDIO'
+      ? pedidos.filter((p) => belongsToTenant(p.empresaId, empId))
+      : [];
+
+  for (const it of pedido.itens || []) {
+    const prodOp = produtos.find((p) => p.id === it.produtoId && belongsToTenant(p.empresaId, empId));
+    if (!prodOp || !prodOp.geraOpAutomatica) continue;
+    const receitas = produtosEstruturas.filter(
+      (e) => e.produtoPaiId === prodOp.id && belongsToTenant(e.empresaId, empId)
+    );
+    if (receitas.length === 0) continue;
+
+    const estoqueAntes =
+      estoqueAntesPorProduto?.get(prodOp.id) ?? Number(prodOp.estoqueCheio ?? prodOp.estoqueAtual ?? 0);
+    const consumoMedio =
+      regras.modoQtdOpAutomatica === 'CONSUMO_MEDIO'
+        ? calcularConsumoMedioDiarioProduto(pedidosTenant, prodOp.id, regras.diasHistoricoConsumoOp)
+        : 0;
+
+    const loteMinimoEfetivo =
+      prodOp.loteMinimoProducao && prodOp.loteMinimoProducao > 0
+        ? prodOp.loteMinimoProducao
+        : regras.loteMinimoOpAutomatica;
+
+    const qtdPlan = calcularQtdOpAutomatica({
+      modo: regras.modoQtdOpAutomatica,
+      quantidadeVendida: Number(it.quantidade) || 1,
+      estoqueAntesVenda: estoqueAntes,
+      loteMinimo: loteMinimoEfetivo,
+      consumoMedioDiario: consumoMedio,
+      diasCobertura: regras.diasCoberturaConsumoOp,
+    });
+    if (qtdPlan <= 0) continue;
+
+    const opId = `op_${Date.now()}_${Math.random().toString(36).substring(2, 6)}`;
+    const numeroOp = await gerarProximoNumeroOp(empId);
+    const rolePadrao = prodOp.roleIdProducaoPadrao
+      ? roles.find((r) => r.id === prodOp.roleIdProducaoPadrao && r.empresaId === empId)
+      : undefined;
+    const holderPadrao = rolePadrao ? getRoleHolderAtDate(rolePadrao.id, new Date(), empId) : null;
+    const obsAuto = [
+      `Gerada automaticamente pelo pedido ${pedido.codigo} (${regras.modoQtdOpAutomatica})`,
+      prodOp.instrucoesProducao ? `Preparo: ${prodOp.instrucoesProducao}` : '',
+    ]
+      .filter(Boolean)
+      .join(' | ');
+    const novaOp: OrdemProducao = {
+      id: opId,
+      empresaId: empId,
+      numeroOp,
+      pedidoId: pedido.id,
+      clienteId: pedido.clienteId,
+      clienteNome: pedido.cliente?.nome,
+      produtoId: prodOp.id,
+      produtoNome: prodOp.nome,
+      quantidadePlanejada: qtdPlan,
+      quantidadeProduzida: 0,
+      unidadeMedida: prodOp.unidadeMedida || 'UN',
+      dataPrevisaoEntrega: pedido.dataHoraEntregaAgendada || undefined,
+      status: 'PLANEJADA',
+      tipoOrigem: 'SOB_ENCOMENDA',
+      roleId: rolePadrao?.id,
+      roleName: rolePadrao?.name,
+      responsibleUserId: holderPadrao?.userId,
+      responsibleUserName: holderPadrao?.userName || (rolePadrao ? 'Cargo vago' : `Produção Automática (${origemLabel})`),
+      responsibleAssignmentType: holderPadrao?.assignmentType,
+      responsavelId: holderPadrao?.userId,
+      responsavelNome: rolePadrao
+        ? `${rolePadrao.name}${holderPadrao ? ` (${holderPadrao.userName})` : ''}`
+        : `Produção Automática (${origemLabel})`,
+      createdByUserId: pedido.emitidoPorId,
+      observacoes: obsAuto,
+      criadoEm: agoraIso,
+    };
+    const insumosOp: InsumoOrdemProducao[] = receitas.map((r, rIdx) => {
+      const insProd = produtos.find((p) => p.id === r.insumoId && belongsToTenant(p.empresaId, empId));
+      return {
+        id: `op_ins_${opId}_${rIdx}`,
+        empresaId: empId,
+        ordemProducaoId: opId,
+        insumoId: r.insumoId,
+        insumoNome: insProd ? insProd.nome : 'Ingrediente',
+        quantidadeNecessaria: Number((r.quantidadeNecessaria * qtdPlan).toFixed(4)),
+        quantidadeUtilizada: 0,
+        unidadeMedida: r.unidadeMedida,
+        baixado: false,
+      };
+    });
+    ordensProducao.unshift(novaOp);
+    ordensProducaoInsumos.push(...insumosOp);
+    opsCriadas.push(novaOp);
+
+    if (persistirSupabase) {
+      try {
+        const supabase = getSupabase();
+        if (supabase) {
+          await supabase.from('ordens_producao').insert([{
+            id: novaOp.id,
+            empresa_id: novaOp.empresaId,
+            numero_op: novaOp.numeroOp,
+            pedido_id: novaOp.pedidoId || null,
+            cliente_id: novaOp.clienteId || null,
+            cliente_nome: novaOp.clienteNome || null,
+            produto_id: novaOp.produtoId,
+            produto_nome: novaOp.produtoNome,
+            quantidade_planejada: novaOp.quantidadePlanejada,
+            quantidade_produzida: 0,
+            unidade_medida: novaOp.unidadeMedida,
+            data_previsao_entrega: novaOp.dataPrevisaoEntrega || null,
+            status: novaOp.status,
+            tipo_origem: novaOp.tipoOrigem,
+            responsavel_nome: novaOp.responsavelNome || null,
+            created_by_user_id: novaOp.createdByUserId || null,
+            observacoes: novaOp.observacoes || '',
+            criado_em: novaOp.criadoEm,
+          }]);
+          if (insumosOp.length > 0) {
+            await supabase.from('ordens_producao_insumos').insert(insumosOp.map((ins) => ({
+              id: ins.id,
+              empresa_id: novaOp.empresaId,
+              ordem_producao_id: ins.ordemProducaoId,
+              insumo_id: ins.insumoId,
+              insumo_nome: ins.insumoNome,
+              quantidade_necessaria: ins.quantidadeNecessaria,
+              quantidade_utilizada: 0,
+              unidade_medida: ins.unidadeMedida,
+              baixado: false,
+            })));
+          }
+        }
+      } catch (e: any) {
+        console.warn('[Supabase OP Auto Insert] Erro:', e?.message || e);
+      }
+    }
+  }
+  return opsCriadas;
+}
+
 const app = express();
 const PORT = Number(process.env.PORT) || 3000;
-
-// Suporte a proxy reverso (Vercel / Nginx) para express-rate-limit e req.protocol
-app.set('trust proxy', 1);
 
 // Hardening de Segurança Perimétrica: Helmet (Security Headers)
 app.use(
@@ -3058,6 +3851,10 @@ app.get('/favicon.ico', (req, res) => res.status(204).end());
 // Limite estendido de 20MB exclusivamente para rotas de OCR de documentos / imagens
 app.use('/api/ocr', express.json({ limit: '20mb' }));
 app.use('/api/ocr', express.urlencoded({ limit: '20mb', extended: true }));
+
+// Limite estendido de 10MB para upload de logotipo da empresa
+app.use('/api/superadmin/empresas/logo', express.json({ limit: '10mb' }));
+app.use('/api/superadmin/empresas/logo', express.urlencoded({ limit: '10mb', extended: true }));
 
 // Limite geral restritivo de 1MB para todas as demais rotas (proteção contra DoS e Payload Bombing)
 app.use(express.json({ limit: '1mb' }));
@@ -3092,27 +3889,35 @@ const apiLimiter = rateLimit({
 });
 app.use('/api', apiLimiter);
 
-// Hidratação automática em cold starts serverless (Vercel) e antes de autenticação/rotas
-app.use('/api', async (req, res, next) => {
-  if (req.path === '/health') return next();
+// Hidratação serverless / cold-start do Supabase antes de qualquer rota /api
+app.use('/api', async (req, _res, next) => {
+  const pathNorm = (req.path || '').replace(/\/+$/, '') || '/';
+  if (pathNorm === '/health' || pathNorm === '/modulos/catalogo') {
+    return next();
+  }
   try {
-    await ensureHydratedFromSupabase();
-  } catch {}
+    await ensureInitialSync();
+  } catch (err) {
+    // Fallback em memória caso Supabase esteja indisponível
+  }
   next();
 });
 
 // Middleware Global de Autenticação JWT e Isolamento Multi-Tenant
 app.use('/api', authMiddleware);
 
-// Gemini GenAI Client Setup
-const ai = new GoogleGenAI({
-  apiKey: process.env.GEMINI_API_KEY,
-  httpOptions: {
-    headers: {
-      'User-Agent': 'aistudio-build',
+function getGeminiClient(): GoogleGenAI | null {
+  const apiKey = (process.env.GEMINI_API_KEY || '').trim();
+  if (!apiKey) return null;
+  return new GoogleGenAI({
+    apiKey,
+    httpOptions: {
+      headers: {
+        'User-Agent': 'aistudio-build',
+      },
     },
-  },
-});
+  });
+}
 
 // --------------------------------------------------------------------------
 // API ROUTES
@@ -3121,6 +3926,12 @@ const ai = new GoogleGenAI({
 // OCR Document Parsing Endpoints (Gemini AI Vision)
 app.post('/api/ocr/veiculo', requireModule('frota_jornadas'), requirePermission('acessarCadastros'), async (req, res) => {
   try {
+    const aiClient = getGeminiClient();
+    if (!aiClient) {
+      return res.status(503).json({
+        error: 'Serviço OCR indisponível: variável GEMINI_API_KEY não configurada no servidor.',
+      });
+    }
     const { imageBase64, mimeType } = req.body;
     if (!imageBase64) {
       return res.status(400).json({ error: 'Nenhum documento/imagem fornecido' });
@@ -3156,8 +3967,8 @@ Retorne um objeto JSON com os seguintes campos:
 
 Se algum campo não for identificado com clareza no documento, retorne null para ele.`;
 
-    const response = await ai.models.generateContent({
-      model: 'gemini-3.8-flash',
+    const response = await aiClient.models.generateContent({
+      model: 'gemini-2.5-flash',
       contents: { parts: [imagePart, { text: prompt }] },
       config: {
         responseMimeType: 'application/json',
@@ -3195,6 +4006,12 @@ Se algum campo não for identificado com clareza no documento, retorne null para
 
 app.post('/api/ocr/colaborador', requireModule('frota_jornadas'), requirePermission('acessarCadastros'), async (req, res) => {
   try {
+    const aiClient = getGeminiClient();
+    if (!aiClient) {
+      return res.status(503).json({
+        error: 'Serviço OCR indisponível: variável GEMINI_API_KEY não configurada no servidor.',
+      });
+    }
     const { imageBase64, mimeType } = req.body;
     if (!imageBase64) {
       return res.status(400).json({ error: 'Nenhum documento/imagem fornecido' });
@@ -3231,8 +4048,8 @@ Retorne um objeto JSON com os seguintes campos:
 
 Se algum campo não for identificado no documento, retorne null para ele.`;
 
-    const response = await ai.models.generateContent({
-      model: 'gemini-3.8-flash',
+    const response = await aiClient.models.generateContent({
+      model: 'gemini-2.5-flash',
       contents: { parts: [imagePart, { text: prompt }] },
       config: {
         responseMimeType: 'application/json',
@@ -3509,7 +4326,7 @@ Se algum campo não for identificado no documento, retorne null para ele.`;
     const { modulosDesejados, planoDesejado, observacao, contatoWhatsApp } = req.body || {};
     const contratados = obterModulosContratadosPermanentes(emp);
     const listaBase: string[] = Array.isArray(modulosDesejados) && modulosDesejados.length > 0
-      ? [...contratados, ...modulosDesejados]
+      ? modulosDesejados
       : planoDesejado && PLANOS_PRESETS[planoDesejado as PlanoEmpresa]
       ? PLANOS_PRESETS[planoDesejado as PlanoEmpresa].modulos
       : contratados;
@@ -3821,6 +4638,17 @@ Se algum campo não for identificado no documento, retorne null para ele.`;
     });
   });
 
+  const sanitizarEmpresaParaNaoAdmin = (emp: any) => {
+    if (!emp) return emp;
+    const {
+      webhookWhatsappToken,
+      gatewayCustomerId,
+      permissoesCustomPerfil,
+      ...rest
+    } = emp;
+    return rest;
+  };
+
   // 1.1 Multi-Tenant Empresas (Super Admin)
   app.get('/api/empresas', async (req: any, res) => {
     const emps = await getFreshEmpresas();
@@ -3828,7 +4656,9 @@ Se algum campo não for identificado no documento, retorne null para ele.`;
       return res.json(emps);
     }
     const ownEmpId = req.empresaId;
-    res.json(ownEmpId ? emps.filter((e) => e.id === ownEmpId) : []);
+    const filtered = ownEmpId ? emps.filter((e) => e.id === ownEmpId) : [];
+    const isAdmin = req.user?.perfil === 'ADMIN';
+    res.json(isAdmin ? filtered : filtered.map(sanitizarEmpresaParaNaoAdmin));
   });
 
   app.get('/api/empresas/:id', async (req: any, res) => {
@@ -3839,7 +4669,8 @@ Se algum campo não for identificado no documento, retorne null para ele.`;
     const emps = await getFreshEmpresas();
     const emp = emps.find((e) => e.id === id);
     if (!emp) return res.status(404).json({ error: 'Empresa não encontrada' });
-    res.json(emp);
+    const isAdmin = req.isSuperAdmin || req.user?.perfil === 'ADMIN';
+    res.json(isAdmin ? emp : sanitizarEmpresaParaNaoAdmin(emp));
   });
 
   app.post('/api/empresas', async (req: any, res) => {
@@ -3905,6 +4736,14 @@ Se algum campo não for identificado no documento, retorne null para ele.`;
       ultimoAcesso: new Date().toISOString(),
       modulosAtivos: modulosResolvidos,
       configuracoes: dados.configuracoes || {},
+      slug: dados.slug ? String(dados.slug).trim().toLowerCase().replace(/[^a-z0-9-]/g, '-') : undefined,
+      chavePix: dados.chavePix ? String(dados.chavePix).trim() : undefined,
+      nomeRecebedorPix: dados.nomeRecebedorPix ? String(dados.nomeRecebedorPix).trim() : undefined,
+      cidadePix: dados.cidadePix ? String(dados.cidadePix).trim() : undefined,
+      webhookWhatsappUrl: dados.webhookWhatsappUrl ? String(dados.webhookWhatsappUrl).trim() : undefined,
+      webhookWhatsappToken: dados.webhookWhatsappToken ? String(dados.webhookWhatsappToken).trim() : undefined,
+      assinaturaStatus: dados.assinaturaStatus || (dados.status === 'TRIAL' ? 'TRIAL' : 'ATIVA'),
+      proximoVencimento: dados.proximoVencimento || undefined,
     };
 
     empresas.push(novaEmpresa);
@@ -4037,6 +4876,14 @@ Se algum campo não for identificado no documento, retorne null para ele.`;
           observacoes: novaEmpresa.observacoes,
           modulos_ativos: novaEmpresa.modulosAtivos,
           configuracoes: novaEmpresa.configuracoes,
+          slug: novaEmpresa.slug || null,
+          chave_pix: novaEmpresa.chavePix || null,
+          nome_recebedor_pix: novaEmpresa.nomeRecebedorPix || null,
+          cidade_pix: novaEmpresa.cidadePix || null,
+          webhook_whatsapp_url: novaEmpresa.webhookWhatsappUrl || null,
+          webhook_whatsapp_token: novaEmpresa.webhookWhatsappToken || null,
+          assinatura_status: novaEmpresa.assinaturaStatus || null,
+          proximo_vencimento: novaEmpresa.proximoVencimento || null,
         };
         const { error: errInsertEmp } = await supabase.from('empresas').insert([empInsertPayload]);
         if (errInsertEmp) {
@@ -4151,6 +4998,12 @@ Se algum campo não for identificado no documento, retorne null para ele.`;
     if (dados.numero !== undefined) emp.numero = dados.numero;
     if (dados.bairro !== undefined) emp.bairro = dados.bairro;
     if (dados.complemento !== undefined) emp.complemento = dados.complemento;
+    if (dados.slug !== undefined) emp.slug = String(dados.slug || '').trim().toLowerCase().replace(/[^a-z0-9-]/g, '-');
+    if (dados.chavePix !== undefined) emp.chavePix = dados.chavePix;
+    if (dados.nomeRecebedorPix !== undefined) emp.nomeRecebedorPix = dados.nomeRecebedorPix;
+    if (dados.cidadePix !== undefined) emp.cidadePix = dados.cidadePix;
+    if (dados.webhookWhatsappUrl !== undefined) emp.webhookWhatsappUrl = dados.webhookWhatsappUrl;
+    if (dados.webhookWhatsappToken !== undefined) emp.webhookWhatsappToken = dados.webhookWhatsappToken;
     if (req.isSuperAdmin) {
       if (dados.plano !== undefined) emp.plano = dados.plano;
       if (dados.status !== undefined) emp.status = dados.status;
@@ -4158,6 +5011,8 @@ Se algum campo não for identificado no documento, retorne null para ele.`;
       if (dados.limitePedidosMes !== undefined) emp.limitePedidosMes = Number(dados.limitePedidosMes);
       if (dados.valorMensalidade !== undefined) emp.valorMensalidade = Number(dados.valorMensalidade);
       if (dados.observacoes !== undefined) emp.observacoes = dados.observacoes;
+      if (dados.assinaturaStatus !== undefined) emp.assinaturaStatus = dados.assinaturaStatus;
+      if (dados.proximoVencimento !== undefined) emp.proximoVencimento = dados.proximoVencimento || undefined;
       if (Array.isArray(dados.modulosAtivos)) {
         emp.modulosAtivos = normalizarModulosComDependencias(dados.modulosAtivos);
       }
@@ -4184,11 +5039,29 @@ Se algum campo não for identificado no documento, retorne null para ele.`;
             ...(cfg.bloquearDespachoAcimaCapacidade !== undefined
               ? { bloquearDespachoAcimaCapacidade: Boolean(cfg.bloquearDespachoAcimaCapacidade) }
               : {}),
-            ...(cfg.chavePix !== undefined ? { chavePix: String(cfg.chavePix || '').trim() } : {}),
-            ...(cfg.nomeRecebedorPix !== undefined ? { nomeRecebedorPix: String(cfg.nomeRecebedorPix || '').trim() } : {}),
-            ...(cfg.cidadePix !== undefined ? { cidadePix: String(cfg.cidadePix || '').trim() } : {}),
+            ...(cfg.bloquearVendaSemEstoque !== undefined
+              ? { bloquearVendaSemEstoque: Boolean(cfg.bloquearVendaSemEstoque) }
+              : {}),
+            ...(cfg.exibirProdutosSemEstoque !== undefined
+              ? { exibirProdutosSemEstoque: Boolean(cfg.exibirProdutosSemEstoque) }
+              : {}),
+            ...(cfg.promocoes !== undefined ? { promocoes: normalizarPromocoes(cfg.promocoes) } : {}),
+            ...(cfg.limitesVenda !== undefined ? { limitesVenda: normalizarLimitesVenda(cfg.limitesVenda) } : {}),
+            ...(Array.isArray(cfg.tabelasPreco) ? { tabelasPreco: cfg.tabelasPreco } : {}),
+            ...(cfg.chavePix !== undefined ? { chavePix: cfg.chavePix } : {}),
+            ...(cfg.nomeRecebedorPix !== undefined ? { nomeRecebedorPix: cfg.nomeRecebedorPix } : {}),
+            ...(cfg.cidadePix !== undefined ? { cidadePix: cfg.cidadePix } : {}),
           };
-      emp.configuracoes = { ...emp.configuracoes, ...cfgSegura };
+      if (cfg.chavePix !== undefined) emp.chavePix = String(cfg.chavePix || '').trim() || undefined;
+      if (cfg.nomeRecebedorPix !== undefined) emp.nomeRecebedorPix = String(cfg.nomeRecebedorPix || '').trim() || undefined;
+      if (cfg.cidadePix !== undefined) emp.cidadePix = String(cfg.cidadePix || '').trim() || undefined;
+      if (cfgSegura.promocoes !== undefined) cfgSegura.promocoes = normalizarPromocoes(cfgSegura.promocoes);
+      if (cfgSegura.limitesVenda !== undefined) cfgSegura.limitesVenda = normalizarLimitesVenda(cfgSegura.limitesVenda);
+      const nextConfiguracoes = { ...emp.configuracoes, ...cfgSegura };
+      if (cfg.logoUrl === '' || cfg.logoUrl === null) {
+        delete nextConfiguracoes.logoUrl;
+      }
+      emp.configuracoes = nextConfiguracoes;
     }
     emp.ultimoAcesso = new Date().toISOString();
 
@@ -4198,7 +5071,9 @@ Se algum campo não for identificado no documento, retorne null para ele.`;
     const adminData = dados.adminData || dados.adminInicial || dados.adminAtual;
 
     if (adminData) {
-      let adminUsr = usuarios.find((u) => u.empresaId === emp.id && (u.perfil === 'ADMIN' || u.perfil === 'GERENTE'));
+      let adminUsr =
+        usuarios.find((u) => u.empresaId === emp.id && u.perfil === 'ADMIN') ||
+        usuarios.find((u) => u.empresaId === emp.id && u.perfil === 'GERENTE');
       const adminNome = adminData.nome?.trim();
       const adminEmail = (adminData.email || adminData.login || '').trim().toLowerCase();
       const adminLogin = adminEmail || adminData.login?.trim().toLowerCase();
@@ -4345,6 +5220,14 @@ Se algum campo não for identificado no documento, retorne null para ele.`;
           observacoes: emp.observacoes,
           modulos_ativos: emp.modulosAtivos ?? null,
           configuracoes: emp.configuracoes,
+          slug: emp.slug || null,
+          chave_pix: emp.chavePix || null,
+          nome_recebedor_pix: emp.nomeRecebedorPix || null,
+          cidade_pix: emp.cidadePix || null,
+          webhook_whatsapp_url: emp.webhookWhatsappUrl || null,
+          webhook_whatsapp_token: emp.webhookWhatsappToken || null,
+          assinatura_status: emp.assinaturaStatus || null,
+          proximo_vencimento: emp.proximoVencimento || null,
           ultimo_acesso: emp.ultimoAcesso,
         };
 
@@ -4394,6 +5277,88 @@ Se algum campo não for identificado no documento, retorne null para ele.`;
   });
 
   // 1.2.3 Obter Administrador Master de uma Empresa Específica (Protegido para Admin / Super Admin)
+  app.post('/api/superadmin/empresas/logo', requireSuperAdmin, async (req: any, res) => {
+    try {
+      const { dataUrl, url, empresaId } = req.body || {};
+      let buffer: Buffer | null = null;
+      let contentType = 'image/png';
+
+      if (typeof dataUrl === 'string' && dataUrl.startsWith('data:image/')) {
+        const match = dataUrl.match(/^data:(image\/(?:png|jpeg|jpg|webp|svg\+xml));base64,(.+)$/i);
+        if (!match) {
+          return res.status(400).json({ error: 'Formato de imagem inválido. Use PNG, JPG, WebP ou SVG.' });
+        }
+        contentType = match[1].toLowerCase() === 'image/jpg' ? 'image/jpeg' : match[1].toLowerCase();
+        buffer = Buffer.from(match[2], 'base64');
+      } else if (typeof url === 'string' && /^https?:\/\//i.test(url.trim())) {
+        const controller = new AbortController();
+        const timer = setTimeout(() => controller.abort(), 8000);
+        try {
+          const imgRes = await fetch(url.trim(), { signal: controller.signal });
+          if (imgRes.ok) {
+            const ct = (imgRes.headers.get('content-type') || '').toLowerCase();
+            if (ct.startsWith('image/')) {
+              contentType = ct.split(';')[0].trim();
+              const arrBuf = await imgRes.arrayBuffer();
+              buffer = Buffer.from(arrBuf);
+            }
+          }
+        } catch {
+          buffer = null;
+        } finally {
+          clearTimeout(timer);
+        }
+      } else {
+        return res.status(400).json({ error: 'Informe um arquivo de imagem ou URL válida.' });
+      }
+
+      if (buffer && buffer.length > 5 * 1024 * 1024) {
+        return res.status(400).json({ error: 'O logotipo excede o limite máximo de 5 MB.' });
+      }
+
+      const supabase = getSupabase();
+      if (supabase && buffer) {
+        try {
+          const bucket = 'logos_empresas';
+          const { data: buckets } = await supabase.storage.listBuckets();
+          if (!buckets?.some((b: any) => b.name === bucket)) {
+            await supabase.storage.createBucket(bucket, { public: true });
+          }
+          const rawExt = contentType.split('/')[1] || 'png';
+          const ext = rawExt === 'svg+xml' ? 'svg' : rawExt === 'jpeg' ? 'jpg' : rawExt;
+          const safeEmpId = String(empresaId || 'nova').replace(/[^a-zA-Z0-9_-]/g, '');
+          const caminho = `${safeEmpId}/logo_${Date.now()}_${crypto.randomBytes(2).toString('hex')}.${ext}`;
+          const { error: upErr } = await supabase.storage.from(bucket).upload(caminho, buffer, {
+            contentType,
+            upsert: true,
+          });
+          if (!upErr) {
+            const { data: pub } = supabase.storage.from(bucket).getPublicUrl(caminho);
+            if (pub?.publicUrl) {
+              return res.json({ logoUrl: pub.publicUrl, hospedada: true });
+            }
+          } else {
+            console.warn('[Storage Logos] Erro no upload:', upErr.message);
+          }
+        } catch (stErr: any) {
+          console.warn('[Storage Logos] Fallback para URL original:', stErr?.message || stErr);
+        }
+      }
+
+      if (typeof url === 'string' && /^https?:\/\//i.test(url.trim())) {
+        return res.json({ logoUrl: url.trim(), hospedada: false });
+      }
+      if (typeof dataUrl === 'string' && buffer && buffer.length <= 450 * 1024) {
+        return res.json({ logoUrl: dataUrl, hospedada: false });
+      }
+      return res.status(400).json({
+        error: 'Não foi possível salvar o logotipo no Supabase Storage. Tente uma imagem menor (até 450 KB) ou informe uma URL direta.',
+      });
+    } catch (err: any) {
+      res.status(500).json({ error: err?.message || 'Erro ao processar logotipo da empresa.' });
+    }
+  });
+
   app.get('/api/empresas/:id/admin', (req: any, res) => {
     const { id } = req.params;
     const isSuperAdmin = Boolean(req.isSuperAdmin);
@@ -4408,7 +5373,9 @@ Se algum campo não for identificado no documento, retorne null para ele.`;
     const emp = empresas.find((e) => e.id === id);
     if (!emp) return res.status(404).json({ error: 'Empresa não encontrada' });
 
-    let admin = usuarios.find((u) => u.empresaId === id && (u.perfil === 'ADMIN' || u.perfil === 'GERENTE'));
+    let admin =
+      usuarios.find((u) => u.empresaId === id && u.perfil === 'ADMIN') ||
+      usuarios.find((u) => u.empresaId === id && u.perfil === 'GERENTE');
     if (!admin) {
       // Fallback: se ainda não existir, cria representação inicial
       admin = {
@@ -4465,9 +5432,14 @@ Se algum campo não for identificado no documento, retorne null para ele.`;
     if (!emp) return res.status(404).json({ error: 'Empresa não encontrada' });
 
     const { nome, login, email, senha, pinAcesso, telefone } = req.body;
-    let admin = usuarios.find((u) => u.empresaId === id && (u.perfil === 'ADMIN' || u.perfil === 'GERENTE'));
+    let admin =
+      usuarios.find((u) => u.empresaId === id && u.perfil === 'ADMIN') ||
+      usuarios.find((u) => u.empresaId === id && u.perfil === 'GERENTE');
 
     const novaSenhaPlana = senha?.trim() || Math.random().toString(36).slice(-8) + '!';
+    if (senha !== undefined && novaSenhaPlana.length < 6) {
+      return res.status(400).json({ error: 'A senha deve conter pelo menos 6 caracteres.' });
+    }
     const novoPin = normalizarPinAcesso(
       pinAcesso,
       Math.floor(1000 + Math.random() * 9000).toString()
@@ -4513,6 +5485,7 @@ Se algum campo não for identificado no documento, retorne null para ele.`;
       admin.senha = hashSenha(novaSenhaPlana);
       admin.pinAcesso = novoPin;
       admin.ativo = true;
+      (admin as any).tokenVersion = Number((admin as any).tokenVersion ?? 1) + 1;
     }
 
     // Sincroniza com Supabase se ativo
@@ -4535,6 +5508,7 @@ Se algum campo não for identificado no documento, retorne null para ele.`;
               cargo: admin.cargo,
               ativo: true,
               permissoes: admin.permissoes,
+              token_version: Number((admin as any).tokenVersion ?? 1),
             },
           ]);
       }
@@ -5002,6 +5976,64 @@ Se algum campo não for identificado no documento, retorne null para ele.`;
     return res.json({ sucesso: false, mensagem: 'Coordenadas não encontradas para o endereço.' });
   });
 
+  const cacheAreaGeografica = new Map<string, { sucesso: boolean; lat?: number; lng?: number; sul?: number; norte?: number; oeste?: number; leste?: number; poligono?: unknown }>();
+  let filaAreaGeografica: Promise<void> = Promise.resolve();
+
+  function consultarAreaGeografica(consulta: string) {
+    const chave = consulta.trim().toLowerCase();
+    const emCache = cacheAreaGeografica.get(chave);
+    if (emCache) return Promise.resolve(emCache);
+    const execucao = filaAreaGeografica.then(async () => {
+      try {
+        const resp = await fetch(
+          `https://nominatim.openstreetmap.org/search?format=json&polygon_geojson=1&addressdetails=1&limit=1&q=${encodeURIComponent(consulta)}`,
+          { headers: { 'User-Agent': 'DeliveryApp/1.0 (contact@droweder.com.br)', 'Accept-Language': 'pt-BR' } }
+        );
+        const lista = resp.ok ? await resp.json() : [];
+        const item = Array.isArray(lista) ? lista[0] : null;
+        if (!item) {
+          const vazio = { sucesso: false as const };
+          cacheAreaGeografica.set(chave, vazio);
+          return vazio;
+        }
+        const caixa = Array.isArray(item.boundingbox) ? item.boundingbox.map(Number) : [];
+        const geometria = item.geojson;
+        const poligono =
+          geometria && (geometria.type === 'Polygon' || geometria.type === 'MultiPolygon') && JSON.stringify(geometria).length < 120000
+            ? geometria
+            : undefined;
+        const area = {
+          sucesso: true as const,
+          lat: Number(item.lat),
+          lng: Number(item.lon),
+          sul: caixa[0],
+          norte: caixa[1],
+          oeste: caixa[2],
+          leste: caixa[3],
+          poligono,
+        };
+        cacheAreaGeografica.set(chave, area);
+        return area;
+      } catch {
+        return { sucesso: false as const };
+      }
+    });
+    filaAreaGeografica = execucao.then(
+      () => new Promise((resolver) => setTimeout(resolver, 1100)),
+      () => new Promise((resolver) => setTimeout(resolver, 1100))
+    );
+    return execucao;
+  }
+
+  app.get('/api/geocode/area', async (req, res) => {
+    const consulta = String(req.query.q || '').trim();
+    if (consulta.length < 3) {
+      return res.status(400).json({ sucesso: false, mensagem: 'Informe o local para localizar no mapa.' });
+    }
+    const area = await consultarAreaGeografica(consulta);
+    res.json(area);
+  });
+
   // --------------------------------------------------------------------------
   // SUÍTE COMPLETA DE CONSULTAS BRASILAPI / APIBRASIL
   // --------------------------------------------------------------------------
@@ -5057,14 +6089,10 @@ Se algum campo não for identificado no documento, retorne null para ele.`;
 
   // 3. Consulta Tabela FIPE Marcas (motos, carros, caminhoes)
   app.get('/api/consulta/fipe/marcas/:tipo', async (req, res) => {
-    const tipo = String(req.params.tipo || 'motos').toLowerCase().trim();
-    if (!['motos', 'carros', 'caminhoes'].includes(tipo)) {
-      return res.status(400).json({ sucesso: false, mensagem: 'Tipo FIPE inválido. Use motos, carros ou caminhoes.' });
-    }
+    const tipo = String(req.params.tipo || 'motos').toLowerCase();
     try {
-      const resp = await fetch(`https://brasilapi.com.br/api/fipe/marcas/v1/${encodeURIComponent(tipo)}`, {
+      const resp = await fetch(`https://brasilapi.com.br/api/fipe/marcas/v1/${tipo}`, {
         headers: { 'User-Agent': 'DeliverySaas-App/1.0' },
-        signal: AbortSignal.timeout(8000),
       });
       if (resp.ok) {
         const data = await resp.json();
@@ -5078,14 +6106,10 @@ Se algum campo não for identificado no documento, retorne null para ele.`;
 
   // 4. Consulta Tabela FIPE Preço e Dados do Veículo por Código FIPE
   app.get('/api/consulta/fipe/preco/:codigoFipe', async (req, res) => {
-    const codigoFipe = String(req.params.codigoFipe || '').trim();
-    if (!/^[0-9]{1,7}-?[0-9]$/.test(codigoFipe)) {
-      return res.status(400).json({ sucesso: false, mensagem: 'Código FIPE inválido.' });
-    }
+    const { codigoFipe } = req.params;
     try {
-      const resp = await fetch(`https://brasilapi.com.br/api/fipe/preco/v1/${encodeURIComponent(codigoFipe)}`, {
+      const resp = await fetch(`https://brasilapi.com.br/api/fipe/preco/v1/${codigoFipe}`, {
         headers: { 'User-Agent': 'DeliverySaas-App/1.0' },
-        signal: AbortSignal.timeout(8000),
       });
       if (resp.ok) {
         const data = await resp.json();
@@ -5099,15 +6123,10 @@ Se algum campo não for identificado no documento, retorne null para ele.`;
 
   // 5. Consulta Feriados Nacionais por Ano
   app.get('/api/consulta/feriados/:ano', async (req, res) => {
-    const ano = String(req.params.ano || new Date().getFullYear()).trim();
-    const anoNum = Number(ano);
-    if (!/^\d{4}$/.test(ano) || anoNum < 1900 || anoNum > 2100) {
-      return res.status(400).json({ sucesso: false, mensagem: 'Ano inválido. Informe 4 dígitos entre 1900 e 2100.' });
-    }
+    const ano = String(req.params.ano || new Date().getFullYear());
     try {
       const resp = await fetch(`https://brasilapi.com.br/api/feriados/v1/${ano}`, {
         headers: { 'User-Agent': 'DeliverySaas-App/1.0' },
-        signal: AbortSignal.timeout(8000),
       });
       if (resp.ok) {
         const data = await resp.json();
@@ -5128,7 +6147,6 @@ Se algum campo não for identificado no documento, retorne null para ele.`;
     try {
       const resp = await fetch('https://brasilapi.com.br/api/ibge/uf/v1', {
         headers: { 'User-Agent': 'DeliverySaas-App/1.0' },
-        signal: AbortSignal.timeout(8000),
       });
       if (resp.ok) {
         const data = await resp.json();
@@ -5143,14 +6161,10 @@ Se algum campo não for identificado no documento, retorne null para ele.`;
 
   // 7. Consulta IBGE: Municípios por UF
   app.get('/api/consulta/ibge/municipios/:uf', async (req, res) => {
-    const uf = String(req.params.uf || '').toUpperCase().trim();
-    if (!/^[A-Z]{2}$/.test(uf)) {
-      return res.status(400).json({ sucesso: false, mensagem: 'UF inválida. Informe a sigla de 2 letras.' });
-    }
+    const uf = String(req.params.uf || '').toUpperCase();
     try {
       const resp = await fetch(`https://brasilapi.com.br/api/ibge/municipios/v1/${uf}`, {
         headers: { 'User-Agent': 'DeliverySaas-App/1.0' },
-        signal: AbortSignal.timeout(8000),
       });
       if (resp.ok) {
         const data = await resp.json();
@@ -5162,11 +6176,8 @@ Se algum campo não for identificado no documento, retorne null para ele.`;
     }
   });
 
-  // 1.2 Status de Integração Supabase & Servidor (Restrito a Admin / Super Admin)
-  app.get('/api/status/supabase', async (req: any, res) => {
-    if (!req.isSuperAdmin && req.user?.perfil !== 'ADMIN') {
-      return res.status(403).json({ error: 'Acesso restrito a administradores.' });
-    }
+  // 1.2 Status de Integração Supabase & Servidor
+  app.get('/api/status/supabase', async (req, res) => {
     const supabase = getSupabase();
     const url = process.env.SUPABASE_URL || process.env.VITE_SUPABASE_URL;
     let schemaStatus = 'unknown';
@@ -5187,8 +6198,7 @@ Se algum campo não for identificado no documento, retorne null para ele.`;
     }
     res.json({
       conectado: Boolean(supabase),
-      serviceRoleAtivo: supabaseKeyRoleStatus === 'service_role',
-      chaveRole: supabaseKeyRoleStatus,
+      supabaseKeyRole: supabaseKeyRoleStatus,
       schema: 'delivery',
       schemaStatus,
       schemaError,
@@ -5215,31 +6225,25 @@ Se algum campo não for identificado no documento, retorne null para ele.`;
     });
   });
 
-  // 1.2.1 Sincronização Manual / Re-sincronização do Supabase (Restrito a Super Admin)
-  app.get('/api/supabase/sync', async (req: any, res) => {
-    if (!req.isSuperAdmin) {
-      return res.status(403).json({ error: 'Apenas o Super Admin pode acionar a ressincronização global.' });
-    }
+  // 1.2.1 Sincronização Manual / Re-sincronização do Supabase (Exclusivo Super Admin)
+  app.get('/api/supabase/sync', requireSuperAdmin, async (_req: any, res) => {
     const result = await syncFromSupabase();
     res.json(result);
   });
 
-  app.post('/api/supabase/sync', async (req: any, res) => {
-    if (!req.isSuperAdmin) {
-      return res.status(403).json({ error: 'Apenas o Super Admin pode acionar a ressincronização global.' });
-    }
+  app.post('/api/supabase/sync', requireSuperAdmin, async (_req: any, res) => {
     const result = await syncFromSupabase();
     res.json(result);
   });
 
-  // 1.3 Autenticação Unificada (Supabase Ready + Local Fallback com Validação Rigorosa)
+  // 1.3 Autenticação Unificada (Login/E-mail + Senha; PIN restrito a /api/usuarios/login-pin)
   app.post('/api/auth/login', async (req, res) => {
-    const { login, senha, pin } = req.body;
+    const { login, senha } = req.body || {};
     const loginFormatado = String(login || '').toLowerCase().trim();
-    const senhaOuPin = String(senha || pin || '').trim();
+    const senhaInformada = String(senha || '').trim();
 
-    if (!loginFormatado || !senhaOuPin) {
-      return res.status(400).json({ error: 'Informe seu login/e-mail/CNPJ e senha para autenticar.' });
+    if (!loginFormatado || !senhaInformada) {
+      return res.status(400).json({ error: 'Informe seu login ou e-mail e senha para autenticar.' });
     }
 
     try {
@@ -5261,12 +6265,13 @@ Se algum campo não for identificado no documento, retorne null para ele.`;
         return null;
       };
 
-      const supabaseAuth = getSupabaseAuthClient();
-      if (supabaseAuth && loginFormatado.includes('@') && senhaOuPin) {
-        // Tenta autenticação real no Supabase Auth usando client efêmero para não sobrescrever a sessão service_role do servidor
-        const { data, error } = await supabaseAuth.auth.signInWithPassword({
+      const supabase = getSupabase();
+      const sbAuth = getSupabaseAuthClient() || supabase;
+      if (supabase && sbAuth && loginFormatado.includes('@') && senhaInformada) {
+        // Tenta autenticação real no Supabase Auth em cliente isolado (preserva service_role do servidor)
+        const { data, error } = await sbAuth.auth.signInWithPassword({
           email: loginFormatado,
-          password: senhaOuPin,
+          password: senhaInformada,
         });
 
         if (!error && data?.user) {
@@ -5293,6 +6298,23 @@ Se algum campo não for identificado no documento, retorne null para ele.`;
               criadoEm: new Date().toISOString(),
             };
             usuarios.push(usuarioEncontrado);
+            try {
+              await supabase.from('usuarios').upsert([
+                {
+                  id: usuarioEncontrado.id,
+                  empresa_id: usuarioEncontrado.empresaId || null,
+                  nome: usuarioEncontrado.nome,
+                  login: usuarioEncontrado.login,
+                  email: usuarioEncontrado.email || null,
+                  senha: '',
+                  perfil: usuarioEncontrado.perfil,
+                  cargo: usuarioEncontrado.cargo,
+                  ativo: usuarioEncontrado.ativo,
+                  permissoes: usuarioEncontrado.permissoes,
+                  criado_em: usuarioEncontrado.criadoEm,
+                },
+              ]);
+            } catch (_e) {}
           }
 
           const bloqueioMsg = validarStatusUsuarioEEmpresa(usuarioEncontrado);
@@ -5310,6 +6332,7 @@ Se algum campo não for identificado no documento, retorne null para ele.`;
             empresaId: usuarioEncontrado.empresaId,
             perfil: usuarioEncontrado.perfil,
             login: usuarioEncontrado.login,
+            tokenVersion: Number((usuarioEncontrado as any).tokenVersion ?? 1),
           });
 
           return res.json({
@@ -5322,30 +6345,12 @@ Se algum campo não for identificado no documento, retorne null para ele.`;
         }
       }
 
-      // Fallback em memória / Banco delivery.usuarios
-      let usuarioLocal: Usuario | undefined = usuarios.find(
+      // Fallback em memória / Banco delivery.usuarios (somente login ou e-mail + senha)
+      const usuarioLocal: Usuario | undefined = usuarios.find(
         (u) =>
           (u.login && u.login.toLowerCase().trim() === loginFormatado) ||
           (u.email && u.email.toLowerCase().trim() === loginFormatado)
       );
-
-      // Se não achou por login ou e-mail direto, tenta associar pela empresa (apenas CNPJ exato de 14 dígitos ou e-mail exato da empresa)
-      if (!usuarioLocal) {
-        const cleanLoginDigitos = loginFormatado.replace(/\D/g, '');
-        const empMatch = empresas.find((e) => {
-          const cleanCnpj = (e.cnpj || '').replace(/\D/g, '');
-          return (
-            (cleanLoginDigitos.length === 14 && cleanCnpj === cleanLoginDigitos) ||
-            (e.email && e.email.toLowerCase().trim() === loginFormatado)
-          );
-        });
-
-        if (empMatch) {
-          usuarioLocal = usuarios.find(
-            (u) => u.empresaId === empMatch.id && u.ativo && (u.perfil === 'ADMIN' || u.perfil === 'GERENTE')
-          );
-        }
-      }
 
       if (usuarioLocal) {
         const bloqueioMsg = validarStatusUsuarioEEmpresa(usuarioLocal);
@@ -5353,16 +6358,9 @@ Se algum campo não for identificado no documento, retorne null para ele.`;
           return res.status(403).json({ error: bloqueioMsg });
         }
 
-        const possuiSenhaConfigurada = Boolean(usuarioLocal.senha && usuarioLocal.senha.trim());
-        const senhaValida = possuiSenhaConfigurada ? verificarSenha(senhaOuPin, usuarioLocal.senha) : false;
-        // Só aceita PIN legado se o usuário não possuir senha configurada e não for SUPER_ADMIN
-        const pinValido =
-          !possuiSenhaConfigurada &&
-          usuarioLocal.perfil !== 'SUPER_ADMIN' &&
-          Boolean(usuarioLocal.pinAcesso && usuarioLocal.pinAcesso.trim() === senhaOuPin);
-
-        if (!pinValido && !senhaValida) {
-          return res.status(401).json({ error: 'Credenciais inválidas. Verifique seu login, senha ou PIN.' });
+        const senhaValida = verificarSenha(senhaInformada, usuarioLocal.senha);
+        if (!senhaValida) {
+          return res.status(401).json({ error: 'Credenciais inválidas. Verifique seu login, e-mail ou senha.' });
         }
 
         usuarioLocal.ultimoAcesso = new Date().toISOString();
@@ -5375,6 +6373,7 @@ Se algum campo não for identificado no documento, retorne null para ele.`;
           empresaId: usuarioLocal.empresaId,
           perfil: usuarioLocal.perfil,
           login: usuarioLocal.login,
+          tokenVersion: Number((usuarioLocal as any).tokenVersion ?? 1),
         });
 
         return res.json({
@@ -5393,49 +6392,252 @@ Se algum campo não for identificado no documento, retorne null para ele.`;
     }
   });
 
-  app.post('/api/auth/esqueci-senha', async (req, res) => {
-    const email = String(req.body?.email || '').trim().toLowerCase();
-    if (!email || !email.includes('@')) {
-      return res.status(400).json({ error: 'Informe um e-mail válido para recuperação.' });
-    }
-
-    try {
-      const supabaseAuth = getSupabaseAuthClient();
-      if (!supabaseAuth) {
-        return res.json({
-          sucesso: true,
-          mensagem: `Solicitação registrada para ${email}. Caso o serviço de e-mail não esteja ativo, peça ao administrador da sua empresa (ou Super Admin) para redefinir sua senha pelo painel de Acessos & Equipe.`,
-        });
-      }
-
-      const appUrl = process.env.APP_URL || `${req.protocol}://${req.get('host')}`;
-      const { error } = await supabaseAuth.auth.resetPasswordForEmail(email, {
-        redirectTo: `${appUrl}/`,
-      });
-
-      if (error) {
-        return res.json({
-          sucesso: true,
-          mensagem: `Solicitação recebida para ${email}. Se não receber o e-mail em instantes, solicite a redefinição direta ao administrador da sua empresa no módulo Acessos & Equipe.`,
-        });
-      }
-
-      res.json({
-        sucesso: true,
-        mensagem: `Um link seguro de redefinição de senha foi enviado para ${email}. Verifique sua caixa de entrada e spam.`,
-      });
-    } catch (err: any) {
-      console.error('[Auth] Reset password error:', err);
-      res.status(500).json({ error: 'Erro interno ao processar recuperação de senha.' });
-    }
-  });
-
   // 2. Bairros e Taxas de Entrega
+  const cacheBairrosCidade = new Map<string, { nomes: string[]; em: number }>();
+  const OVERPASS_MIRRORS = [
+    'https://overpass-api.de/api/interpreter',
+    'https://overpass.kumi.systems/api/interpreter',
+  ];
+
+  function normalizarNomeBairro(nome: string): string {
+    return String(nome || '')
+      .normalize('NFD')
+      .replace(/[\u0300-\u036f]/g, '')
+      .trim()
+      .toLowerCase()
+      .replace(/\s+/g, ' ');
+  }
+
+  function nomeBairroImportavel(nome: string): boolean {
+    const limpo = String(nome || '').trim();
+    if (limpo.length < 2 || limpo.length > 80) return false;
+    if (/^(condom[ií]nio|loteamento|residencial|conjunto)\b/i.test(limpo)) return false;
+    return true;
+  }
+
+  async function localizarMunicipioOsm(cidade: string, estado: string): Promise<{ areaId: number; rotulo: string } | null> {
+    const consultas = [
+      `${cidade}, ${estado}, Brasil`,
+      `${cidade}, Brasil`,
+    ];
+    for (const consulta of consultas) {
+      try {
+        const resp = await fetch(
+          `https://nominatim.openstreetmap.org/search?format=json&addressdetails=1&limit=5&q=${encodeURIComponent(consulta)}`,
+          { headers: { 'User-Agent': 'DeliveryApp/1.0 (contact@droweder.com.br)', 'Accept-Language': 'pt-BR' } }
+        );
+        if (!resp.ok) continue;
+        const lista = await resp.json();
+        if (!Array.isArray(lista) || lista.length === 0) continue;
+        const uf = String(estado || '').trim().toUpperCase();
+        const escolhido =
+          lista.find((item: any) => {
+            const addr = item?.address || {};
+            const estadoItem = String(addr['ISO3166-2-lvl4'] || '').toUpperCase();
+            const tipoOk =
+              item?.addresstype === 'municipality' ||
+              item?.addresstype === 'city' ||
+              item?.type === 'administrative' ||
+              item?.class === 'boundary';
+            const ufOk = !uf || estadoItem === `BR-${uf}` || String(addr.state_code || '').toUpperCase() === uf;
+            return tipoOk && ufOk && item?.osm_type === 'relation' && Number(item?.osm_id) > 0;
+          }) ||
+          lista.find((item: any) => item?.osm_type === 'relation' && Number(item?.osm_id) > 0) ||
+          null;
+        if (!escolhido) continue;
+        const osmId = Number(escolhido.osm_id);
+        if (!Number.isFinite(osmId) || osmId <= 0) continue;
+        return {
+          areaId: 3600000000 + osmId,
+          rotulo: String(escolhido.display_name || `${cidade}/${estado}`),
+        };
+      } catch {
+        // tenta próxima consulta
+      }
+    }
+    return null;
+  }
+
+  async function consultarNomesBairrosCidade(cidade: string, estado: string): Promise<string[]> {
+    const chave = `${normalizarNomeBairro(cidade)}|${String(estado || '').trim().toUpperCase()}`;
+    const emCache = cacheBairrosCidade.get(chave);
+    if (emCache && Date.now() - emCache.em < 6 * 60 * 60 * 1000) {
+      return emCache.nomes;
+    }
+
+    const municipio = await localizarMunicipioOsm(cidade, estado);
+    if (!municipio) {
+      throw new Error(`Não foi possível localizar a cidade ${cidade}/${estado}.`);
+    }
+
+    const consultaPrincipal = `[out:json][timeout:60];
+area(${municipio.areaId})->.a;
+(
+  nwr(area.a)["place"="suburb"];
+  nwr(area.a)["place"="quarter"];
+);
+out tags;`;
+
+    const consultaAmpliada = `[out:json][timeout:60];
+area(${municipio.areaId})->.a;
+(
+  nwr(area.a)["place"="suburb"];
+  nwr(area.a)["place"="quarter"];
+  nwr(area.a)["place"="neighbourhood"];
+);
+out tags;`;
+
+    async function executarConsulta(consulta: string): Promise<any[]> {
+      let ultimoErro: Error | null = null;
+      for (const mirror of OVERPASS_MIRRORS) {
+        try {
+          const resp = await fetch(mirror, {
+            method: 'POST',
+            headers: {
+              'Content-Type': 'application/x-www-form-urlencoded;charset=UTF-8',
+              'User-Agent': 'DeliveryApp/1.0 (contact@droweder.com.br)',
+            },
+            body: `data=${encodeURIComponent(consulta)}`,
+          });
+          if (!resp.ok) {
+            ultimoErro = new Error(`Falha ao consultar mapa (${resp.status}).`);
+            continue;
+          }
+          const dados = await resp.json();
+          return Array.isArray(dados?.elements) ? dados.elements : [];
+        } catch (err: any) {
+          ultimoErro = err instanceof Error ? err : new Error(String(err?.message || err));
+        }
+      }
+      throw ultimoErro || new Error('Não foi possível consultar os bairros da cidade no momento.');
+    }
+
+    function extrairNomes(elementos: any[]): string[] {
+      const mapa = new Map<string, string>();
+      for (const el of elementos) {
+        const tags = el?.tags || {};
+        const nome = String(tags['name:pt'] || tags.name || '').trim();
+        if (!nomeBairroImportavel(nome)) continue;
+        const chaveNome = normalizarNomeBairro(nome);
+        if (!chaveNome || mapa.has(chaveNome)) continue;
+        mapa.set(chaveNome, nome.toLocaleUpperCase('pt-BR'));
+      }
+      return Array.from(mapa.values()).sort((a, b) => a.localeCompare(b, 'pt-BR'));
+    }
+
+    let nomes = extrairNomes(await executarConsulta(consultaPrincipal));
+    if (nomes.length < 3) {
+      nomes = extrairNomes(await executarConsulta(consultaAmpliada));
+    }
+    if (nomes.length === 0) {
+      throw new Error(`Nenhum bairro encontrado para ${cidade}/${estado}.`);
+    }
+
+    cacheBairrosCidade.set(chave, { nomes, em: Date.now() });
+    return nomes;
+  }
+
   app.get('/api/bairros', requireModule('delivery_rotas'), async (req, res) => {
     const bList = await getFreshBairros();
     const empId = getTargetEmpresaId(req);
     const resultado = empId ? bList.filter((b) => (b.empresaId || 'emp1') === empId) : bList;
     res.json(resultado);
+  });
+
+  app.post('/api/bairros/importar-cidade', requireModule('delivery_rotas'), requirePermission('acessarCadastros'), async (req, res) => {
+    try {
+      const empId = getTargetEmpresaId(req) || 'emp1';
+      await Promise.all([getFreshBairros(), getFreshEmpresas()]);
+      const empresa = empresas.find((e) => e.id === empId);
+      const cidade = String(req.body?.cidade || empresa?.cidade || '').trim();
+      const estado = String(req.body?.estado || empresa?.estado || '').trim().toUpperCase();
+      if (!cidade || estado.length !== 2) {
+        return res.status(400).json({
+          error: 'Informe a cidade e o estado (UF) da empresa para importar os bairros.',
+        });
+      }
+
+      const taxaPadraoEmpresa = Number(
+        req.body?.taxaEntrega ??
+          empresa?.configuracoes?.cobrarTaxaEntregaPadrao ??
+          (empresa as any)?.taxaEntregaPadrao ??
+          5
+      );
+      const tempoPadraoEmpresa = Number(
+        req.body?.tempoMedioMin ??
+          (empresa as any)?.tempoMedioEntregaMin ??
+          25
+      );
+      const taxaEntrega = Number.isFinite(taxaPadraoEmpresa) ? taxaPadraoEmpresa : 5;
+      const tempoMedioMin = Number.isFinite(tempoPadraoEmpresa) && tempoPadraoEmpresa > 0 ? tempoPadraoEmpresa : 25;
+
+      const nomes = await consultarNomesBairrosCidade(cidade, estado);
+      const existentes = bairros.filter((b) => (b.empresaId || 'emp1') === empId);
+      const chavesExistentes = new Set(existentes.map((b) => normalizarNomeBairro(b.nome)));
+
+      const novos: BairroTaxa[] = [];
+      const agora = Date.now();
+      for (let i = 0; i < nomes.length; i += 1) {
+        const nome = nomes[i];
+        const chave = normalizarNomeBairro(nome);
+        if (!chave || chavesExistentes.has(chave)) continue;
+        chavesExistentes.add(chave);
+        novos.push({
+          id: `b_${agora}_${i}_${Math.random().toString(36).slice(2, 7)}`,
+          empresaId: empId,
+          nome,
+          taxaEntrega,
+          tempoMedioMin,
+          ativo: true,
+        });
+      }
+
+      if (novos.length > 0) {
+        bairros.push(...novos);
+        try {
+          const supabase = getSupabase();
+          if (supabase) {
+            const lote = 100;
+            for (let i = 0; i < novos.length; i += lote) {
+              const fatia = novos.slice(i, i + lote);
+              const { error } = await supabase.from('bairros_taxas').upsert(
+                fatia.map((b) => ({
+                  id: b.id,
+                  empresa_id: b.empresaId,
+                  nome: b.nome,
+                  taxa_entrega: b.taxaEntrega,
+                  taxa: b.taxaEntrega,
+                  tempo_medio_min: b.tempoMedioMin,
+                  prazo_estimado: b.tempoMedioMin,
+                  ativo: b.ativo,
+                  status: b.ativo ? 'ATIVO' : 'INATIVO',
+                }))
+              );
+              if (error) {
+                console.warn('[Supabase Sync] Erro importar bairros:', error.message);
+              }
+            }
+          }
+        } catch (err: any) {
+          console.warn('[Supabase Sync] Erro importar bairros:', err?.message || err);
+        }
+      }
+
+      res.json({
+        sucesso: true,
+        cidade,
+        estado,
+        encontrados: nomes.length,
+        importados: novos.length,
+        ignorados: nomes.length - novos.length,
+        bairros: novos,
+      });
+    } catch (err: any) {
+      console.error('[Bairros] importar-cidade:', err?.message || err);
+      res.status(502).json({
+        error: err?.message || 'Não foi possível importar os bairros desta cidade agora.',
+      });
+    }
   });
 
   app.post('/api/bairros', requireModule('delivery_rotas'), requirePermission('acessarCadastros'), async (req, res) => {
@@ -5531,11 +6733,17 @@ Se algum campo não for identificado no documento, retorne null para ele.`;
   });
 
   // 3. Produtos e Estoque de Vasilhames
-  app.get('/api/produtos', async (req, res) => {
+  app.get('/api/produtos', async (req: any, res) => {
     const pList = await getFreshProdutos();
     const empId = getTargetEmpresaId(req);
     const resultado = empId ? pList.filter((p) => (p.empresaId || 'emp1') === empId) : pList;
-    res.json(resultado);
+    const podeVerCusto = req.isSuperAdmin || req.user?.perfil === 'ADMIN';
+    if (podeVerCusto) {
+      return res.json(resultado);
+    }
+    res.json(
+      resultado.map(({ precoCusto, custoMedio, ...rest }: any) => rest)
+    );
   });
 
   app.post('/api/produtos', requirePermission('acessarCadastros', 'ajustarEstoque'), async (req, res) => {
@@ -5544,11 +6752,35 @@ Se algum campo não for identificado no documento, retorne null para ele.`;
       return res.status(400).json({ error: 'Nome do produto é obrigatório' });
     }
     const empId = getTargetEmpresaId(req) || dados.empresaId || 'emp1';
+    const estoqueInicial = Number(dados.estoqueCheio ?? dados.estoqueAtual ?? 0) || 0;
+    const precoRecarga = typeof dados.precoRecarga === 'number' ? dados.precoRecarga : Number(dados.preco) || 0;
+    const precoCompleto =
+      typeof dados.precoCompleto === 'number'
+        ? dados.precoCompleto
+        : typeof dados.precoRecarga === 'number'
+        ? dados.precoRecarga
+        : Number(dados.preco) || 0;
+
+    const empProd = empresas.find((e) => e.id === empId);
+    const codigoInformado = normalizarCodigoProduto(dados.codigo);
+    if (!codigoInformado && empProd?.configuracoes?.gerarCodigoProdutoAutomatico === false) {
+      return res.status(400).json({ error: 'Código/SKU do produto é obrigatório conforme regra da empresa.' });
+    }
+    if (codigoInformado && codigoProdutoDuplicado(codigoInformado, empId)) {
+      return res.status(409).json({ error: 'Já existe um produto com este código.' });
+    }
+    let codigoGerado = codigoInformado;
+    if (!codigoGerado) {
+      do {
+        codigoGerado = `PROD-${Math.floor(1000 + Math.random() * 9000)}`;
+      } while (codigoProdutoDuplicado(codigoGerado, empId));
+    }
 
     const novoProduto: Produto = {
       id: dados.id || `p_${Date.now()}_${Math.random().toString(36).substring(2, 6)}`,
       empresaId: empId,
-      codigo: dados.codigo || `PROD-${Math.floor(1000 + Math.random() * 9000)}`,
+      codigo: codigoGerado,
+      codigoBarras: dados.codigoBarras ? String(dados.codigoBarras).trim() : undefined,
       nome: dados.nome,
       marca: dados.marca || 'Genérica',
       unidadeMedida: dados.unidadeMedida || 'UN',
@@ -5556,26 +6788,30 @@ Se algum campo não for identificado no documento, retorne null para ele.`;
       tipoItem: dados.tipoItem || 'REVENDA',
       tipoVasilhame: dados.tipoVasilhame || 'NENHUM',
       precoCusto: Number(dados.precoCusto) || 0,
-      precoRecarga:
-        typeof dados.precoRecarga === 'number'
-          ? dados.precoRecarga
-          : typeof dados.precoVenda === 'number'
-            ? dados.precoVenda
-            : Number(dados.preco) || 0,
-      precoCompleto:
-        typeof dados.precoCompleto === 'number'
-          ? dados.precoCompleto
-          : typeof dados.precoRecarga === 'number'
-          ? dados.precoRecarga
-          : typeof dados.precoVenda === 'number'
-          ? dados.precoVenda
-          : Number(dados.preco) || 0,
-      estoqueCheio: Number(dados.estoqueCheio) || 0,
+      precoRecarga,
+      precoCompleto,
+      precoBalcao: dados.precoBalcao != null && dados.precoBalcao !== '' ? Number(dados.precoBalcao) : undefined,
+      precoAtacado: dados.precoAtacado != null && dados.precoAtacado !== '' ? Number(dados.precoAtacado) : undefined,
+      qtdMinimaAtacado: dados.qtdMinimaAtacado != null && dados.qtdMinimaAtacado !== '' ? Number(dados.qtdMinimaAtacado) : undefined,
+      precosTabelas: dados.precosTabelas && typeof dados.precosTabelas === 'object' ? dados.precosTabelas : undefined,
+      estoqueAtual: estoqueInicial,
+      estoqueCheio: estoqueInicial,
       estoqueVazio: Number(dados.estoqueVazio) || 0,
       estoqueMinimo: Number(dados.estoqueMinimo) || 5,
+      imagemUrl: dados.imagemUrl ? String(dados.imagemUrl).trim() : undefined,
+      descricao: dados.descricao ? String(dados.descricao).trim() : undefined,
+      exibirNoCatalogo: dados.exibirNoCatalogo !== undefined ? Boolean(dados.exibirNoCatalogo) : (dados.tipoItem !== 'INSUMO_MATERIA_PRIMA'),
       permiteVendaCasco: dados.permiteVendaCasco ?? (dados.tipoVasilhame && dados.tipoVasilhame !== 'NENHUM'),
       maisUtilizado: Boolean(dados.maisUtilizado),
+      ehCombo: Boolean(dados.ehCombo),
+      itensCombo: Array.isArray(dados.itensCombo) ? dados.itensCombo : undefined,
+      geraOpAutomatica: Boolean(dados.geraOpAutomatica),
+      rendimentoReceita: dados.rendimentoReceita != null && Number(dados.rendimentoReceita) > 0 ? Number(dados.rendimentoReceita) : 1,
+      loteMinimoProducao: dados.loteMinimoProducao != null && dados.loteMinimoProducao !== '' && Number(dados.loteMinimoProducao) > 0 ? Number(dados.loteMinimoProducao) : undefined,
+      roleIdProducaoPadrao: dados.roleIdProducaoPadrao ? String(dados.roleIdProducaoPadrao) : undefined,
+      instrucoesProducao: dados.instrucoesProducao ? String(dados.instrucoesProducao).trim() : undefined,
       vendasCount: Number(dados.vendasCount) || 0,
+      atualizadoEm: new Date().toISOString(),
     };
 
     produtos.push(novoProduto);
@@ -5583,10 +6819,11 @@ Se algum campo não for identificado no documento, retorne null para ele.`;
     try {
       const supabase = getSupabase();
       if (supabase) {
-        await supabase.from('produtos').upsert([{
+        const rowProduto: Record<string, any> = {
           id: novoProduto.id,
           empresa_id: novoProduto.empresaId,
           codigo: novoProduto.codigo,
+          codigo_barras: novoProduto.codigoBarras || null,
           nome: novoProduto.nome,
           marca: novoProduto.marca,
           unidade_medida: novoProduto.unidadeMedida,
@@ -5596,16 +6833,30 @@ Se algum campo não for identificado no documento, retorne null para ele.`;
           preco_custo: novoProduto.precoCusto,
           preco_recarga: novoProduto.precoRecarga,
           preco_completo: novoProduto.precoCompleto,
+          preco_balcao: novoProduto.precoBalcao ?? null,
+          preco_atacado: novoProduto.precoAtacado ?? null,
+          qtd_minima_atacado: novoProduto.qtdMinimaAtacado ?? null,
+          precos_tabelas: novoProduto.precosTabelas ?? {},
           estoque_cheio: novoProduto.estoqueCheio,
           estoque_atual: novoProduto.estoqueCheio,
           estoque_vazio: novoProduto.estoqueVazio,
           estoque_minimo: novoProduto.estoqueMinimo,
-          permite_venda_casco: novoProduto.permiteVendaCasco,
-          mais_utilizado: novoProduto.maisUtilizado,
-          vendas_count: novoProduto.vendasCount,
-          ativo: true
-        }]);
-        
+          imagem_url: novoProduto.imagemUrl || null,
+          descricao: novoProduto.descricao || null,
+          exibir_no_catalogo: novoProduto.exibirNoCatalogo ?? true,
+          permite_venda_casco: novoProduto.permiteVendaCasco ?? false,
+          mais_utilizado: novoProduto.maisUtilizado ?? false,
+          eh_combo: novoProduto.ehCombo ?? false,
+          itens_combo: novoProduto.itensCombo ?? null,
+          gera_op_automatica: novoProduto.geraOpAutomatica ?? false,
+          rendimento_receita: novoProduto.rendimentoReceita ?? 1,
+          lote_minimo_producao: novoProduto.loteMinimoProducao ?? null,
+          role_id_producao_padrao: novoProduto.roleIdProducaoPadrao || null,
+          instrucoes_producao: novoProduto.instrucoesProducao || null,
+          ativo: true,
+        };
+        const { error: prodErr } = await supabase.from('produtos').upsert([rowProduto]);
+        if (prodErr) console.warn('[Supabase Sync] Erro upsert produto:', prodErr.message);
       }
     } catch (err: any) {
       console.warn('[Supabase Sync] Erro produto:', err?.message || err);
@@ -5625,7 +6876,16 @@ Se algum campo não for identificado no documento, retorne null para ele.`;
     }
 
     if (dados.nome !== undefined) prod.nome = dados.nome;
-    if (dados.codigo !== undefined) prod.codigo = dados.codigo;
+    if (dados.codigo !== undefined) {
+      const codigoInformado = normalizarCodigoProduto(dados.codigo);
+      if (codigoInformado) {
+        if (codigoProdutoDuplicado(codigoInformado, prod.empresaId || empId || 'emp1', prod.id)) {
+          return res.status(409).json({ error: 'Já existe um produto com este código.' });
+        }
+        prod.codigo = codigoInformado;
+      }
+    }
+    if (dados.codigoBarras !== undefined) prod.codigoBarras = dados.codigoBarras ? String(dados.codigoBarras).trim() : undefined;
     if (dados.marca !== undefined) prod.marca = dados.marca;
     if (dados.unidadeMedida !== undefined) prod.unidadeMedida = dados.unidadeMedida;
     if (dados.categoria !== undefined) prod.categoria = dados.categoria;
@@ -5634,18 +6894,59 @@ Se algum campo não for identificado no documento, retorne null para ele.`;
     if (dados.precoCusto !== undefined) prod.precoCusto = Number(dados.precoCusto);
     if (dados.precoRecarga !== undefined) prod.precoRecarga = Number(dados.precoRecarga);
     if (dados.precoCompleto !== undefined) prod.precoCompleto = Number(dados.precoCompleto);
-    if (dados.estoqueCheio !== undefined) prod.estoqueCheio = Math.max(0, Number(dados.estoqueCheio));
+    if (dados.precoBalcao !== undefined) {
+      prod.precoBalcao = dados.precoBalcao === null || dados.precoBalcao === '' ? undefined : Number(dados.precoBalcao);
+    }
+    if (dados.precoAtacado !== undefined) {
+      prod.precoAtacado = dados.precoAtacado === null || dados.precoAtacado === '' ? undefined : Number(dados.precoAtacado);
+    }
+    if (dados.qtdMinimaAtacado !== undefined) {
+      prod.qtdMinimaAtacado = dados.qtdMinimaAtacado === null || dados.qtdMinimaAtacado === '' ? undefined : Number(dados.qtdMinimaAtacado);
+    }
+    if (dados.precosTabelas !== undefined) {
+      prod.precosTabelas =
+        dados.precosTabelas && typeof dados.precosTabelas === 'object'
+          ? { ...(prod.precosTabelas || {}), ...dados.precosTabelas }
+          : undefined;
+    }
+    if (dados.estoqueCheio !== undefined) {
+      prod.estoqueCheio = Math.max(0, Number(dados.estoqueCheio));
+      prod.estoqueAtual = prod.estoqueCheio;
+    } else if (dados.estoqueAtual !== undefined) {
+      prod.estoqueAtual = Math.max(0, Number(dados.estoqueAtual));
+      prod.estoqueCheio = prod.estoqueAtual;
+    }
     if (dados.estoqueVazio !== undefined) prod.estoqueVazio = Math.max(0, Number(dados.estoqueVazio));
     if (dados.estoqueMinimo !== undefined) prod.estoqueMinimo = Math.max(0, Number(dados.estoqueMinimo));
+    if (dados.imagemUrl !== undefined) prod.imagemUrl = dados.imagemUrl ? String(dados.imagemUrl).trim() : undefined;
+    if (dados.descricao !== undefined) prod.descricao = dados.descricao ? String(dados.descricao).trim() : undefined;
+    if (dados.exibirNoCatalogo !== undefined) prod.exibirNoCatalogo = Boolean(dados.exibirNoCatalogo);
     if (dados.permiteVendaCasco !== undefined) prod.permiteVendaCasco = Boolean(dados.permiteVendaCasco);
     if (dados.maisUtilizado !== undefined) prod.maisUtilizado = Boolean(dados.maisUtilizado);
+    if (dados.ehCombo !== undefined) prod.ehCombo = Boolean(dados.ehCombo);
+    if (dados.itensCombo !== undefined) prod.itensCombo = Array.isArray(dados.itensCombo) ? dados.itensCombo : undefined;
+    if (dados.geraOpAutomatica !== undefined) prod.geraOpAutomatica = Boolean(dados.geraOpAutomatica);
+    if (dados.rendimentoReceita !== undefined) {
+      prod.rendimentoReceita = dados.rendimentoReceita != null && Number(dados.rendimentoReceita) > 0 ? Number(dados.rendimentoReceita) : 1;
+    }
+    if (dados.loteMinimoProducao !== undefined) {
+      prod.loteMinimoProducao = dados.loteMinimoProducao != null && dados.loteMinimoProducao !== '' && Number(dados.loteMinimoProducao) > 0 ? Number(dados.loteMinimoProducao) : undefined;
+    }
+    if (dados.roleIdProducaoPadrao !== undefined) {
+      prod.roleIdProducaoPadrao = dados.roleIdProducaoPadrao ? String(dados.roleIdProducaoPadrao) : undefined;
+    }
+    if (dados.instrucoesProducao !== undefined) {
+      prod.instrucoesProducao = dados.instrucoesProducao ? String(dados.instrucoesProducao).trim() : undefined;
+    }
+    prod.atualizadoEm = new Date().toISOString();
 
     try {
       const supabase = getSupabase();
       if (supabase) {
-        await supabase.from('produtos').update({
+        const { error: prodErr } = await supabase.from('produtos').update({
           nome: prod.nome,
           codigo: prod.codigo,
+          codigo_barras: prod.codigoBarras || null,
           marca: prod.marca,
           unidade_medida: prod.unidadeMedida,
           categoria: prod.categoria,
@@ -5654,13 +6955,29 @@ Se algum campo não for identificado no documento, retorne null para ele.`;
           preco_custo: prod.precoCusto,
           preco_recarga: prod.precoRecarga,
           preco_completo: prod.precoCompleto,
+          preco_balcao: prod.precoBalcao ?? null,
+          preco_atacado: prod.precoAtacado ?? null,
+          qtd_minima_atacado: prod.qtdMinimaAtacado ?? null,
+          precos_tabelas: prod.precosTabelas ?? {},
           estoque_cheio: prod.estoqueCheio,
           estoque_atual: prod.estoqueCheio,
           estoque_vazio: prod.estoqueVazio,
           estoque_minimo: prod.estoqueMinimo,
-          permite_venda_casco: prod.permiteVendaCasco,
-          mais_utilizado: prod.maisUtilizado,
+          imagem_url: prod.imagemUrl || null,
+          descricao: prod.descricao || null,
+          exibir_no_catalogo: prod.exibirNoCatalogo ?? true,
+          permite_venda_casco: prod.permiteVendaCasco ?? false,
+          mais_utilizado: prod.maisUtilizado ?? false,
+          eh_combo: prod.ehCombo ?? false,
+          itens_combo: prod.itensCombo ?? null,
+          gera_op_automatica: prod.geraOpAutomatica ?? false,
+          rendimento_receita: prod.rendimentoReceita ?? 1,
+          lote_minimo_producao: prod.loteMinimoProducao ?? null,
+          role_id_producao_padrao: prod.roleIdProducaoPadrao || null,
+          instrucoes_producao: prod.instrucoesProducao || null,
+          atualizado_em: prod.atualizadoEm,
         }).eq('id', id);
+        if (prodErr) console.warn('[Supabase Sync] Erro update produto:', prodErr.message);
       }
     } catch (err: any) {}
 
@@ -5677,10 +6994,14 @@ Se algum campo não for identificado no documento, retorne null para ele.`;
     }
 
     prod.maisUtilizado = !prod.maisUtilizado;
+    prod.atualizadoEm = new Date().toISOString();
     try {
       const supabase = getSupabase();
       if (supabase) {
-        await supabase.from('produtos').update({ mais_utilizado: prod.maisUtilizado }).eq('id', id);
+        await supabase.from('produtos').update({
+          mais_utilizado: prod.maisUtilizado,
+          atualizado_em: prod.atualizadoEm,
+        }).eq('id', id);
       }
     } catch (err: any) {
       console.warn('[Supabase Toggle Favorito] Erro:', err?.message || err);
@@ -5709,7 +7030,8 @@ Se algum campo não for identificado no documento, retorne null para ele.`;
 
     let adicionados = 0;
     let atualizados = 0;
-    const afetados: Produto[] = [];
+    const produtosAfetados: Produto[] = [];
+    const agoraIso = new Date().toISOString();
 
     itens.forEach((item: any) => {
       if (!item.nome) return;
@@ -5732,55 +7054,71 @@ Se algum campo não for identificado no documento, retorne null para ele.`;
       const precoCompleto =
         typeof item.precoCompleto === 'number'
           ? item.precoCompleto
-          : item.permiteVendaCasco || item.tipoVasilhame === 'P13' || item.tipoVasilhame === 'P20L'
-          ? precoRecarga * 2.5
+          : Number.isFinite(Number(item.precoCompleto)) && item.precoCompleto !== undefined && item.precoCompleto !== ''
+          ? Number(item.precoCompleto)
           : precoRecarga;
 
       const categoria = item.categoria || 'CONVENIENCIA';
       const tipoVasilhame = item.tipoVasilhame || 'NENHUM';
       const unidadeMedida = item.unidadeMedida || 'UN';
       const marca = item.marca || 'Conveniência';
+      const rawEstoque = item.estoqueCheio ?? item.estoqueAtual ?? item.estoque;
+      const estoqueInformado = rawEstoque !== undefined && rawEstoque !== null && rawEstoque !== '' ? Math.max(0, Number(rawEstoque) || 0) : 0;
 
       if (prodExistente) {
         prodExistente.nome = nomeLimpo;
+        if (item.codigoBarras !== undefined) prodExistente.codigoBarras = item.codigoBarras ? String(item.codigoBarras).trim() : undefined;
         if (item.marca) prodExistente.marca = marca;
         if (item.unidadeMedida) prodExistente.unidadeMedida = unidadeMedida;
         if (item.categoria) prodExistente.categoria = categoria;
+        if (item.tipoItem) prodExistente.tipoItem = item.tipoItem;
         if (item.tipoVasilhame) prodExistente.tipoVasilhame = tipoVasilhame;
+        if (typeof item.precoCusto === 'number') prodExistente.precoCusto = item.precoCusto;
         prodExistente.precoRecarga = precoRecarga;
         prodExistente.precoCompleto = precoCompleto;
-        if (typeof item.estoqueCheio === 'number') {
-          prodExistente.estoqueCheio = item.estoqueCheio;
-          prodExistente.estoqueAtual = item.estoqueCheio;
+        if (item.precoBalcao !== undefined) prodExistente.precoBalcao = Number(item.precoBalcao) || undefined;
+        if (item.precoAtacado !== undefined) prodExistente.precoAtacado = Number(item.precoAtacado) || undefined;
+        if (item.qtdMinimaAtacado !== undefined) prodExistente.qtdMinimaAtacado = Number(item.qtdMinimaAtacado) || undefined;
+        if (rawEstoque !== undefined && rawEstoque !== null && rawEstoque !== '') {
+          prodExistente.estoqueCheio = estoqueInformado;
+          prodExistente.estoqueAtual = estoqueInformado;
         }
-        if (typeof item.estoqueVazio === 'number') prodExistente.estoqueVazio = item.estoqueVazio;
-        if (typeof item.estoqueMinimo === 'number') prodExistente.estoqueMinimo = item.estoqueMinimo;
+        if (typeof item.estoqueVazio === 'number') prodExistente.estoqueVazio = Math.max(0, item.estoqueVazio);
+        if (typeof item.estoqueMinimo === 'number') prodExistente.estoqueMinimo = Math.max(0, item.estoqueMinimo);
+        if (typeof item.permiteVendaCasco === 'boolean') prodExistente.permiteVendaCasco = item.permiteVendaCasco;
         if (typeof item.maisUtilizado === 'boolean') prodExistente.maisUtilizado = item.maisUtilizado;
-        afetados.push(prodExistente);
+        prodExistente.atualizadoEm = agoraIso;
+        produtosAfetados.push(prodExistente);
         atualizados++;
       } else {
-        const estoqueInicial = Number(item.estoqueCheio ?? item.estoque ?? 20);
         const novoProduto: Produto = {
           id: `prod_erp_${Date.now()}_${Math.random().toString(36).substring(2, 6)}`,
           empresaId: empId,
           codigo: codigoLimpo || `ERP-${Math.floor(10000 + Math.random() * 90000)}`,
+          codigoBarras: item.codigoBarras ? String(item.codigoBarras).trim() : undefined,
           nome: nomeLimpo,
           marca,
+          tipoItem: item.tipoItem || (tipoVasilhame !== 'NENHUM' ? 'PRODUTO_FINAL' : 'REVENDA'),
           unidadeMedida,
           categoria,
           tipoVasilhame,
+          precoCusto: Number(item.precoCusto) || 0,
           precoRecarga,
           precoCompleto,
-          estoqueAtual: estoqueInicial,
-          estoqueCheio: estoqueInicial,
-          estoqueVazio: Number(item.estoqueVazio ?? 0),
-          estoqueMinimo: Number(item.estoqueMinimo ?? 5),
+          precoBalcao: item.precoBalcao != null ? Number(item.precoBalcao) : undefined,
+          precoAtacado: item.precoAtacado != null ? Number(item.precoAtacado) : undefined,
+          qtdMinimaAtacado: item.qtdMinimaAtacado != null ? Number(item.qtdMinimaAtacado) : undefined,
+          estoqueAtual: estoqueInformado,
+          estoqueCheio: estoqueInformado,
+          estoqueVazio: Math.max(0, Number(item.estoqueVazio ?? 0) || 0),
+          estoqueMinimo: Math.max(0, Number(item.estoqueMinimo ?? 5) || 0),
           permiteVendaCasco: item.permiteVendaCasco ?? (tipoVasilhame !== 'NENHUM'),
           maisUtilizado: Boolean(item.maisUtilizado),
           vendasCount: 0,
+          atualizadoEm: agoraIso,
         };
         produtos.push(novoProduto);
-        afetados.push(novoProduto);
+        produtosAfetados.push(novoProduto);
         adicionados++;
       }
     });
@@ -5791,35 +7129,39 @@ Se algum campo não for identificado no documento, retorne null para ele.`;
         if (modoSubstituir) {
           await supabase.from('produtos').delete().eq('empresa_id', empId);
         }
-        if (afetados.length > 0) {
-          await supabase.from('produtos').upsert(
-            afetados.map((p) => ({
-              id: p.id,
-              empresa_id: p.empresaId || empId,
-              codigo: p.codigo,
-              nome: p.nome,
-              marca: p.marca,
-              unidade_medida: p.unidadeMedida,
-              categoria: p.categoria,
-              tipo_item: p.tipoItem || 'REVENDA',
-              tipo_vasilhame: p.tipoVasilhame,
-              preco_custo: p.precoCusto || 0,
-              preco_recarga: p.precoRecarga,
-              preco_completo: p.precoCompleto,
-              estoque_cheio: p.estoqueCheio,
-              estoque_atual: p.estoqueCheio,
-              estoque_vazio: p.estoqueVazio,
-              estoque_minimo: p.estoqueMinimo,
-              permite_venda_casco: Boolean(p.permiteVendaCasco),
-              mais_utilizado: Boolean(p.maisUtilizado),
-              vendas_count: p.vendasCount || 0,
-              ativo: true,
-            }))
-          );
+        if (produtosAfetados.length > 0) {
+          const rows = produtosAfetados.map((p) => ({
+            id: p.id,
+            empresa_id: p.empresaId || empId,
+            codigo: p.codigo,
+            codigo_barras: p.codigoBarras || null,
+            nome: p.nome,
+            marca: p.marca,
+            tipo_item: p.tipoItem || 'REVENDA',
+            unidade_medida: p.unidadeMedida,
+            categoria: p.categoria,
+            tipo_vasilhame: p.tipoVasilhame,
+            preco_custo: p.precoCusto || 0,
+            preco_recarga: p.precoRecarga,
+            preco_completo: p.precoCompleto,
+            preco_balcao: p.precoBalcao ?? null,
+            preco_atacado: p.precoAtacado ?? null,
+            qtd_minima_atacado: p.qtdMinimaAtacado ?? null,
+            estoque_cheio: p.estoqueCheio,
+            estoque_atual: p.estoqueCheio,
+            estoque_vazio: p.estoqueVazio,
+            estoque_minimo: p.estoqueMinimo,
+            permite_venda_casco: p.permiteVendaCasco ?? false,
+            mais_utilizado: p.maisUtilizado ?? false,
+            ativo: true,
+            atualizado_em: agoraIso,
+          }));
+          const { error: importErr } = await supabase.from('produtos').upsert(rows);
+          if (importErr) console.warn('[Supabase Importacao Produtos] Erro:', importErr.message);
         }
       }
     } catch (err: any) {
-      console.warn('[Supabase Importação ERP] Erro:', err?.message || err);
+      console.warn('[Supabase Importacao Produtos] Erro:', err?.message || err);
     }
 
     const prodsTenant = produtos.filter((p) => (p.empresaId || 'emp1') === empId);
@@ -5855,7 +7197,7 @@ Se algum campo não for identificado no documento, retorne null para ele.`;
     res.json({ sucesso: true });
   });
 
-  app.put('/api/produtos/:id/estoque', requireAnyModule('estoque', 'vasilhames'), requirePermission('ajustarEstoque'), (req, res) => {
+  app.put('/api/produtos/:id/estoque', requireAnyModule('estoque', 'vasilhames'), requirePermission('ajustarEstoque'), async (req, res) => {
     const { id } = req.params;
     const empId = getTargetEmpresaId(req);
     const { estoqueCheio, estoqueVazio, motivo, usuarioResponsavel } = req.body;
@@ -5868,12 +7210,13 @@ Se algum campo não for identificado no documento, retorne null para ele.`;
     const deltaCheio = typeof estoqueCheio === 'number' ? estoqueCheio - prod.estoqueCheio : 0;
     const deltaVazio = typeof estoqueVazio === 'number' ? estoqueVazio - prod.estoqueVazio : 0;
 
-    registrarMovimentacaoEstoque({
+    await registrarMovimentacaoEstoque({
       produtoId: prod.id,
+      empresaId: prod.empresaId || empId || 'emp1',
       tipoMovimentacao: 'AJUSTE_MANUAL',
       deltaCheio,
       deltaVazio,
-      usuarioResponsavel: usuarioResponsavel || 'Gerência',
+      usuarioResponsavel: usuarioResponsavel || (req as any).user?.nome || 'Gerência',
       motivo: motivo || 'Ajuste direto no painel de produtos',
     });
 
@@ -5881,9 +7224,7 @@ Se algum campo não for identificado no documento, retorne null para ele.`;
   });
 
   // 3.1 Histórico & Ledger de Movimentações de Estoque e Vasilhames
-  // 3.1 Histórico & Ledger de Movimentações de Estoque e Vasilhames
-  app.get('/api/estoque/movimentacoes', requireAnyModule('estoque', 'vasilhames'), async (req, res) => {
-    await getFreshMovimentacoesEstoque();
+  app.get('/api/estoque/movimentacoes', requireAnyModule('estoque', 'vasilhames'), requirePermission('ajustarEstoque', 'verDashboardGerencial'), (req, res) => {
     const empId = getTargetEmpresaId(req);
     const { produtoId, tipoVasilhame, tipoMovimentacao } = req.query as {
       produtoId?: string;
@@ -5900,9 +7241,8 @@ Se algum campo não for identificado no documento, retorne null para ele.`;
   });
 
   // 3.2 Ajuste Manual / Entrada de Carga de Vasilhames & Gás
-  // 3.2 Ajuste Manual / Entrada de Carga de Vasilhames & Gás
-  app.post('/api/estoque/ajustar', requireAnyModule('estoque', 'vasilhames'), requirePermission('ajustarEstoque'), (req, res) => {
-    const { produtoId, tipoMovimentacao, quantidadeCheio, quantidadeVazio, motivo, usuarioResponsavel } = req.body;
+  app.post('/api/estoque/ajustar', requireAnyModule('estoque', 'vasilhames'), requirePermission('ajustarEstoque'), async (req, res) => {
+    const { produtoId, tipoMovimentacao, operacao, direcao, quantidadeCheio, quantidadeVazio, motivo, usuarioResponsavel } = req.body;
     const empId = getTargetEmpresaId(req);
     const prod = produtos.find((p) => p.id === produtoId);
     if (!prod) return res.status(404).json({ error: 'Produto não encontrado' });
@@ -5912,23 +7252,42 @@ Se algum campo não for identificado no documento, retorne null para ele.`;
 
     const qtdCheio = Number(quantidadeCheio) || 0;
     const qtdVazio = Number(quantidadeVazio) || 0;
+    const opNorm = String(operacao || '').trim().toUpperCase();
+    const dirNorm = String(direcao || '').trim().toUpperCase();
+    const tipoNorm = String(tipoMovimentacao || 'AJUSTE_MANUAL').trim().toUpperCase();
 
-    let deltaCheio = qtdCheio;
-    let deltaVazio = qtdVazio;
-    if (tipoMovimentacao === 'ENTRADA') {
-      deltaCheio = qtdCheio;
-      deltaVazio = -qtdVazio;
-    } else if (tipoMovimentacao === 'DEVOLUCAO_AVARIA' || tipoMovimentacao === 'PERDA' || tipoMovimentacao === 'SAIDA') {
+    let deltaCheio = 0;
+    let deltaVazio = 0;
+
+    if (typeof req.body?.deltaCheio === 'number' || typeof req.body?.deltaVazio === 'number') {
+      deltaCheio = Number(req.body.deltaCheio || 0);
+      deltaVazio = Number(req.body.deltaVazio || 0);
+    } else if (opNorm === 'DEFINIR' || opNorm === 'CONTAGEM' || dirNorm === 'DEFINIR') {
+      deltaCheio = quantidadeCheio !== undefined ? qtdCheio - (prod.estoqueCheio ?? 0) : 0;
+      deltaVazio = quantidadeVazio !== undefined ? qtdVazio - (prod.estoqueVazio ?? 0) : 0;
+    } else if (tipoNorm === 'ENTRADA' && dirNorm !== 'SUBTRAIR' && opNorm !== 'SUBTRAIR') {
+      // Entrada de carga: entram cheios e saem vazios devolvidos à envasadora
+      deltaCheio = Math.abs(qtdCheio);
+      deltaVazio = -Math.abs(qtdVazio);
+    } else if (tipoNorm === 'DEVOLUCAO_AVARIA' || tipoNorm === 'PERDA' || tipoNorm === 'SAIDA_VENDA' || tipoNorm === 'CONSUMO_PRODUCAO' || dirNorm === 'SUBTRAIR' || opNorm === 'SUBTRAIR' || opNorm === 'SAIDA' || opNorm === 'REMOVER') {
+      // Descarte de avaria / perda / subtração: nunca soma vazios nem cheios
       deltaCheio = -Math.abs(qtdCheio);
       deltaVazio = -Math.abs(qtdVazio);
+    } else if (dirNorm === 'SOMAR' || opNorm === 'SOMAR' || opNorm === 'ADICIONAR' || opNorm === 'ENTRADA') {
+      deltaCheio = Math.abs(qtdCheio);
+      deltaVazio = Math.abs(qtdVazio);
+    } else {
+      deltaCheio = qtdCheio;
+      deltaVazio = qtdVazio;
     }
 
-    const mov = registrarMovimentacaoEstoque({
+    const mov = await registrarMovimentacaoEstoque({
       produtoId: prod.id,
-      tipoMovimentacao: tipoMovimentacao || 'AJUSTE_MANUAL',
+      empresaId: prod.empresaId || empId || 'emp1',
+      tipoMovimentacao: (tipoMovimentacao || 'AJUSTE_MANUAL') as TipoMovimentacaoEstoque,
       deltaCheio,
       deltaVazio,
-      usuarioResponsavel: usuarioResponsavel || 'Gerência',
+      usuarioResponsavel: usuarioResponsavel || (req as any).user?.nome || 'Gerência',
       motivo: motivo || 'Ajuste manual de estoque',
     });
 
@@ -5937,13 +7296,12 @@ Se algum campo não for identificado no documento, retorne null para ele.`;
 
   // 3.3 Ficha Técnica / Estrutura de Produtos (BOM)
   app.get('/api/produtos/:id/estrutura', requireModule('producao'), async (req, res) => {
-    await getFreshProdutosEstruturas();
     const { id } = req.params;
     const empId = getTargetEmpresaId(req);
     const itens = produtosEstruturas.filter(
-      (e) => e.produtoPaiId === id && (!empId || (e.empresaId || 'emp1') === empId)
+      (e) => e.produtoPaiId === id && (!empId || belongsToTenant(e.empresaId, empId))
     ).map((it) => {
-      const ins = produtos.find((p) => p.id === it.insumoId);
+      const ins = produtos.find((p) => p.id === it.insumoId && belongsToTenant(p.empresaId, it.empresaId || empId));
       return {
         ...it,
         insumoNome: ins ? ins.nome : it.insumoNome || 'Insumo',
@@ -5953,7 +7311,7 @@ Se algum campo não for identificado no documento, retorne null para ele.`;
     res.json(itens);
   });
 
-  app.post('/api/produtos/:id/estrutura', requireModule('producao'), requirePermission('ajustarEstoque', 'acessarCadastros'), async (req, res) => {
+  app.post('/api/produtos/:id/estrutura', requireModule('producao'), requirePermission('emitirPedidos', 'ajustarEstoque'), async (req, res) => {
     const { id } = req.params;
     const empId = getTargetEmpresaId(req) || 'emp1';
     const { itens } = req.body;
@@ -5975,16 +7333,27 @@ Se algum campo não for identificado no documento, retorne null para ele.`;
       (e) => e.produtoPaiId !== id || !belongsToTenant(e.empresaId, empId)
     );
 
-    const novosItens: ItemEstruturaProduto[] = itens.map((it: any, idx: number) => ({
-      id: it.id || `est_${id}_${Date.now()}_${idx}`,
-      empresaId: empId,
-      produtoPaiId: id,
-      insumoId: it.insumoId,
-      quantidadeNecessaria: Number(it.quantidadeNecessaria) || 1,
-      unidadeMedida: it.unidadeMedida || 'UN',
-      custoEstimado: Number(it.custoEstimado) || 0,
-      criadoEm: new Date().toISOString()
-    }));
+    const novosItens: ItemEstruturaProduto[] = itens.map((it: any, idx: number) => {
+      const rendLote = Math.max(0.0001, Number(it.rendimentoLote ?? prodPai.rendimentoReceita ?? 1) || 1);
+      const perdaPct = Math.max(0, Number(it.perdaPercentual ?? 0) || 0);
+      const bruta = it.quantidadeBrutaLote != null ? Number(it.quantidadeBrutaLote) : Number(it.quantidadeNecessaria) * rendLote;
+      const qtdUnit = it.quantidadeNecessaria != null && Number(it.quantidadeNecessaria) > 0
+        ? Number(it.quantidadeNecessaria)
+        : Number(((bruta / rendLote) * (1 + perdaPct / 100)).toFixed(4));
+      return {
+        id: it.id || `est_${id}_${Date.now()}_${idx}`,
+        empresaId: empId,
+        produtoPaiId: id,
+        insumoId: it.insumoId,
+        quantidadeNecessaria: qtdUnit || 1,
+        quantidadeBrutaLote: bruta,
+        rendimentoLote: rendLote,
+        perdaPercentual: perdaPct,
+        unidadeMedida: it.unidadeMedida || 'UN',
+        custoEstimado: Number(it.custoEstimado) || 0,
+        criadoEm: new Date().toISOString()
+      };
+    });
 
     produtosEstruturas.push(...novosItens);
 
@@ -6003,6 +7372,9 @@ Se algum campo não for identificado no documento, retorne null para ele.`;
             produto_pai_id: ni.produtoPaiId,
             insumo_id: ni.insumoId,
             quantidade_necessaria: ni.quantidadeNecessaria,
+            quantidade_bruta_lote: ni.quantidadeBrutaLote ?? null,
+            rendimento_lote: ni.rendimentoLote ?? 1,
+            perda_percentual: ni.perdaPercentual ?? 0,
             unidade_medida: ni.unidadeMedida,
             custo_estimado: ni.custoEstimado
           })));
@@ -6016,28 +7388,12 @@ Se algum campo não for identificado no documento, retorne null para ele.`;
   });
 
   // 3.4 Ordens de Produção (OP)
-  let opCounter = 2000;
-  async function gerarProximoNumeroOp(empresaId?: string): Promise<string> {
-    await getFreshOrdensProducao();
-    let maior = opCounter;
-    for (const op of ordensProducao) {
-      if (empresaId && (op.empresaId || 'emp1') !== empresaId) continue;
-      const m = String(op.numeroOp || '').match(/\d+/);
-      if (m) {
-        const n = parseInt(m[0], 10);
-        if (n >= maior && n < 1000000) maior = n;
-      }
-    }
-    opCounter = maior + 1;
-    return `#OP-${opCounter}`;
-  }
-
   app.get('/api/producao/ordens', requireModule('producao'), async (req, res) => {
     const empId = getTargetEmpresaId(req);
-    await Promise.all([getFreshOrdensProducao(), getFreshRoles(), getFreshUserRoleAssignments(), getFreshUsuarios()]);
+    await Promise.all([getFreshRoles(), getFreshUserRoleAssignments(), getFreshUsuarios()]);
     const lista = empId ? ordensProducao.filter((op) => (op.empresaId || 'emp1') === empId) : [...ordensProducao];
     const enriquecidas = lista.map((op) => {
-      const role = op.roleId ? roles.find((r) => r.id === op.roleId) : undefined;
+      const role = op.roleId ? roles.find((r) => r.id === op.roleId && belongsToTenant(r.empresaId, op.empresaId)) : undefined;
       // Para OPs concluídas/canceladas, resolve o ocupante na data de conclusão/referência; para abertas, usa agora
       const targetDate =
         op.status === 'CONCLUIDA' || op.status === 'CANCELADA'
@@ -6059,7 +7415,19 @@ Se algum campo não for identificado no documento, retorne null para ele.`;
     res.json(enriquecidas);
   });
 
-  app.post('/api/producao/ordens', requireModule('producao'), requirePermission('ajustarEstoque', 'acessarCadastros'), async (req: any, res) => {
+  app.get('/api/producao/produtos-com-composicao', requireModule('producao'), async (req, res) => {
+    const empId = getTargetEmpresaId(req);
+    const ids = [
+      ...new Set(
+        produtosEstruturas
+          .filter((item) => (!empId || belongsToTenant(item.empresaId, empId)) && Number(item.quantidadeNecessaria) > 0)
+          .map((item) => item.produtoPaiId)
+      ),
+    ];
+    res.json({ ids });
+  });
+
+  app.post('/api/producao/ordens', requireModule('producao'), requirePermission('emitirPedidos', 'ajustarEstoque'), async (req: any, res) => {
     try {
       const empId = getTargetEmpresaId(req) || 'emp1';
       const {
@@ -6081,12 +7449,19 @@ Se algum campo não for identificado no documento, retorne null para ele.`;
         return res.status(404).json({ error: 'Produto acabado / a produzir não encontrado' });
       }
 
-      const selectedRole = roleId ? roles.find((r) => r.id === roleId && r.empresaId === empId) : undefined;
+      const receitas = produtosEstruturas.filter((e) => e.produtoPaiId === prod.id && belongsToTenant(e.empresaId, empId));
+      if (receitas.length === 0) {
+        return res.status(400).json({ error: 'Só é possível gerar ordem de produção para produtos que possuem composição.' });
+      }
+
+      const roleIdEfetivo = roleId || prod.roleIdProducaoPadrao || undefined;
+      const selectedRole = roleIdEfetivo ? roles.find((r) => r.id === roleIdEfetivo && r.empresaId === empId) : undefined;
       const holder = selectedRole ? getRoleHolderAtDate(selectedRole.id, new Date(), empId) : null;
+      const obsEfetiva = (observacoes && String(observacoes).trim()) || prod.instrucoesProducao || '';
 
       const numeroOp = await gerarProximoNumeroOp(empId);
-      const opId = `op_${Date.now()}`;
-      const qtdPlan = Number(quantidadePlanejada) || 1;
+      const opId = `op_${Date.now()}_${Math.random().toString(36).substring(2, 6)}`;
+      const qtdPlan = Math.max(0.01, Number(quantidadePlanejada) || 1);
 
       const novaOp: OrdemProducao = {
         id: opId,
@@ -6101,7 +7476,7 @@ Se algum campo não for identificado no documento, retorne null para ele.`;
         produtoNome: prod.nome,
         quantidadePlanejada: qtdPlan,
         quantidadeProduzida: 0,
-        unidadeMedida,
+        unidadeMedida: prod.unidadeMedida || unidadeMedida || 'UN',
         dataPrevisaoEntrega: dataPrevisaoEntrega || undefined,
         status: 'PLANEJADA',
         tipoOrigem,
@@ -6113,25 +7488,50 @@ Se algum campo não for identificado no documento, retorne null para ele.`;
         responsavelId: holder?.userId || req.user?.id,
         responsavelNome: selectedRole ? `${selectedRole.name}${holder ? ` (${holder.userName})` : ''}` : responsavelNome,
         createdByUserId: req.user?.id,
-        observacoes: observacoes || '',
+        observacoes: obsEfetiva,
         criadoEm: new Date().toISOString()
       };
 
-      // Explosão de insumos com base na Ficha Técnica do produto
-      const receitas = produtosEstruturas.filter((e) => e.produtoPaiId === prod.id);
       const insumosOp: InsumoOrdemProducao[] = receitas.map((r, idx) => {
-        const insumoProd = produtos.find((p) => p.id === r.insumoId);
+        const insumoProd = produtos.find((p) => p.id === r.insumoId && belongsToTenant(p.empresaId, empId));
         return {
           id: `op_ins_${opId}_${idx}`,
+          empresaId: empId,
           ordemProducaoId: opId,
           insumoId: r.insumoId,
           insumoNome: insumoProd ? insumoProd.nome : 'Ingrediente',
-          quantidadeNecessaria: r.quantidadeNecessaria * qtdPlan,
+          quantidadeNecessaria: Number((r.quantidadeNecessaria * qtdPlan).toFixed(4)),
           quantidadeUtilizada: 0,
           unidadeMedida: r.unidadeMedida,
           baixado: false
         };
       });
+
+      // Ao abrir a OP (PLANEJADA), insumos já ficam comprometidos — valida disponibilidade agora
+      if (insumosOp.length > 0) {
+        const checkInsumos = validarDisponibilidadeItens(
+          insumosOp.map((ins) => ({
+            produtoId: ins.insumoId,
+            quantidade: ins.quantidadeNecessaria,
+            nomeProduto: ins.insumoNome,
+          })),
+          produtos.filter((p) => belongsToTenant(p.empresaId, empId)),
+          montarFonteCompromisso({
+            empId,
+            pedidos,
+            ordensProducao,
+            ordensProducaoInsumos,
+            belongsToTenant,
+          })
+        );
+        if (!checkInsumos.ok) {
+          return res.status(409).json({
+            error: `Insumos insuficientes para abrir a OP: ${checkInsumos.erros.join(' ')}`,
+            codigo: 'ESTOQUE_INSUFICIENTE',
+            detalhes: checkInsumos.detalhes,
+          });
+        }
+      }
 
       ordensProducao.unshift(novaOp);
       ordensProducaoInsumos.push(...insumosOp);
@@ -6187,15 +7587,24 @@ Se algum campo não for identificado no documento, retorne null para ele.`;
     }
   });
 
-  app.put('/api/producao/ordens/:id/status', requireModule('producao'), requirePermission('ajustarEstoque', 'acessarCadastros'), async (req, res) => {
+  app.put('/api/producao/ordens/:id/status', requireModule('producao'), requirePermission('emitirPedidos', 'ajustarEstoque'), async (req, res) => {
     const { id } = req.params;
     const { status, quantidadeProduzida } = req.body;
     const empId = getTargetEmpresaId(req);
-    const op = ordensProducao.find((o) => o.id === id && (!empId || (o.empresaId || 'emp1') === empId));
+    const op = ordensProducao.find((o) => o.id === id && (!empId || belongsToTenant(o.empresaId, empId)));
 
     if (!op) return res.status(404).json({ error: 'Ordem de Produção não encontrada' });
-    if (op.status === 'CONCLUIDA' || op.status === 'CANCELADA') {
-      return res.status(400).json({ error: `Ordem ${op.numeroOp} já está ${op.status} e não pode ser reprocessada.` });
+
+    const proximos = TRANSICOES_OP[op.status] || [];
+    if (!proximos.includes(status)) {
+      return res.status(400).json({
+        error:
+          op.status === 'CONCLUIDA'
+            ? 'Esta Ordem de Produção já foi concluída e não pode ser alterada.'
+            : op.status === 'CANCELADA'
+            ? 'Ordem de Produção cancelada não pode ter o status alterado.'
+            : `Não é possível passar de ${op.status} para ${status}.`,
+      });
     }
 
     op.status = status;
@@ -6204,39 +7613,56 @@ Se algum campo não for identificado no documento, retorne null para ele.`;
       op.iniciadoEm = new Date().toISOString();
     }
 
+    const insumos = ordensProducaoInsumos.filter((ins) => ins.ordemProducaoId === op.id);
     if (status === 'CONCLUIDA') {
       op.concluidoEm = new Date().toISOString();
-      op.quantidadeProduzida = Number(quantidadeProduzida) || op.quantidadePlanejada;
+      const qtdFinal = Number(quantidadeProduzida) > 0 ? Number(quantidadeProduzida) : op.quantidadePlanejada;
+      op.quantidadeProduzida = qtdFinal;
 
-      // 1. Dá baixa automática nos insumos e registra movimentação de consumo
-      const insumos = ordensProducaoInsumos.filter((ins) => ins.ordemProducaoId === op.id);
-      for (const ins of insumos) {
+      // 1. Dá baixa automática nos insumos apenas via registrarMovimentacaoEstoque (se habilitado na empresa)
+      const empOp = empresas.find((e) => e.id === op.empresaId);
+      if (empOp?.configuracoes?.baixarInsumosAoConcluirOp !== false) {
+        for (const ins of insumos) {
         if (!ins.baixado) {
           ins.baixado = true;
+          ins.empresaId = ins.empresaId || op.empresaId;
           ins.quantidadeUtilizada = ins.quantidadeNecessaria;
-          const insProd = produtos.find((p) => p.id === ins.insumoId);
+          const insProd = produtos.find((p) => p.id === ins.insumoId && belongsToTenant(p.empresaId, op.empresaId));
           if (insProd) {
-            registrarMovimentacaoEstoque({
-              produtoId: insProd.id,
-              tipoMovimentacao: 'CONSUMO_PRODUCAO',
-              deltaCheio: -ins.quantidadeNecessaria,
-              deltaVazio: 0,
-              motivo: `Consumo na OP ${op.numeroOp} (${op.produtoNome})`,
-              usuarioResponsavel: (req as any).user?.nome || 'Produção'
-            });
+            const qtdEstoque = quantidadeNaUnidadeEstoque(
+              ins.quantidadeNecessaria,
+              ins.unidadeMedida,
+              insProd.unidadeMedida
+            );
+            if (qtdEstoque > 0) {
+              await registrarMovimentacaoEstoque({
+                produtoId: insProd.id,
+                empresaId: op.empresaId,
+                tipoMovimentacao: 'CONSUMO_PRODUCAO',
+                deltaCheio: -qtdEstoque,
+                deltaVazio: 0,
+                ordemProducaoId: op.id,
+                executedByUserId: op.executedByUserId,
+                motivo: `Consumo na OP ${op.numeroOp} (${op.produtoNome}): ${ins.quantidadeNecessaria} ${ins.unidadeMedida}`,
+                usuarioResponsavel: (req as any).user?.nome || 'Produção'
+              });
+            }
           }
         }
       }
+      }
 
-      // 2. Incrementa estoque do produto final acabado
-      const prodFinal = produtos.find((p) => p.id === op.produtoId);
+      // 2. Incrementa estoque do produto final acabado apenas via registrarMovimentacaoEstoque (sem dupla soma)
+      const prodFinal = produtos.find((p) => p.id === op.produtoId && belongsToTenant(p.empresaId, op.empresaId));
       if (prodFinal) {
-        const qtdFinal = op.quantidadeProduzida;
-        registrarMovimentacaoEstoque({
+        await registrarMovimentacaoEstoque({
           produtoId: prodFinal.id,
+          empresaId: op.empresaId,
           tipoMovimentacao: 'ENTRADA',
           deltaCheio: qtdFinal,
           deltaVazio: 0,
+          ordemProducaoId: op.id,
+          executedByUserId: op.executedByUserId,
           motivo: `Conclusão da OP ${op.numeroOp} (${qtdFinal} ${op.unidadeMedida})`,
           usuarioResponsavel: (req as any).user?.nome || 'Produção'
         });
@@ -6255,9 +7681,13 @@ Se algum campo não for identificado no documento, retorne null para ele.`;
         }).eq('id', op.id);
 
         if (status === 'CONCLUIDA') {
-          await supabase.from('ordens_producao_insumos').update({
-            baixado: true
-          }).eq('ordem_producao_id', op.id);
+          for (const ins of insumos) {
+            await supabase.from('ordens_producao_insumos').update({
+              baixado: ins.baixado,
+              quantidade_utilizada: ins.quantidadeUtilizada,
+              empresa_id: op.empresaId,
+            }).eq('id', ins.id);
+          }
         }
       }
     } catch (e: any) {
@@ -6268,64 +7698,62 @@ Se algum campo não for identificado no documento, retorne null para ele.`;
       sucesso: true,
       ordem: {
         ...op,
-        insumos: ordensProducaoInsumos.filter((ins) => ins.ordemProducaoId === op.id)
+        insumos
       }
     });
   });
 
-  app.delete('/api/producao/ordens/:id', requireModule('producao'), requirePermission('ajustarEstoque', 'acessarCadastros'), async (req, res) => {
+  app.delete('/api/producao/ordens/:id', requireModule('producao'), requirePermission('emitirPedidos', 'ajustarEstoque'), async (req, res) => {
     const { id } = req.params;
     const empId = getTargetEmpresaId(req);
-    const index = ordensProducao.findIndex((o) => o.id === id && (!empId || (o.empresaId || 'emp1') === empId));
-    if (index === -1) return res.status(404).json({ error: 'Ordem de Produção não encontrada' });
+    const op = ordensProducao.find((o) => o.id === id && (!empId || belongsToTenant(o.empresaId, empId)));
+    if (!op) return res.status(404).json({ error: 'Ordem de Produção não encontrada' });
+    if (op.status === 'CONCLUIDA') {
+      return res.status(400).json({ error: 'Ordem concluída não pode ser cancelada: o estoque já foi movimentado.' });
+    }
+    if (op.status === 'CANCELADA') {
+      return res.status(400).json({ error: 'Esta ordem já está cancelada.' });
+    }
 
-    ordensProducao.splice(index, 1);
-    ordensProducaoInsumos = ordensProducaoInsumos.filter((ins) => ins.ordemProducaoId !== id);
+    op.status = 'CANCELADA';
+    op.observacoes = `${op.observacoes ? `${op.observacoes} | ` : ''}Cancelada manualmente.`.trim();
 
     try {
       const supabase = getSupabase();
       if (supabase) {
-        await supabase.from('ordens_producao_insumos').delete().eq('ordem_producao_id', id);
-        await supabase.from('ordens_producao').delete().eq('id', id);
+        await supabase.from('ordens_producao').update({
+          status: 'CANCELADA',
+          observacoes: op.observacoes,
+        }).eq('id', op.id);
       }
-    } catch (e: any) {}
+    } catch (e: any) {
+      console.warn('[Supabase OP Cancel] Erro:', e?.message || e);
+    }
 
-    res.json({ sucesso: true });
+    res.json({ sucesso: true, ordem: op });
   });
 
   // 3.5 Movimentação de Estoque Geral (Entrada/Saída/Perda/Ajuste)
   app.post('/api/estoque/movimentar', requireModule('estoque'), requirePermission('ajustarEstoque'), async (req, res) => {
     const { produtoId, tipoMovimentacao, quantidade, motivo, usuarioResponsavel } = req.body;
     const empId = getTargetEmpresaId(req);
-    const prod = produtos.find((p) => p.id === produtoId && (!empId || (p.empresaId || 'emp1') === empId));
+    const prod = produtos.find((p) => p.id === produtoId && (!empId || belongsToTenant(p.empresaId, empId)));
     if (!prod) return res.status(404).json({ error: 'Produto não encontrado' });
 
     const qtd = Number(quantidade) || 0;
     if (qtd <= 0) return res.status(400).json({ error: 'Quantidade deve ser maior que zero' });
 
     const delta = (tipoMovimentacao === 'ENTRADA' || tipoMovimentacao === 'DEVOLUCAO') ? qtd : -qtd;
-    const ant = prod.estoqueAtual ?? prod.estoqueCheio ?? 0;
-    prod.estoqueAtual = Math.max(0, ant + delta);
-    prod.estoqueCheio = Math.max(0, (prod.estoqueCheio || 0) + delta);
 
-    const mov = registrarMovimentacaoEstoque({
+    const mov = await registrarMovimentacaoEstoque({
       produtoId: prod.id,
+      empresaId: prod.empresaId || empId || 'emp1',
       tipoMovimentacao: tipoMovimentacao || 'AJUSTE_MANUAL',
       deltaCheio: delta,
       deltaVazio: 0,
       usuarioResponsavel: usuarioResponsavel || (req as any).user?.nome || 'Operador',
       motivo: motivo || 'Movimentação avulsa de estoque'
     });
-
-    try {
-      const supabase = getSupabase();
-      if (supabase) {
-        await supabase.from('produtos').update({
-          estoque_atual: prod.estoqueAtual,
-          estoque_cheio: prod.estoqueCheio
-        }).eq('id', prod.id);
-      }
-    } catch (e) {}
 
     res.json({ sucesso: true, produto: prod, movimentacao: mov });
   });
@@ -6357,17 +7785,18 @@ Se algum campo não for identificado no documento, retorne null para ele.`;
   app.post('/api/clientes', requirePermission('acessarCadastros', 'emitirPedidos'), async (req, res) => {
     const dados = req.body;
     const empId = getTargetEmpresaId(req) || dados.empresaId || 'emp1';
-    const bairro = bairros.find((b) => b.id === dados.bairroId) || bairros[0];
+    const bairrosTenant = bairros.filter((b) => belongsToTenant(b.empresaId, empId));
+    const bairro = bairrosTenant.find((b) => b.id === dados.bairroId) || bairrosTenant[0] || bairros[0];
     const novoCliente: Cliente = {
       id: dados.id || `c_${Date.now()}`,
       empresaId: empId,
       nome: dados.nome,
-      telefone: String(dados.telefone || '').trim() || '(00) 00000-0000',
+      telefone: dados.telefone,
       cpfCnpj: dados.cpfCnpj || '',
       email: dados.email || '',
       cep: dados.cep || '',
-      endereco: String(dados.endereco || '').trim() || 'Não informado',
-      numero: String(dados.numero || '').trim() || 'S/N',
+      endereco: dados.endereco,
+      numero: dados.numero,
       complemento: dados.complemento || '',
       bairroId: bairro ? bairro.id : 'b1',
       bairroNome: bairro ? bairro.nome : 'Centro',
@@ -6444,7 +7873,7 @@ Se algum campo não for identificado no documento, retorne null para ele.`;
     if (dados.cidade !== undefined) cliente.cidade = dados.cidade;
     if (dados.estado !== undefined) cliente.estado = dados.estado;
     if (dados.bairroId !== undefined) {
-      const b = bairros.find((bx) => bx.id === dados.bairroId);
+      const b = bairros.find((bx) => bx.id === dados.bairroId && (!empId || belongsToTenant(bx.empresaId, empId)));
       if (b) {
         cliente.bairroId = b.id;
         cliente.bairroNome = b.nome;
@@ -6508,7 +7937,7 @@ Se algum campo não for identificado no documento, retorne null para ele.`;
     res.json(cliente);
   });
 
-  app.post('/api/clientes/:id/liquidar-fiado', requirePermission('emitirPedidos', 'realizarAcertoCaixa', 'verDashboardGerencial'), async (req, res) => {
+  app.post('/api/clientes/:id/liquidar-fiado', requirePermission('gerenciarContasReceber', 'realizarAcertoCaixa', 'emitirPedidos'), async (req, res) => {
     const { id } = req.params;
     const empId = getTargetEmpresaId(req);
     const cliente = clientes.find((c) => c.id === id);
@@ -6531,6 +7960,11 @@ Se algum campo não for identificado no documento, retorne null para ele.`;
     const novoSaldo = Number(Math.max(0, saldoAnterior - valorAbatido).toFixed(2));
     const formaPagamento: FormaPagamento = req.body?.formaPagamento || 'DINHEIRO';
     const usuarioResponsavel = (req as any).user?.nome || req.body?.usuarioResponsavel || 'Atendente Balcão';
+    const tenantId = cliente.empresaId || empId || 'emp1';
+    const observacao = req.body?.observacao ? String(req.body.observacao) : undefined;
+    const caixaBalcaoAberto = caixasBalcao.find(
+      (c) => belongsToTenant(c.empresaId, tenantId) && c.status === 'ABERTO'
+    );
     cliente.saldoDevedor = novoSaldo;
 
     // Atualiza referência do cliente dentro dos pedidos em memória
@@ -6540,20 +7974,20 @@ Se algum campo não for identificado no documento, retorne null para ele.`;
       }
     });
 
-    const caixaAtivoFiado = caixasBalcao.find(
-      (c) => (c.empresaId || 'emp1') === (cliente.empresaId || empId || 'emp1') && c.status === 'ABERTO'
-    );
-    const recebimento = {
+    const recebimento: RecebimentoFiado = {
       id: `rec_fiado_${Date.now()}_${Math.random().toString(36).substring(2, 6)}`,
-      empresaId: cliente.empresaId || empId || 'emp1',
+      empresaId: tenantId,
       clienteId: cliente.id,
       clienteNome: cliente.nome,
+      pedidoId: req.body?.pedidoId || undefined,
       valorAbatido,
       saldoAnterior,
       saldoAtual: novoSaldo,
       formaPagamento,
+      observacao,
+      usuarioId: (req as any).user?.id,
       usuarioResponsavel,
-      caixaBalcaoId: caixaAtivoFiado?.id,
+      caixaBalcaoId: req.body?.caixaBalcaoId || caixaBalcaoAberto?.id,
       criadoEm: new Date().toISOString(),
     };
     recebimentosFiado.unshift(recebimento);
@@ -6563,26 +7997,20 @@ Se algum campo não for identificado no documento, retorne null para ele.`;
       const supabase = getSupabase();
       if (supabase) {
         await supabase.from('clientes').update({ saldo_devedor: novoSaldo }).eq('id', cliente.id);
-        const { error: errRec } = await supabase.from('recebimentos_fiado').insert([
-          {
-            id: recebimento.id,
-            empresa_id: recebimento.empresaId,
-            cliente_id: recebimento.clienteId,
-            cliente_nome: recebimento.clienteNome,
-            valor: recebimento.valorAbatido,
-            valor_abatido: recebimento.valorAbatido,
-            saldo_anterior: recebimento.saldoAnterior,
-            saldo_atual: recebimento.saldoAtual,
-            forma_pagamento: recebimento.formaPagamento,
-            usuario_id: (req as any).user?.id || null,
-            usuario_nome: recebimento.usuarioResponsavel,
-            usuario_responsavel: recebimento.usuarioResponsavel,
-            caixa_balcao_id: recebimento.caixaBalcaoId || null,
-            observacao: req.body?.observacao || null,
-            criado_em: recebimento.criadoEm,
-          },
-        ]);
-        if (errRec) console.warn('[Supabase Liquidar Fiado] Erro insert:', errRec.message);
+        await supabase.from('recebimentos_fiado').insert([{
+          id: recebimento.id,
+          empresa_id: recebimento.empresaId,
+          cliente_id: recebimento.clienteId,
+          cliente_nome: recebimento.clienteNome,
+          pedido_id: recebimento.pedidoId || null,
+          valor: recebimento.valorAbatido,
+          forma_pagamento: recebimento.formaPagamento,
+          observacao: recebimento.observacao || `Saldo ${saldoAnterior.toFixed(2)} -> ${novoSaldo.toFixed(2)}`,
+          usuario_id: recebimento.usuarioId || null,
+          usuario_nome: recebimento.usuarioResponsavel || null,
+          caixa_balcao_id: recebimento.caixaBalcaoId || null,
+          criado_em: recebimento.criadoEm,
+        }]);
       }
     } catch (err: any) {
       console.warn('[Supabase Liquidar Fiado] Erro:', err?.message || err);
@@ -6599,35 +8027,8 @@ Se algum campo não for identificado no documento, retorne null para ele.`;
     });
   });
 
-  app.get('/api/financeiro/recebimentos-fiado', requirePermission('realizarAcertoCaixa', 'verDashboardGerencial', 'emitirPedidos'), async (req, res) => {
+  app.get('/api/financeiro/recebimentos-fiado', requirePermission('gerenciarContasReceber', 'verDashboardGerencial', 'realizarAcertoCaixa', 'emitirPedidos'), (req, res) => {
     const empId = getTargetEmpresaId(req);
-    try {
-      const supabase = getSupabase();
-      if (supabase) {
-        let q = supabase.from('recebimentos_fiado').select('*').order('criado_em', { ascending: false }).limit(500);
-        if (empId) q = q.eq('empresa_id', empId);
-        const { data, error } = await q;
-        if (!error && Array.isArray(data)) {
-          const mapped = data.map((r: any) => ({
-            id: r.id,
-            empresaId: r.empresa_id || 'emp1',
-            clienteId: r.cliente_id,
-            clienteNome: r.cliente_nome,
-            valorAbatido: Number(r.valor_abatido || r.valor || 0),
-            saldoAnterior: Number(r.saldo_anterior || 0),
-            saldoAtual: Number(r.saldo_atual || 0),
-            formaPagamento: r.forma_pagamento || 'DINHEIRO',
-            usuarioResponsavel: r.usuario_responsavel || r.usuario_nome || 'Atendente',
-            criadoEm: r.criado_em,
-          }));
-          const idsDb = new Set(mapped.map((m) => m.id));
-          const pendentesMemoria = recebimentosFiado.filter(
-            (r) => !idsDb.has(r.id) && (!empId || (r.empresaId || 'emp1') === empId)
-          );
-          return res.json([...pendentesMemoria, ...mapped]);
-        }
-      }
-    } catch {}
     const lista = empId
       ? recebimentosFiado.filter((r) => (r.empresaId || 'emp1') === empId)
       : recebimentosFiado;
@@ -6704,10 +8105,10 @@ Se algum campo não for identificado no documento, retorne null para ele.`;
     const empId = getTargetEmpresaId(req);
     await vincularEntregadoresAoRh(empId);
     const lista = empId ? eList.filter((e) => (e.empresaId || 'emp1') === empId) : eList;
-    // Recalcular contador de pedidos ativos
+    // Recalcular contador de pedidos ativos (apenas EM_ROTA)
     lista.forEach((ent) => {
       ent.pedidosAtivosCount = pList.filter(
-        (p) => (!empId || (p.empresaId || 'emp1') === empId) && p.entregadorId === ent.id && (p.status === 'EM_ROTA' || p.status === 'ENTREGUE')
+        (p) => (!empId || (p.empresaId || 'emp1') === empId) && p.entregadorId === ent.id && p.status === 'EM_ROTA'
       ).length;
     });
     res.json(lista);
@@ -6751,9 +8152,8 @@ Se algum campo não for identificado no documento, retorne null para ele.`;
           ...mapEntregadorToDb(novoEntregador),
           capacidade_p13: novoEntregador.capacidadeP13 ?? 10,
           capacidade_p20l: novoEntregador.capacidadeP20l ?? 10,
-          ativo: true
+          ativo: true,
         }]);
-        
       }
     } catch (err: any) {
       console.warn('[Supabase Sync] Erro entregador:', err?.message || err);
@@ -6778,7 +8178,6 @@ Se algum campo não for identificado no documento, retorne null para ele.`;
     if (dados.placa !== undefined) ent.placa = dados.placa.toUpperCase();
     if (dados.capacidadeP13 !== undefined) ent.capacidadeP13 = Number(dados.capacidadeP13) > 0 ? Number(dados.capacidadeP13) : undefined;
     if (dados.capacidadeP20l !== undefined) ent.capacidadeP20l = Number(dados.capacidadeP20l) > 0 ? Number(dados.capacidadeP20l) : undefined;
-    if (dados.capacidadeP45 !== undefined) ent.capacidadeP45 = Number(dados.capacidadeP45) > 0 ? Number(dados.capacidadeP45) : undefined;
     if (dados.status !== undefined) ent.status = dados.status;
     if (dados.bateriaNivel !== undefined) ent.bateriaNivel = Number(dados.bateriaNivel);
     if (dados.cpf !== undefined) ent.cpf = dados.cpf;
@@ -6804,7 +8203,7 @@ Se algum campo não for identificado no documento, retorne null para ele.`;
   // ==========================================
   // 5.0 RASTREAMENTO GPS EM TEMPO REAL E HISTÓRICO DE LOCALIZAÇÕES
   // ==========================================
-  app.post('/api/entregadores/:id/localizacao', requireModule('app_entregador_gps'), async (req: any, res) => {
+  app.post('/api/entregadores/:id/localizacao', requireModule('app_entregador_gps'), async (req, res) => {
     const { id } = req.params;
     const empId = getTargetEmpresaId(req);
     const {
@@ -6907,8 +8306,8 @@ Se algum campo não for identificado no documento, retorne null para ele.`;
     });
   });
 
-  // Obter Histórico de Trajeto de um Entregador (com filtro de data)
-  app.get('/api/entregadores/:id/historico-localizacao', requireModule('app_entregador_gps'), async (req: any, res) => {
+  // Obter Histórico de Trajeto de um Entregador (com filtro de data no fuso da empresa)
+  app.get('/api/entregadores/:id/historico-localizacao', requireModule('app_entregador_gps'), async (req, res) => {
     const { id } = req.params;
     const empId = getTargetEmpresaId(req);
     const { data: filtroData, limite } = req.query;
@@ -6918,16 +8317,29 @@ Se algum campo não for identificado no documento, retorne null para ele.`;
     if (ent && !belongsToTenant(ent.empresaId, empId)) {
       return res.status(403).json({ error: 'Acesso negado: este entregador pertence a outra empresa.' });
     }
-    if (!isAuthorizedForEntregador(req, id)) {
-      return res.status(403).json({ error: 'Acesso negado ao histórico deste entregador.' });
-    }
+
+    const empresaRef = empresas.find((e) => e.id === (ent?.empresaId || empId || 'emp1'));
+    const fuso = fusoDaEmpresa(empresaRef);
+    const dataFiltroStr = filtroData && typeof filtroData === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(filtroData.trim())
+      ? filtroData.trim()
+      : null;
+    const inicioFiltroIso = dataFiltroStr ? isoNoFuso(dataFiltroStr, '00:00', fuso) : null;
+    const fimFiltroIso = dataFiltroStr
+      ? new Date(new Date(isoNoFuso(dataFiltroStr, '23:59', fuso)).getTime() + 59999).toISOString()
+      : null;
 
     let pontos = historicoLocalizacoes.filter(
       (p) => p.entregadorId === id && belongsToTenant(p.empresaId, empId)
     );
 
-    if (filtroData && typeof filtroData === 'string') {
-      pontos = pontos.filter((p) => p.timestamp.startsWith(filtroData));
+    if (dataFiltroStr) {
+      pontos = pontos.filter((p) => {
+        try {
+          return dataNoFuso(new Date(p.timestamp), fuso) === dataFiltroStr;
+        } catch {
+          return p.timestamp.startsWith(dataFiltroStr);
+        }
+      });
     }
 
     // Tenta enriquecer com Supabase se houver dados persistidos no banco
@@ -6945,8 +8357,8 @@ Se algum campo não for identificado no documento, retorne null para ele.`;
           query = query.eq('empresa_id', empId);
         }
 
-        if (filtroData && typeof filtroData === 'string') {
-          query = query.gte('timestamp', `${filtroData}T00:00:00.000Z`).lte('timestamp', `${filtroData}T23:59:59.999Z`);
+        if (inicioFiltroIso && fimFiltroIso) {
+          query = query.gte('timestamp', inicioFiltroIso).lte('timestamp', fimFiltroIso);
         }
 
         const { data: dbData, error } = await query;
@@ -6988,7 +8400,8 @@ Se algum campo não for identificado no documento, retorne null para ele.`;
       veiculo: ent?.veiculo,
       placa: ent?.placa,
       totalPontos: pontos.length,
-      filtroData: filtroData || null,
+      filtroData: dataFiltroStr || filtroData || null,
+      fusoHorario: fuso,
       pontos,
     });
   });
@@ -7001,15 +8414,21 @@ Se algum campo não for identificado no documento, retorne null para ele.`;
     const frota = lista.map((ent) => {
       // Pega último ponto registrado no histórico
       const ultimosPontos = historicoLocalizacoes
-        .filter((p) => p.entregadorId === ent.id)
+        .filter((p) => p.entregadorId === ent.id && belongsToTenant(p.empresaId, ent.empresaId || empId))
         .sort((a, b) => new Date(b.timestamp).getTime() - new Date(a.timestamp).getTime());
 
       const ultimoPonto = ultimosPontos[0] || null;
 
-      // Pega pedidos em rota com este entregador
+      // Pega pedidos em rota com este entregador (mesmo tenant)
       const pedidosDoEntregador = pedidos.filter(
-        (p) => p.entregadorId === ent.id && (p.status === 'EM_ROTA' || p.status === 'PENDENTE')
+        (p) =>
+          belongsToTenant(p.empresaId, ent.empresaId || empId) &&
+          p.entregadorId === ent.id &&
+          (p.status === 'EM_ROTA' || p.status === 'PENDENTE')
       );
+
+      const latReal = ent.latAtual ?? ultimoPonto?.lat ?? null;
+      const lngReal = ent.lngAtual ?? ultimoPonto?.lng ?? null;
 
       return {
         id: ent.id,
@@ -7028,11 +8447,12 @@ Se algum campo não for identificado no documento, retorne null para ele.`;
           itensResumo: p.itens?.map((i) => `${i.quantidade}x ${i.nomeProduto}`).join(', '),
         })),
         bateriaNivel: ent.bateriaNivel,
-        latAtual: ent.latAtual ?? -23.55052,
-        lngAtual: ent.lngAtual ?? -46.633308,
-        ultimaAtualizacaoGps: ent.ultimaAtualizacaoGps || new Date().toISOString(),
+        latAtual: latReal,
+        lngAtual: lngReal,
+        semSinalGps: latReal === null || lngReal === null,
+        ultimaAtualizacaoGps: ent.ultimaAtualizacaoGps || ultimoPonto?.timestamp || null,
         velocidadeAtualKmh: ultimoPonto?.velocidadeKmh ?? 0,
-        precisaoMetros: ultimoPonto?.precisaoMetros ?? 10,
+        precisaoMetros: ultimoPonto?.precisaoMetros ?? null,
         totalEntregasHoje: ent.totalEntregasHoje || 0,
       };
     });
@@ -7047,7 +8467,7 @@ Se algum campo não for identificado no documento, retorne null para ele.`;
   });
 
   // Limpar histórico de posições de um entregador (útil para reiniciar testes)
-  app.delete('/api/entregadores/:id/historico-localizacao', requireModule('app_entregador_gps'), requirePermission('despacharPedidos', 'verDashboardGerencial', 'acessarCadastros'), async (req, res) => {
+  app.delete('/api/entregadores/:id/historico-localizacao', requireModule('app_entregador_gps'), (req, res) => {
     const { id } = req.params;
     const empId = getTargetEmpresaId(req);
     const ent = entregadores.find((e) => e.id === id);
@@ -7055,19 +8475,12 @@ Se algum campo não for identificado no documento, retorne null para ele.`;
     if (!belongsToTenant(ent.empresaId, empId)) {
       return res.status(403).json({ error: 'Acesso negado: este entregador pertence a outra empresa.' });
     }
+    if (!isAuthorizedForEntregador(req, id)) {
+      return res.status(403).json({ error: 'Acesso negado: você só pode enviar localização do seu próprio vínculo de entregador.' });
+    }
     historicoLocalizacoes = historicoLocalizacoes.filter(
       (p) => !(p.entregadorId === id && belongsToTenant(p.empresaId, empId))
     );
-    try {
-      const supabase = getSupabase();
-      if (supabase) {
-        let q = supabase.from('historico_localizacoes').delete().eq('entregador_id', id);
-        if (empId) q = q.eq('empresa_id', empId);
-        await q;
-      }
-    } catch (err: any) {
-      console.warn('[Supabase Delete Historico GPS] Erro:', err?.message || err);
-    }
     res.json({ sucesso: true, mensagem: 'Histórico de localizações limpo com sucesso' });
   });
 
@@ -7187,6 +8600,7 @@ Se algum campo não for identificado no documento, retorne null para ele.`;
     res.json({ sucesso: true, veiculo: removido });
   });
 
+  // (Rotas de abastecimentos e manutenções registradas em logisticaFrotaRoutes.ts)
   // ==========================================
   // 5.2 CADASTRO DE COLABORADORES
   // ==========================================
@@ -7238,8 +8652,9 @@ Se algum campo não for identificado no documento, retorne null para ele.`;
     );
 
     const nowIso = new Date().toISOString();
+    // Preserva atribuições temporárias ('interino' / 'transicao') ao alinhar cargo titular do RH
     const encerrados = userRoleAssignments.filter(
-      (a) => a.userId === user.id && !a.endDate && a.roleId !== role.id
+      (a) => a.userId === user.id && !a.endDate && a.roleId !== role.id && a.assignmentType === 'titular'
     );
     for (const a of encerrados) {
       a.endDate = nowIso;
@@ -7367,12 +8782,22 @@ Se algum campo não for identificado no documento, retorne null para ele.`;
     }
   }
 
-  app.get('/api/colaboradores', requireModule('frota_jornadas'), async (req, res) => {
+  app.get('/api/colaboradores', requireModule('frota_jornadas'), requirePermission('acessarCadastros', 'gerenciarUsuarios', 'despacharPedidos'), async (req: any, res) => {
     await getFreshColaboradores();
     const empId = getTargetEmpresaId(req);
     await sincronizarUsuariosParaColaboradores(empId);
     const lista = empId ? colaboradores.filter((c) => (c.empresaId || 'emp1') === empId) : colaboradores;
-    res.json(lista);
+    const podeVerPii =
+      req.isSuperAdmin ||
+      req.user?.perfil === 'ADMIN' ||
+      Boolean(req.effectivePermissions?.acessarCadastros) ||
+      Boolean(req.effectivePermissions?.gerenciarUsuarios);
+    if (podeVerPii) {
+      return res.json(lista);
+    }
+    res.json(
+      lista.map(({ cpf, rg, cnh, categoriaCnh, validadeCnh, endereco, bairro, ...rest }: any) => rest)
+    );
   });
 
   app.post('/api/colaboradores', requireModule('frota_jornadas'), requirePermission('acessarCadastros'), async (req, res) => {
@@ -7417,10 +8842,14 @@ Se algum campo não for identificado no documento, retorne null para ele.`;
       console.warn('[Supabase] Erro ao salvar colaborador:', err.message);
     }
 
-    // Se o colaborador for Entregador/Motorista e não existir na lista de entregadores, sincroniza
+    // Se o colaborador for Entregador/Motorista e não existir na lista de entregadores da empresa, sincroniza
     const ehEntregador = novoColab.cargo.toLowerCase().includes('entregador') || novoColab.cargo.toLowerCase().includes('motorista');
     if (ehEntregador) {
-      let ent = entregadores.find((e) => e.colaboradorId === novoColab.id || e.nome.toLowerCase() === novoColab.nome.toLowerCase());
+      let ent = entregadores.find(
+        (e) =>
+          belongsToTenant(e.empresaId, empId) &&
+          (e.colaboradorId === novoColab.id || e.nome.toLowerCase() === novoColab.nome.toLowerCase())
+      );
       if (!ent) {
         ent = {
           id: `e_${Date.now()}`,
@@ -7505,8 +8934,10 @@ Se algum campo não for identificado no documento, retorne null para ele.`;
       await sincronizarFuncaoColaboradorNoUsuario(colab);
     }
 
-    // Atualiza também no perfil do entregador vinculado se existir
-    const ent = entregadores.find((e) => e.colaboradorId === colab.id);
+    // Atualiza também no perfil do entregador vinculado (mesmo tenant) se existir
+    const ent = entregadores.find(
+      (e) => belongsToTenant(e.empresaId, colab.empresaId || empId) && e.colaboradorId === colab.id
+    );
     if (ent) {
       ent.nome = colab.nome;
       ent.telefone = colab.telefone || ent.telefone;
@@ -7753,6 +9184,211 @@ Se algum campo não for identificado no documento, retorne null para ele.`;
     return { valido: true };
   }
 
+  /** Timestamp preferencial para vincular pedido ao turno (entrega/despacho > criação). */
+  function timestampPedidoParaTurno(p: Pedido): number {
+    const iso = p.entregueEm || p.concluidoEm || p.despachadoEm || p.criadoEm;
+    const ms = iso ? new Date(iso).getTime() : NaN;
+    return Number.isFinite(ms) ? ms : 0;
+  }
+
+  function pedidoNoPeriodoDoTurno(p: Pedido, turno: TurnoEntregador): boolean {
+    return timestampPedidoParaTurno(p) >= new Date(turno.dataHoraAbertura).getTime();
+  }
+
+  /**
+   * Extrai totais por forma. Fallback usa pedido.total (não valorRecebido/nota do cliente).
+   * Em DINHEIRO, desconta troco registrado no pedido quando houver.
+   */
+  function extrairTotaisPagamentoPedido(p: Pedido): {
+    dinheiro: number;
+    pix: number;
+    cartao: number;
+    fiado: number;
+  } {
+    const trocoPedido = Number(p.troco || 0);
+    const esperadoPedido = Number(p.totalAjustado ?? p.total) || 0;
+
+    if (p.pagamentosRealizados && p.pagamentosRealizados.length > 0) {
+      let dinheiro = 0;
+      let pix = 0;
+      let cartao = 0;
+      let fiado = 0;
+      p.pagamentosRealizados.forEach((pg) => {
+        const v = Number(pg.valor) || 0;
+        if (pg.forma === 'DINHEIRO') dinheiro += Math.max(0, v - trocoPedido);
+        else if (pg.forma === 'PIX') pix += v;
+        else if (pg.forma === 'CARTAO_DEBITO' || pg.forma === 'CARTAO_CREDITO') cartao += v;
+        else if (pg.forma === 'A_PRAZO_FIADO') fiado += v;
+      });
+      return { dinheiro, pix, cartao, fiado };
+    }
+
+    if (p.pagamentosPrevistos && p.pagamentosPrevistos.length > 0) {
+      let dinheiro = 0;
+      let pix = 0;
+      let cartao = 0;
+      let fiado = 0;
+      p.pagamentosPrevistos.forEach((pg) => {
+        const v = Number(pg.valor) || 0;
+        if (pg.forma === 'DINHEIRO') dinheiro += Math.max(0, v - trocoPedido);
+        else if (pg.forma === 'PIX') pix += v;
+        else if (pg.forma === 'CARTAO_DEBITO' || pg.forma === 'CARTAO_CREDITO') cartao += v;
+        else if (pg.forma === 'A_PRAZO_FIADO') fiado += v;
+      });
+      return { dinheiro, pix, cartao, fiado };
+    }
+
+    const forma = p.formaPagamentoRealizada || p.formaPagamentoPrevista || 'DINHEIRO';
+    const bruto = Number(p.total) || 0;
+    let dinheiro = 0;
+    let pix = 0;
+    let cartao = 0;
+    let fiado = 0;
+    if (forma === 'DINHEIRO') {
+      dinheiro = trocoPedido > 0 ? Math.max(0, bruto - trocoPedido) : bruto;
+    } else if (forma === 'PIX') pix = bruto;
+    else if (forma === 'CARTAO_DEBITO' || forma === 'CARTAO_CREDITO') cartao = bruto;
+    else if (forma === 'A_PRAZO_FIADO') fiado = esperadoPedido || bruto;
+    return { dinheiro, pix, cartao, fiado };
+  }
+
+  function agregarVendasDoTurno(turno: TurnoEntregador, empId: string) {
+    const pedidosDoTurno = pedidos.filter(
+      (p) =>
+        belongsToTenant(p.empresaId, turno.empresaId || empId) &&
+        p.entregadorId === turno.entregadorId &&
+        (p.status === 'ENTREGUE' || p.status === 'CONCLUIDO') &&
+        pedidoNoPeriodoDoTurno(p, turno)
+    );
+
+    let totalDinheiroVendas = 0;
+    let totalPixVendas = 0;
+    let totalCartaoVendas = 0;
+    let totalPrazoVendas = 0;
+    pedidosDoTurno.forEach((p) => {
+      const t = extrairTotaisPagamentoPedido(p);
+      totalDinheiroVendas += t.dinheiro;
+      totalPixVendas += t.pix;
+      totalCartaoVendas += t.cartao;
+      totalPrazoVendas += t.fiado;
+    });
+
+    return {
+      pedidosDoTurno,
+      totalDinheiroVendas: Number(totalDinheiroVendas.toFixed(2)),
+      totalPixVendas: Number(totalPixVendas.toFixed(2)),
+      totalCartaoVendas: Number(totalCartaoVendas.toFixed(2)),
+      totalPrazoVendas: Number(totalPrazoVendas.toFixed(2)),
+    };
+  }
+
+  /**
+   * Dinheiro físico esperado na pochete ao devolver o caixa:
+   * trocoInicial + vendas em dinheiro − sangrias já recolhidas na base.
+   */
+  function dinheiroEsperadoNaPochete(turno: TurnoEntregador, totalDinheiroVendas: number): number {
+    const troco = Number(turno.trocoInicial || 0);
+    const sangrado = Number(turno.totalDinheiroSangrado || 0);
+    return Number((troco + totalDinheiroVendas - sangrado).toFixed(2));
+  }
+
+  async function persistirTurnoELiberarRecursos(turno: TurnoEntregador, ent?: Entregador, vec?: Veiculo) {
+    try {
+      const supabase = getSupabase();
+      if (supabase) {
+        await supabase.from('turnos_entregador').update(mapTurnoToDb(turno)).eq('id', turno.id);
+        if (vec) {
+          await supabase.from('veiculos').update(mapVeiculoToDb(vec)).eq('id', vec.id);
+        }
+        if (ent) {
+          await supabase.from('entregadores').update(mapEntregadorToDb(ent)).eq('id', ent.id);
+        }
+      }
+    } catch (err: any) {
+      console.warn('[Supabase] Erro ao sincronizar fechamento de turno:', err.message);
+    }
+  }
+
+  function aplicarFechamentoNoTurno(params: {
+    turno: TurnoEntregador;
+    empId: string;
+    kmFinal?: number;
+    totalDinheiroInformado?: number;
+    totalDinheiroEsperadoConferencia?: number;
+    diferencaConferencia?: number;
+    cascosP13Recolhidos?: number;
+    cascosP20LRecolhidos?: number;
+    observacoes?: string;
+    fechamentoCaixaId?: string;
+  }): TurnoEntregador {
+    const {
+      turno,
+      empId,
+      kmFinal,
+      totalDinheiroInformado,
+      totalDinheiroEsperadoConferencia,
+      diferencaConferencia,
+      cascosP13Recolhidos,
+      cascosP20LRecolhidos,
+      observacoes,
+      fechamentoCaixaId,
+    } = params;
+
+    const ent = entregadores.find((e) => e.id === turno.entregadorId);
+    const vec = veiculos.find((v) => v.id === turno.veiculoId);
+    const kmFinalNum = Number(kmFinal) || turno.kmInicial;
+    const kmRodados = Math.max(0, kmFinalNum - turno.kmInicial);
+
+    const {
+      pedidosDoTurno,
+      totalDinheiroVendas,
+      totalPixVendas,
+      totalCartaoVendas,
+      totalPrazoVendas,
+    } = agregarVendasDoTurno(turno, empId);
+
+    const esperadoConferencia =
+      totalDinheiroEsperadoConferencia !== undefined
+        ? Number(totalDinheiroEsperadoConferencia)
+        : dinheiroEsperadoNaPochete(turno, totalDinheiroVendas);
+    const dinheiroInformadoNum =
+      totalDinheiroInformado !== undefined ? Number(totalDinheiroInformado) : esperadoConferencia;
+    const diferencaDinheiro =
+      diferencaConferencia !== undefined
+        ? Number(diferencaConferencia)
+        : Number((dinheiroInformadoNum - esperadoConferencia).toFixed(2));
+
+    turno.dataHoraFechamento = new Date().toISOString();
+    turno.kmFinal = kmFinalNum;
+    turno.kmRodados = kmRodados;
+    turno.totalEntregasRealizadas = pedidosDoTurno.length;
+    turno.totalDinheiroVendas = totalDinheiroVendas;
+    turno.totalPixVendas = totalPixVendas;
+    turno.totalCartaoVendas = totalCartaoVendas;
+    turno.totalPrazoVendas = totalPrazoVendas;
+    turno.totalDinheiroEsperadoComTroco = esperadoConferencia;
+    turno.totalDinheiroInformado = dinheiroInformadoNum;
+    turno.diferencaDinheiro = diferencaDinheiro;
+    turno.cascosP13Recolhidos = cascosP13Recolhidos ? Number(cascosP13Recolhidos) : 0;
+    turno.cascosP20LRecolhidos = cascosP20LRecolhidos ? Number(cascosP20LRecolhidos) : 0;
+    turno.status = 'FECHADO';
+    if (fechamentoCaixaId) turno.fechamentoCaixaId = fechamentoCaixaId;
+    if (observacoes) turno.observacoes = (turno.observacoes ? `${turno.observacoes} | ` : '') + observacoes;
+
+    if (vec) {
+      vec.kmAtual = Math.max(vec.kmAtual, kmFinalNum);
+      vec.status = 'DISPONIVEL';
+    }
+    if (ent) {
+      ent.trocoInicialAtual = undefined;
+      ent.kmInicialAtual = undefined;
+      ent.turnoAtivoId = undefined;
+      ent.veiculoIdAtual = undefined;
+    }
+
+    return turno;
+  }
+
   app.get(['/api/turnos', '/api/turnos/historico'], requireModule('frota_jornadas'), async (req, res) => {
     await getFreshTurnos();
     const empId = getTargetEmpresaId(req);
@@ -7776,7 +9412,7 @@ Se algum campo não for identificado no documento, retorne null para ele.`;
     res.json(turnoAtivo || null);
   });
 
-  app.post('/api/turnos/abrir', requireModule('frota_jornadas'), requirePermission('realizarAcertoCaixa', 'despacharPedidos', 'acessarCadastros'), async (req, res) => {
+  app.post('/api/turnos/abrir', requireModule('frota_jornadas'), requirePermission('gerenciarJornadas', 'realizarAcertoCaixa', 'despacharPedidos', 'acessarCadastros'), async (req, res) => {
     const { entregadorId, veiculoId, trocoInicial, kmInicial, observacoes } = req.body;
     const empId = getTargetEmpresaId(req) || 'emp1';
 
@@ -7802,6 +9438,7 @@ Se algum campo não for identificado no documento, retorne null para ele.`;
     // Regra 1: Um turno de entregador só pode ser iniciado se ele não estiver com um turno aberto
     const turnoExistente = turnos.find(
       (t) =>
+        belongsToTenant(t.empresaId, empId) &&
         (t.entregadorId === entregadorId || (ent.colaboradorId && t.colaboradorId === ent.colaboradorId)) &&
         t.status === 'EM_ANDAMENTO'
     );
@@ -7813,7 +9450,9 @@ Se algum campo não for identificado no documento, retorne null para ele.`;
     }
 
     // Regra 2: O veículo não pode estar em uso por outro turno ativo
-    const veiculoEmUso = turnos.find((t) => t.veiculoId === vec.id && t.status === 'EM_ANDAMENTO');
+    const veiculoEmUso = turnos.find(
+      (t) => belongsToTenant(t.empresaId, empId) && t.veiculoId === vec.id && t.status === 'EM_ANDAMENTO'
+    );
     if (veiculoEmUso && veiculoEmUso.entregadorId !== ent.id) {
       return res.status(400).json({
         error: `O veículo ${vec.modelo} (${vec.placa}) já está em uso no turno em andamento de ${veiculoEmUso.entregadorNome}.`,
@@ -7842,6 +9481,7 @@ Se algum campo não for identificado no documento, retorne null para ele.`;
       dataHoraAbertura: new Date().toISOString(),
       trocoInicial: trocoNum,
       kmInicial: kmInicialNum,
+      totalDinheiroSangrado: 0,
       status: 'EM_ANDAMENTO',
       observacoes: observacoes || `Início de turno com ${vec.modelo} (${vec.placa}) e troco de R$ ${trocoNum.toFixed(2)}`,
     };
@@ -7880,9 +9520,22 @@ Se algum campo não for identificado no documento, retorne null para ele.`;
     });
   });
 
-  app.post('/api/turnos/fechar', requireModule('frota_jornadas'), requirePermission('realizarAcertoCaixa', 'despacharPedidos', 'acessarCadastros'), async (req, res) => {
-    const { turnoId, entregadorId, kmFinal, totalDinheiroInformado, cascosP13Recolhidos, cascosP20LRecolhidos, trocoInicialPrestado, observacoes } = req.body;
+  app.post('/api/turnos/fechar', requireModule('frota_jornadas'), requirePermission('gerenciarJornadas', 'realizarAcertoCaixa', 'despacharPedidos', 'acessarCadastros'), async (req, res) => {
+    const {
+      turnoId,
+      entregadorId,
+      kmFinal,
+      totalDinheiroInformado,
+      totalDinheiroEsperadoConferencia,
+      diferencaConferencia,
+      cascosP13Recolhidos,
+      cascosP20LRecolhidos,
+      observacoes,
+      fechamentoCaixaId,
+    } = req.body;
     const empId = getTargetEmpresaId(req) || 'emp1';
+
+    await Promise.all([getFreshTurnos(), getFreshPedidos(), getFreshEntregadores(), getFreshVeiculos()]);
 
     let turno = turnos.find((t) => t.id === turnoId);
     if (!turno && entregadorId) {
@@ -7897,109 +9550,55 @@ Se algum campo não for identificado no documento, retorne null para ele.`;
     if (!belongsToTenant(turno.empresaId, empId)) {
       return res.status(403).json({ error: 'Acesso negado: este turno pertence a outra empresa.' });
     }
+    if (turno.status !== 'EM_ANDAMENTO') {
+      return res.status(400).json({ error: 'Este turno já está fechado.' });
+    }
 
-    const ent = entregadores.find((e) => e.id === turno.entregadorId);
-    const vec = veiculos.find((v) => v.id === turno.veiculoId);
+    const empTurno = empresas.find((e) => e.id === (turno!.empresaId || empId));
+    const permiteForcarEmRota =
+      empTurno?.configuracoes?.fechamentoTurnoComEmRota === 'PERMITIR_COM_CONFIRMACAO' &&
+      Boolean(req.body?.forcarFechamentoComEmRota);
 
-    const kmFinalNum = Number(kmFinal) || turno.kmInicial;
-    const kmRodados = Math.max(0, kmFinalNum - turno.kmInicial);
-
-    // Calcular entregas realizadas no turno (considera data da entrega/conclusão/despacho)
-    const aberturaMs = new Date(turno!.dataHoraAbertura).getTime();
-    const pedidosDoTurno = pedidos.filter(
+    const pedidosEmRotaTurno = pedidos.filter(
       (p) =>
         belongsToTenant(p.empresaId, turno!.empresaId || empId) &&
         p.entregadorId === turno!.entregadorId &&
-        (p.status === 'ENTREGUE' || p.status === 'CONCLUIDO') &&
-        new Date(p.entregueEm || p.concluidoEm || p.despachadoEm || p.criadoEm || Date.now()).getTime() >= aberturaMs
+        p.status === 'EM_ROTA'
     );
+    if (pedidosEmRotaTurno.length > 0 && !permiteForcarEmRota) {
+      const codigos = pedidosEmRotaTurno.slice(0, 3).map((p) => p.codigo).join(', ');
+      return res.status(400).json({
+        error: `Não é possível encerrar o turno: o entregador ainda possui ${pedidosEmRotaTurno.length} pedido(s) EM ROTA (${codigos}). Dê baixa ou devolva ao Kanban antes de fechar.`,
+      });
+    }
 
-    let totalDinheiroVendas = 0;
-    let totalPixVendas = 0;
-    let totalCartaoVendas = 0;
-    let totalPrazoVendas = 0;
+    const ent = entregadores.find((e) => e.id === turno!.entregadorId);
+    const vec = veiculos.find((v) => v.id === turno!.veiculoId);
 
-    pedidosDoTurno.forEach((p) => {
-      if (p.pagamentosRealizados && p.pagamentosRealizados.length > 0) {
-        p.pagamentosRealizados.forEach((pg) => {
-          const v = Number(pg.valor) || 0;
-          if (pg.forma === 'DINHEIRO') totalDinheiroVendas += v;
-          else if (pg.forma === 'PIX') totalPixVendas += v;
-          else if (pg.forma === 'CARTAO_DEBITO' || pg.forma === 'CARTAO_CREDITO') totalCartaoVendas += v;
-          else if (pg.forma === 'A_PRAZO_FIADO') totalPrazoVendas += v;
-        });
-      } else {
-        const forma = p.formaPagamentoRealizada || p.formaPagamentoPrevista;
-        const valor = p.valorRecebido ?? p.total;
-
-        if (forma === 'DINHEIRO') totalDinheiroVendas += valor;
-        else if (forma === 'PIX') totalPixVendas += valor;
-        else if (forma === 'CARTAO_DEBITO' || forma === 'CARTAO_CREDITO') totalCartaoVendas += valor;
-        else if (forma === 'A_PRAZO_FIADO') totalPrazoVendas += valor;
-      }
+    aplicarFechamentoNoTurno({
+      turno,
+      empId,
+      kmFinal,
+      totalDinheiroInformado,
+      totalDinheiroEsperadoConferencia,
+      diferencaConferencia,
+      cascosP13Recolhidos,
+      cascosP20LRecolhidos,
+      observacoes,
+      fechamentoCaixaId,
     });
 
-    const totalDinheiroEsperadoComTroco = turno.trocoInicial + totalDinheiroVendas;
-    const dinheiroInformadoNum = totalDinheiroInformado !== undefined ? Number(totalDinheiroInformado) : totalDinheiroEsperadoComTroco;
-    const diferencaDinheiro = dinheiroInformadoNum - totalDinheiroEsperadoComTroco;
-
-    turno.dataHoraFechamento = new Date().toISOString();
-    turno.kmFinal = kmFinalNum;
-    turno.kmRodados = kmRodados;
-    turno.totalEntregasRealizadas = pedidosDoTurno.length;
-    turno.totalDinheiroVendas = totalDinheiroVendas;
-    turno.totalPixVendas = totalPixVendas;
-    turno.totalCartaoVendas = totalCartaoVendas;
-    turno.totalPrazoVendas = totalPrazoVendas;
-    turno.totalDinheiroEsperadoComTroco = totalDinheiroEsperadoComTroco;
-    turno.totalDinheiroInformado = dinheiroInformadoNum;
-    turno.diferencaDinheiro = diferencaDinheiro;
-    turno.cascosP13Recolhidos = cascosP13Recolhidos ? Number(cascosP13Recolhidos) : 0;
-    turno.cascosP20LRecolhidos = cascosP20LRecolhidos ? Number(cascosP20LRecolhidos) : 0;
-    if (trocoInicialPrestado !== undefined) {
-      (turno as any).trocoInicialPrestado = Boolean(trocoInicialPrestado);
-    }
-    turno.status = 'FECHADO';
-    if (observacoes) turno.observacoes = (turno.observacoes ? `${turno.observacoes} | ` : '') + observacoes;
-
-    // Atualiza odômetro e status do veículo
-    if (vec) {
-      vec.kmAtual = Math.max(vec.kmAtual, kmFinalNum);
-      vec.status = 'DISPONIVEL';
-    }
-
-    // Libera o entregador
-    if (ent) {
-      ent.trocoInicialAtual = undefined;
-      ent.kmInicialAtual = undefined;
-      ent.turnoAtivoId = undefined;
-      ent.veiculoIdAtual = undefined;
-    }
-
-    try {
-      const supabase = getSupabase();
-      if (supabase) {
-        await supabase.from('turnos_entregador').update(mapTurnoToDb(turno)).eq('id', turno.id);
-        if (vec) {
-          await supabase.from('veiculos').update(mapVeiculoToDb(vec)).eq('id', vec.id);
-        }
-        if (ent) {
-          await supabase.from('entregadores').update(mapEntregadorToDb(ent)).eq('id', ent.id);
-        }
-      }
-    } catch (err: any) {
-      console.warn('[Supabase] Erro ao sincronizar fechamento de turno:', err.message);
-    }
+    await persistirTurnoELiberarRecursos(turno, ent, vec);
 
     res.json({
       sucesso: true,
-      mensagem: `Turno encerrado. Quilometragem percorrida: ${kmRodados} km. Diferença de caixa: R$ ${diferencaDinheiro.toFixed(2)}`,
+      mensagem: `Turno encerrado. Quilometragem percorrida: ${turno.kmRodados || 0} km. Diferença de caixa: R$ ${Number(turno.diferencaDinheiro || 0).toFixed(2)}`,
       turno,
     });
   });
 
   // 5.3.1 Transferência e Assunção de Turno / Caixa / Rota Sem Conferência Prévia
-  app.post(['/api/turnos/transferir', '/api/turnos/assumir'], requireModule('frota_jornadas'), requirePermission('realizarAcertoCaixa', 'despacharPedidos', 'acessarCadastros'), async (req, res) => {
+  app.post(['/api/turnos/transferir', '/api/turnos/assumir'], requireModule('frota_jornadas'), requirePermission('gerenciarJornadas', 'realizarAcertoCaixa', 'despacharPedidos', 'acessarCadastros'), async (req, res) => {
     let { entregadorOrigemId, entregadorDestinoId, turnoId, motivo, observacoes } = req.body;
     const empId = getTargetEmpresaId(req);
 
@@ -8152,6 +9751,7 @@ Se algum campo não for identificado no documento, retorne null para ele.`;
           dataHoraAbertura: agoraIso,
           trocoInicial: trocoRepassado,
           kmInicial: turnoOrigem.kmInicial,
+          totalDinheiroSangrado: 0,
           status: 'EM_ANDAMENTO',
           observacoes: `[ASSUMIU SEM CONFERÊNCIA de ${origem.nome} às ${horaFmt}] Troco herdado: R$ ${trocoRepassado.toFixed(2)} | Dinheiro vendas na pochete: R$ ${dinheiroVendasRepassado.toFixed(2)} | ${motivoTexto}`,
         };
@@ -8237,16 +9837,10 @@ Se algum campo não for identificado no documento, retorne null para ele.`;
   });
 
   // 5.1 Usuários e Gestão de Permissões (Higienizado e Blindado com RBAC Multi-Tenant)
-  app.get('/api/usuarios', async (req: any, res) => {
+  app.get('/api/usuarios', requirePermission('gerenciarUsuarios', 'acessarCadastros', 'verDashboardGerencial'), async (req: any, res) => {
     const uList = await getFreshUsuarios();
     const empId = getTargetEmpresaId(req);
-    await Promise.all([getFreshColaboradores(), getFreshRoles(), getFreshUserRoleAssignments()]);
-    const colabsDaEmpresa = colaboradores.filter(
-      (c) => c.usuarioIdVinculado && (!empId || (c.empresaId || 'emp1') === empId)
-    );
-    for (const colab of colabsDaEmpresa) {
-      await sincronizarFuncaoColaboradorNoUsuario(colab);
-    }
+    await Promise.all([getFreshRoles(), getFreshUserRoleAssignments()]);
 
     let lista: Usuario[];
     if (req.isSuperAdmin) {
@@ -8259,7 +9853,7 @@ Se algum campo não for identificado no documento, retorne null para ele.`;
       );
     }
 
-    res.json(lista.map(sanitizeUsuarioParaListagem));
+    res.json(lista.map((u) => enrichUsuarioWithRoles(sanitizeUsuarioParaListagem(u))));
   });
 
   app.post('/api/usuarios', async (req: any, res) => {
@@ -8310,14 +9904,15 @@ Se algum campo não for identificado no documento, retorne null para ele.`;
 
     const rawSenha = String(dados.senha || '').trim();
     const rawPin = String(dados.pinAcesso || '').trim();
+    if (rawSenha && rawSenha !== '••••' && rawSenha.length < 6) {
+      return res.status(400).json({ error: 'A senha deve conter pelo menos 6 caracteres.' });
+    }
     const senhaPlana =
       rawSenha && rawSenha !== '••••'
         ? rawSenha
-        : rawPin && rawPin !== '••••'
-        ? rawPin
-        : '123456';
+        : `Temp#${Math.random().toString(36).slice(2, 10)}`;
     const pinFinal = normalizarPinAcesso(
-      rawPin && rawPin !== '••••' ? rawPin : rawSenha.length <= 6 ? rawSenha : ''
+      rawPin && rawPin !== '••••' ? rawPin : ''
     );
 
     const novoUsuario: Usuario = {
@@ -8340,6 +9935,7 @@ Se algum campo não for identificado no documento, retorne null para ele.`;
       ativo: dados.ativo ?? true,
       senha: hashSenha(senhaPlana),
       pinAcesso: pinFinal,
+      tokenVersion: 1,
       entregadorIdVinculado: dados.entregadorIdVinculado,
       permissoes: dados.permissoes ? { ...permissoesBase, ...dados.permissoes } : { ...permissoesBase },
       criadoEm: new Date().toISOString(),
@@ -8365,6 +9961,7 @@ Se algum campo não for identificado no documento, retorne null para ele.`;
             ativo: novoUsuario.ativo,
             senha: novoUsuario.senha,
             pin_acesso: novoUsuario.pinAcesso,
+            token_version: novoUsuario.tokenVersion,
             entregador_id_vinculado: novoUsuario.entregadorIdVinculado || null,
             permissoes: novoUsuario.permissoes,
           },
@@ -8444,7 +10041,14 @@ Se algum campo não for identificado no documento, retorne null para ele.`;
     const novoPin = dados.pinAcesso !== undefined ? String(dados.pinAcesso).trim() : '';
 
     if (novaSenha !== '' && novaSenha !== '••••') {
+      if (novaSenha.length < 6) {
+        return res.status(400).json({ error: 'A senha deve conter pelo menos 6 caracteres.' });
+      }
       user.senha = hashSenha(novaSenha);
+      user.tokenVersion = (user.tokenVersion || 1) + 1;
+    }
+    if (dados.ativo === false) {
+      user.tokenVersion = (user.tokenVersion || 1) + 1;
     }
     if (novoPin !== '' && novoPin !== '••••') {
       user.pinAcesso = normalizarPinAcesso(novoPin);
@@ -8470,6 +10074,7 @@ Se algum campo não for identificado no documento, retorne null para ele.`;
             ativo: user.ativo,
             senha: user.senha,
             pin_acesso: user.pinAcesso,
+            token_version: user.tokenVersion || 1,
             entregador_id_vinculado: user.entregadorIdVinculado || null,
             permissoes: user.permissoes,
           })
@@ -8507,11 +10112,12 @@ Se algum campo não for identificado no documento, retorne null para ele.`;
     }
 
     const novaSenha = String(req.body?.novaSenha ?? req.body?.senha ?? '').trim();
-    if (novaSenha.length < 4) {
-      return res.status(400).json({ error: 'A nova senha deve conter pelo menos 4 caracteres.' });
+    if (novaSenha.length < 6) {
+      return res.status(400).json({ error: 'A nova senha deve conter pelo menos 6 caracteres.' });
     }
 
     user.senha = hashSenha(novaSenha);
+    user.tokenVersion = (user.tokenVersion || 1) + 1;
     if (req.body?.pinAcesso !== undefined) {
       user.pinAcesso = normalizarPinAcesso(req.body.pinAcesso, user.pinAcesso || '');
     }
@@ -8524,16 +10130,15 @@ Se algum campo não for identificado no documento, retorne null para ele.`;
           .update({
             senha: user.senha,
             pin_acesso: user.pinAcesso,
+            token_version: user.tokenVersion,
           })
           .eq('id', id);
 
-        if (novaSenha.length >= 6) {
-          await syncSupabaseAuthUser(user.email || user.login, novaSenha, {
-            nome: user.nome,
-            empresaId: user.empresaId,
-            perfil: user.perfil,
-          });
-        }
+        await syncSupabaseAuthUser(user.email || user.login, novaSenha, {
+          nome: user.nome,
+          empresaId: user.empresaId,
+          perfil: user.perfil,
+        });
       }
     } catch (err: any) {
       console.warn('[Supabase Alterar Senha] Erro:', err?.message || err);
@@ -8578,6 +10183,9 @@ Se algum campo não for identificado no documento, retorne null para ele.`;
     }
 
     user.ativo = !user.ativo;
+    if (!user.ativo) {
+      user.tokenVersion = (user.tokenVersion || 1) + 1;
+    }
 
     // Ao inativar um colaborador, libera automaticamente suas vagas ocupadas nos cargos
     const encerradosPorInativacao: UserRoleAssignment[] = [];
@@ -8597,7 +10205,10 @@ Se algum campo não for identificado no documento, retorne null para ele.`;
     try {
       const supabase = getSupabase();
       if (supabase) {
-        await supabase.from('usuarios').update({ ativo: user.ativo }).eq('id', id);
+        await supabase.from('usuarios').update({
+          ativo: user.ativo,
+          token_version: user.tokenVersion || 1,
+        }).eq('id', id);
         for (const enc of encerradosPorInativacao) {
           await supabase
             .from('user_role_assignments')
@@ -8642,9 +10253,42 @@ Se algum campo não for identificado no documento, retorne null para ele.`;
     }
 
     const [removido] = usuarios.splice(index, 1);
+    const nowIso = new Date().toISOString();
+    const assignmentsEncerrados: UserRoleAssignment[] = [];
+    for (const a of userRoleAssignments) {
+      if (a.userId === id && a.endDate == null) {
+        a.endDate = nowIso;
+        a.notes = a.notes ? `${a.notes} | Usuário excluído` : 'Usuário excluído';
+        assignmentsEncerrados.push(a);
+      }
+    }
+    const colabsDesvinculados: Colaborador[] = [];
+    for (const c of colaboradores) {
+      if (c.usuarioIdVinculado === id) {
+        c.usuarioIdVinculado = '';
+        colabsDesvinculados.push(c);
+      }
+    }
+    const entsDesvinculados: Entregador[] = [];
+    for (const e of entregadores) {
+      if (e.usuarioIdVinculado === id) {
+        e.usuarioIdVinculado = undefined;
+        entsDesvinculados.push(e);
+      }
+    }
+
     try {
       const supabase = getSupabase();
       if (supabase) {
+        for (const a of assignmentsEncerrados) {
+          await supabase.from('user_role_assignments').update({ end_date: a.endDate, notes: a.notes || null }).eq('id', a.id);
+        }
+        for (const c of colabsDesvinculados) {
+          await supabase.from('colaboradores').update({ usuario_id_vinculado: null }).eq('id', c.id);
+        }
+        for (const e of entsDesvinculados) {
+          await supabase.from('entregadores').update({ usuario_id_vinculado: null }).eq('id', e.id);
+        }
         await supabase.from('usuarios').delete().eq('id', id);
       }
     } catch (err: any) {}
@@ -8652,9 +10296,6 @@ Se algum campo não for identificado no documento, retorne null para ele.`;
   });
 
   app.post('/api/usuarios/login-pin', async (req: any, res) => {
-    if (!canManageUsers(req)) {
-      return res.status(403).json({ error: 'Acesso negado: apenas administradores podem realizar troca rápida de operador por PIN.' });
-    }
     const { pin } = req.body;
     const empId = getTargetEmpresaId(req);
     if (!pin) return res.status(400).json({ error: 'PIN não informado' });
@@ -8665,12 +10306,11 @@ Se algum campo não for identificado no documento, retorne null para ele.`;
       (u) =>
         u.ativo &&
         u.perfil !== 'SUPER_ADMIN' &&
-        u.perfil !== 'ADMIN' &&
         (u.empresaId || 'emp1') === empId &&
         u.pinAcesso === String(pin).trim()
     );
     if (!user) {
-      return res.status(401).json({ error: 'PIN inválido ou usuário operador inativo nesta empresa.' });
+      return res.status(401).json({ error: 'PIN inválido ou usuário inativo nesta empresa.' });
     }
 
     user.ultimoAcesso = new Date().toISOString();
@@ -8679,13 +10319,12 @@ Se algum campo não for identificado no documento, retorne null para ele.`;
       empresaId: user.empresaId,
       perfil: user.perfil,
       login: user.login,
+      tokenVersion: user.tokenVersion || 1,
     });
     res.json({ sucesso: true, usuario: enrichUsuarioWithRoles(sanitizeUsuario(user)), token: tokenJwt });
   });
 
   // 5.1 Cargos (Roles) & Ocupação Temporal (User Role Assignments / Handover)
-  const cargosInicializadosPorEmpresa = new Set<string>();
-
   function getActiveTitularAssignmentsForRole(roleId: string): UserRoleAssignment[] {
     const nowMs = Date.now();
     return userRoleAssignments.filter((a) => {
@@ -8743,7 +10382,8 @@ Se algum campo não for identificado no documento, retorne null para ele.`;
     return role;
   }
 
-  app.get('/api/roles', async (req: any, res) => {
+  app.get('/api/roles', requirePermission('gerenciarUsuarios'), async (req: any, res) => {
+    try {
     const empId = getTargetEmpresaId(req);
     await Promise.all([
       getFreshUsuarios(),
@@ -8753,20 +10393,18 @@ Se algum campo não for identificado no documento, retorne null para ele.`;
     ]);
 
     const sb = getSupabase();
-    const syncKey = empId || '__ALL__';
 
-    if (!cargosInicializadosPorEmpresa.has(syncKey)) {
-      cargosInicializadosPorEmpresa.add(syncKey);
-
+    {
       // 1. Garante que todo cargo atribuído em Colaboradores (RH) ativos exista na tabela de Cargos (roles)
-      const targetColabs = colaboradores.filter(
-        (c) => (!empId || (c.empresaId || 'emp1') === empId) && c.status === 'ATIVO' && Boolean(c.cargo && c.cargo.trim())
-      );
+      const targetColabs = colaboradores.filter((c) => {
+        const cargoNome = String(c.cargo || '').trim();
+        return (!empId || (c.empresaId || 'emp1') === empId) && c.status === 'ATIVO' && Boolean(cargoNome);
+      });
       for (const c of targetColabs) {
         const colabEmp = c.empresaId || empId || 'emp1';
-        const cleanCargo = c.cargo.trim();
+        const cleanCargo = String(c.cargo || '').trim();
         const ativosMesmoCargo = targetColabs.filter(
-          (x) => (x.empresaId || empId || 'emp1') === colabEmp && x.cargo.trim().toLowerCase() === cleanCargo.toLowerCase()
+          (x) => (x.empresaId || empId || 'emp1') === colabEmp && String(x.cargo || '').trim().toLowerCase() === cleanCargo.toLowerCase()
         ).length;
         const linkedUser = c.usuarioIdVinculado ? usuarios.find((u) => u.id === c.usuarioIdVinculado) : undefined;
         await ensureRoleExists(
@@ -8893,6 +10531,10 @@ Se algum campo não for identificado no documento, retorne null para ele.`;
         };
       });
     res.json(lista);
+    } catch (err: any) {
+      console.error('[Cargos] Falha ao listar:', err);
+      res.status(500).json({ error: err?.message || 'Erro ao carregar cargos.' });
+    }
   });
 
   app.post('/api/roles', requirePermission('gerenciarUsuarios'), async (req: any, res) => {
@@ -9080,7 +10722,7 @@ Se algum campo não for identificado no documento, retorne null para ele.`;
     res.json({ sucesso: true, role });
   });
 
-  app.get('/api/roles/:id/assignments', async (req: any, res) => {
+  app.get('/api/roles/:id/assignments', requirePermission('gerenciarUsuarios'), async (req: any, res) => {
     const { id } = req.params;
     const empId = getTargetEmpresaId(req);
     await Promise.all([getFreshRoles(), getFreshUserRoleAssignments(), getFreshUsuarios()]);
@@ -9107,7 +10749,7 @@ Se algum campo não for identificado no documento, retorne null para ele.`;
     res.json({ role, timeline });
   });
 
-  app.get('/api/roles/:id/holder', async (req: any, res) => {
+  app.get('/api/roles/:id/holder', requirePermission('gerenciarUsuarios'), async (req: any, res) => {
     const { id } = req.params;
     const empId = getTargetEmpresaId(req);
     const targetDate = req.query.date ? String(req.query.date) : new Date().toISOString();
@@ -9184,17 +10826,68 @@ Se algum campo não for identificado no documento, retorne null para ele.`;
           });
         }
       } else if (targetAssignmentId) {
-        const alvo = activeTitulares.find((a) => a.id === targetAssignmentId);
-        if (!alvo) {
-          return res.status(404).json({ error: 'Ocupação alvo para substituição não encontrada.' });
+        if (String(targetAssignmentId).startsWith('colab_')) {
+          const colabIdAlvo = String(targetAssignmentId).slice('colab_'.length);
+          const colabAlvo = colaboradores.find(
+            (c) => c.id === colabIdAlvo && belongsToTenant(c.empresaId, role.empresaId)
+          );
+          if (!colabAlvo) {
+            return res.status(404).json({ error: 'Ocupação de colaborador alvo não encontrada.' });
+          }
+          if (colabAlvo.usuarioIdVinculado) {
+            const realExistente = userRoleAssignments.find(
+              (a) => a.userId === colabAlvo.usuarioIdVinculado && a.roleId === role.id && a.endDate == null
+            );
+            if (realExistente) {
+              realExistente.endDate = startIso;
+              encerrados.push(realExistente);
+            } else {
+              const materializado: UserRoleAssignment = {
+                id: `ura_${Date.now()}_mat_${Math.random().toString(36).slice(2, 5)}`,
+                empresaId: role.empresaId,
+                roleId: role.id,
+                userId: colabAlvo.usuarioIdVinculado,
+                startDate: colabAlvo.dataAdmissao || colabAlvo.criadoEm || startIso,
+                endDate: startIso,
+                assignmentType: 'titular',
+                notes: 'Materializado e encerrado na transferência de cargo',
+                createdAt: new Date().toISOString(),
+              };
+              userRoleAssignments.push(materializado);
+              const sbMat = getSupabase();
+              if (sbMat) {
+                await sbMat.from('user_role_assignments').insert([{
+                  id: materializado.id,
+                  empresa_id: materializado.empresaId,
+                  role_id: materializado.roleId,
+                  user_id: materializado.userId,
+                  start_date: materializado.startDate,
+                  end_date: materializado.endDate,
+                  assignment_type: materializado.assignmentType,
+                  notes: materializado.notes,
+                  created_at: materializado.createdAt,
+                }]).then(() => {}, () => {});
+              }
+            }
+          }
+          colabAlvo.cargo = '';
+          const sbColab = getSupabase();
+          if (sbColab) {
+            await sbColab.from('colaboradores').update({ cargo: '' }).eq('id', colabAlvo.id).then(() => {}, () => {});
+          }
+        } else {
+          const alvo = activeTitulares.find((a) => a.id === targetAssignmentId);
+          if (!alvo) {
+            return res.status(404).json({ error: 'Ocupação alvo para substituição não encontrada.' });
+          }
+          if (new Date(alvo.startDate).getTime() > startMs) {
+            return res.status(400).json({
+              error: `A data de transição não pode ser anterior ao início da ocupação atual (${alvo.startDate}).`,
+            });
+          }
+          alvo.endDate = startIso;
+          encerrados.push(alvo);
         }
-        if (new Date(alvo.startDate).getTime() > startMs) {
-          return res.status(400).json({
-            error: `A data de transição não pode ser anterior ao início da ocupação atual (${alvo.startDate}).`,
-          });
-        }
-        alvo.endDate = startIso;
-        encerrados.push(alvo);
       } else if (activeTitulares.length >= maxVagas) {
         if (activeTitulares.length === 1) {
           const alvo = activeTitulares[0];
@@ -9299,12 +10992,84 @@ Se algum campo não for identificado no documento, retorne null para ele.`;
     const { endDate, notes } = req.body || {};
     const empId = getTargetEmpresaId(req);
 
-    const assignment = userRoleAssignments.find(
+    await Promise.all([getFreshRoles(), getFreshUserRoleAssignments(), getFreshColaboradores(), getFreshUsuarios()]);
+    const role = roles.find((r) => r.id === id && (!empId || r.empresaId === empId));
+    if (!role) return res.status(404).json({ error: 'Cargo não encontrado.' });
+
+    let assignment = userRoleAssignments.find(
       (a) => a.id === assignmentId && a.roleId === id && (!empId || a.empresaId === empId)
     );
+    const endIso = endDate ? new Date(endDate).toISOString() : new Date().toISOString();
+
+    if (!assignment && String(assignmentId).startsWith('colab_')) {
+      const colabIdAlvo = String(assignmentId).slice('colab_'.length);
+      const colab = colaboradores.find(
+        (c) => c.id === colabIdAlvo && belongsToTenant(c.empresaId, role.empresaId)
+      );
+      if (!colab) return res.status(404).json({ error: 'Vínculo de ocupação não encontrado.' });
+
+      const startDateColab = colab.dataAdmissao || colab.criadoEm || endIso;
+      if (new Date(endIso).getTime() < new Date(startDateColab).getTime()) {
+        return res.status(400).json({ error: 'A data de encerramento não pode ser anterior à data de início.' });
+      }
+
+      const sb = getSupabase();
+      colab.cargo = '';
+      if (sb) {
+        await sb.from('colaboradores').update({ cargo: '' }).eq('id', colab.id).then(() => {}, () => {});
+      }
+      if (colab.usuarioIdVinculado) {
+        const usr = usuarios.find((u) => u.id === colab.usuarioIdVinculado);
+        if (usr && (usr.cargo || '').trim().toLowerCase() === role.name.toLowerCase()) {
+          usr.cargo = '';
+          if (sb) await sb.from('usuarios').update({ cargo: '' }).eq('id', usr.id).then(() => {}, () => {});
+        }
+        assignment = {
+          id: `ura_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+          empresaId: role.empresaId,
+          roleId: role.id,
+          userId: colab.usuarioIdVinculado,
+          startDate: new Date(startDateColab).toISOString(),
+          endDate: endIso,
+          assignmentType: 'titular',
+          notes: notes ? `Encerrado: ${String(notes)}` : 'Ocupação de RH encerrada',
+          createdByUserId: req.user?.id,
+          createdAt: new Date().toISOString(),
+        };
+        userRoleAssignments.push(assignment);
+        if (sb) {
+          await sb.from('user_role_assignments').insert([{
+            id: assignment.id,
+            empresa_id: assignment.empresaId,
+            role_id: assignment.roleId,
+            user_id: assignment.userId,
+            start_date: assignment.startDate,
+            end_date: assignment.endDate,
+            assignment_type: assignment.assignmentType,
+            notes: assignment.notes || null,
+            created_by_user_id: assignment.createdByUserId || null,
+            created_at: assignment.createdAt,
+          }]);
+        }
+        return res.json({ sucesso: true, assignment });
+      }
+
+      return res.json({
+        sucesso: true,
+        assignment: {
+          id: assignmentId,
+          empresaId: role.empresaId,
+          roleId: role.id,
+          userId: colab.id,
+          startDate: startDateColab,
+          endDate: endIso,
+          assignmentType: 'titular',
+        },
+      });
+    }
+
     if (!assignment) return res.status(404).json({ error: 'Vínculo de ocupação não encontrado.' });
 
-    const endIso = endDate ? new Date(endDate).toISOString() : new Date().toISOString();
     if (new Date(endIso).getTime() < new Date(assignment.startDate).getTime()) {
       return res.status(400).json({ error: 'A data de encerramento não pode ser anterior à data de início.' });
     }
@@ -9330,13 +11095,27 @@ Se algum campo não for identificado no documento, retorne null para ele.`;
   });
 
   // 6. Pedidos
-  app.get('/api/pedidos', async (req, res) => {
+  app.get('/api/pedidos', async (req: any, res) => {
     const pList = await getFreshPedidos();
     const empId = getTargetEmpresaId(req);
     const status = req.query.status as string;
     const entregadorId = req.query.entregadorId as string;
 
     let resultado = empId ? pList.filter((p) => (p.empresaId || 'emp1') === empId) : [...pList];
+
+    const perms = req.effectivePermissions || {};
+    const isEntregadorPuro =
+      !req.isSuperAdmin &&
+      req.user?.perfil === 'ENTREGADOR' &&
+      !perms.emitirPedidos &&
+      !perms.editarPedidos &&
+      !perms.despacharPedidos &&
+      !perms.verDashboardGerencial;
+    if (isEntregadorPuro) {
+      const driverRef = req.user?.entregadorIdVinculado || req.user?.id;
+      resultado = resultado.filter((p) => p.entregadorId === driverRef);
+    }
+
     if (status) {
       resultado = resultado.filter((p) => p.status === status);
     }
@@ -9348,7 +11127,7 @@ Se algum campo não for identificado no documento, retorne null para ele.`;
   });
 
   // 6.1 Obter Detalhes de um Pedido Específico
-  app.get('/api/pedidos/:id', async (req, res) => {
+  app.get('/api/pedidos/:id', async (req: any, res) => {
     const { id } = req.params;
     const pList = await getFreshPedidos();
     const empId = getTargetEmpresaId(req);
@@ -9356,6 +11135,20 @@ Se algum campo não for identificado no documento, retorne null para ele.`;
     if (!pedido) return res.status(404).json({ error: 'Pedido não encontrado' });
     if (empId && pedido.empresaId && pedido.empresaId !== empId) {
       return res.status(403).json({ error: 'Acesso negado: este pedido pertence a outra empresa.' });
+    }
+    const perms = req.effectivePermissions || {};
+    const isEntregadorPuro =
+      !req.isSuperAdmin &&
+      req.user?.perfil === 'ENTREGADOR' &&
+      !perms.emitirPedidos &&
+      !perms.editarPedidos &&
+      !perms.despacharPedidos &&
+      !perms.verDashboardGerencial;
+    if (isEntregadorPuro) {
+      const driverRef = req.user?.entregadorIdVinculado || req.user?.id;
+      if (pedido.entregadorId !== driverRef) {
+        return res.status(403).json({ error: 'Acesso negado: este pedido não pertence à sua rota.' });
+      }
     }
     res.json(pedido);
   });
@@ -9369,6 +11162,7 @@ Se algum campo não for identificado no documento, retorne null para ele.`;
     if (empId && pedido.empresaId && pedido.empresaId !== empId) {
       return res.status(403).json({ error: 'Acesso negado: este pedido pertence a outra empresa.' });
     }
+    const pedidoEmpId = pedido.empresaId || empId || 'emp1';
 
     const {
       cliente,
@@ -9391,30 +11185,131 @@ Se algum campo não for identificado no documento, retorne null para ele.`;
       motivoAjuste,
     } = req.body;
 
-    // Atualiza cliente se fornecido
+    const statusAnterior = pedido.status;
+    const totalAnterior = Number(pedido.total || 0);
+    const entregadorAnteriorId = pedido.entregadorId;
+    const itensAnteriores = [...(pedido.itens || [])];
+    const pagamentosAnteriores = pedido.pagamentosRealizados
+      ? [...pedido.pagamentosRealizados]
+      : [{ forma: pedido.formaPagamentoRealizada || pedido.formaPagamentoPrevista, valor: totalAnterior }];
+
+    // Atualiza cliente se fornecido (respeitando tenant)
     if (cliente) {
       pedido.cliente = { ...pedido.cliente, ...cliente };
       pedido.clienteId = cliente.id || pedido.clienteId;
-      const cliIndex = clientes.findIndex((c) => c.id === pedido.clienteId);
+      const cliIndex = clientes.findIndex((c) => c.id === pedido.clienteId && belongsToTenant(c.empresaId, pedidoEmpId));
       if (cliIndex !== -1) {
         clientes[cliIndex] = { ...clientes[cliIndex], ...cliente };
       }
     } else if (clienteId) {
-      const cli = clientes.find((c) => c.id === clienteId);
+      const cli = clientes.find((c) => c.id === clienteId && belongsToTenant(c.empresaId, pedidoEmpId));
       if (cli) {
         pedido.clienteId = cli.id;
         pedido.cliente = cli;
       }
     }
 
-    // Se itens foram alterados, recalcula
+    if (entregadorId && (status === 'EM_ROTA' || (!status && pedido.status === 'EM_ROTA'))) {
+      await getFreshTurnos();
+      const turnoAtivo = turnos.find(
+        (t) =>
+          t.entregadorId === entregadorId &&
+          t.status === 'EM_ANDAMENTO' &&
+          belongsToTenant(t.empresaId, pedidoEmpId)
+      );
+      if (!turnoAtivo) {
+        return res.status(400).json({
+          error: `O entregador selecionado não possui um turno aberto no momento. O operador/caixa só pode despachar pedidos para entregadores com turno ativo em andamento.`,
+        });
+      }
+    }
+
+    // Se itens foram alterados, recalcula e ajusta deltas de estoque se já houver baixa
+    let itensAlterados = false;
     if (Array.isArray(itens)) {
+      const empCfgEdit = empresas.find((e) => e.id === pedidoEmpId);
+      const bloquearEdit = empCfgEdit?.configuracoes?.bloquearVendaSemEstoque !== false;
+      if (bloquearEdit) {
+        const itensNovosNorm = itens.map((item: any) => ({
+          produtoId: item.produtoId,
+          quantidade: Number(item.quantidade) || 1,
+          nomeProduto: item.nomeProduto,
+        }));
+        const itensCheck = filtrarProdutosNaoSobEncomenda(
+          produtos.filter((p) => belongsToTenant(p.empresaId, pedidoEmpId)),
+          itensNovosNorm
+        );
+
+        if (pedido.status === 'PENDENTE' || pedido.status === 'DEVOLVIDO_CORRECAO') {
+          const checkEdit = validarDisponibilidadeItens(
+            itensCheck,
+            produtos.filter((p) => belongsToTenant(p.empresaId, pedidoEmpId)),
+            montarFonteCompromisso({
+              empId: pedidoEmpId,
+              pedidos,
+              ordensProducao,
+              ordensProducaoInsumos,
+              belongsToTenant,
+              extras: { excluirPedidoId: pedido.id },
+            })
+          );
+          if (!checkEdit.ok) {
+            return res.status(409).json({
+              error: `Estoque insuficiente para o ajuste: ${checkEdit.erros.join(' ')}`,
+              codigo: 'ESTOQUE_INSUFICIENTE',
+              detalhes: checkEdit.detalhes,
+            });
+          }
+        } else if (pedido.status === 'EM_ROTA') {
+          const demandaExtra = new Map<string, { quantidade: number; nome?: string }>();
+          for (const item of itensCheck) {
+            const atual = demandaExtra.get(item.produtoId) || { quantidade: 0, nome: item.nomeProduto };
+            atual.quantidade += item.quantidade;
+            if (item.nomeProduto) atual.nome = item.nomeProduto;
+            demandaExtra.set(item.produtoId, atual);
+          }
+          for (const it of pedido.itens || []) {
+            const atual = demandaExtra.get(it.produtoId);
+            if (!atual) continue;
+            atual.quantidade -= Math.max(0, Number(it.quantidade) || 0);
+          }
+          const extras = Array.from(demandaExtra.entries())
+            .filter(([, v]) => v.quantidade > 0)
+            .map(([produtoId, v]) => ({ produtoId, quantidade: v.quantidade, nomeProduto: v.nome }));
+          if (extras.length > 0) {
+            const checkExtra = validarDisponibilidadeItens(
+              extras,
+              produtos.filter((p) => belongsToTenant(p.empresaId, pedidoEmpId)),
+              montarFonteCompromisso({
+                empId: pedidoEmpId,
+                pedidos,
+                ordensProducao,
+                ordensProducaoInsumos,
+                belongsToTenant,
+              })
+            );
+            if (!checkExtra.ok) {
+              return res.status(409).json({
+                error: `Estoque insuficiente para aumentar itens em rota: ${checkExtra.erros.join(' ')}`,
+                codigo: 'ESTOQUE_INSUFICIENTE',
+                detalhes: checkExtra.detalhes,
+              });
+            }
+          }
+        }
+      }
+
+      itensAlterados = true;
       let subtotal = 0;
       const itensProcessados: ItemPedido[] = itens.map((item: any, idx: number) => {
-        const prod = produtos.find((p) => p.id === item.produtoId);
-        const precoUnit = typeof item.precoUnitario === 'number' ? item.precoUnitario : (prod?.precoRecarga || 0);
+        const prod = produtos.find((p) => p.id === item.produtoId && belongsToTenant(p.empresaId, pedidoEmpId));
+        const precoFallback =
+          item.tipoVenda === 'COMPLETO' && prod?.permiteVendaCasco
+            ? prod.precoCompleto
+            : prod?.precoRecarga || 0;
+        const precoUnit = typeof item.precoUnitario === 'number' ? item.precoUnitario : precoFallback;
         const qtd = Number(item.quantidade) || 1;
-        const itemSubtotal = precoUnit * qtd;
+        const itemSubtotal = Number((precoUnit * qtd).toFixed(2));
         subtotal += itemSubtotal;
 
         const precisaCasco = item.tipoVenda === 'RECARGA' && prod && prod.tipoVasilhame !== 'NENHUM';
@@ -9422,6 +11317,7 @@ Se algum campo não for identificado no documento, retorne null para ele.`;
         return {
           id: item.id || `it_${Date.now()}_${idx}`,
           produtoId: item.produtoId,
+          codigoProduto: prod?.codigo || item.codigoProduto,
           nomeProduto: item.nomeProduto || prod?.nome || 'Item',
           categoria: item.categoria || prod?.categoria || 'OUTROS',
           tipoVasilhame: item.tipoVasilhame || prod?.tipoVasilhame || 'NENHUM',
@@ -9436,95 +11332,102 @@ Se algum campo não for identificado no documento, retorne null para ele.`;
       });
 
       pedido.itens = itensProcessados;
-      pedido.subtotal = subtotal;
+      pedido.subtotal = Number(subtotal.toFixed(2));
     }
 
     if (typeof taxaEntrega === 'number') pedido.taxaEntrega = Math.max(0, taxaEntrega);
     if (typeof desconto === 'number') pedido.desconto = Math.max(0, desconto);
-    pedido.total = Math.max(0, pedido.subtotal + pedido.taxaEntrega - pedido.desconto);
+    pedido.total = Number(Math.max(0, pedido.subtotal + pedido.taxaEntrega - pedido.desconto).toFixed(2));
 
     if (formaPagamentoPrevista) pedido.formaPagamentoPrevista = formaPagamentoPrevista;
     if (pagamentosPrevistos !== undefined) pedido.pagamentosPrevistos = pagamentosPrevistos;
     if (formaPagamentoRealizada) pedido.formaPagamentoRealizada = formaPagamentoRealizada;
     if (pagamentosRealizados !== undefined) pedido.pagamentosRealizados = pagamentosRealizados;
-    if (trocoPara !== undefined) {
-      pedido.trocoPara = pedido.formaPagamentoPrevista === 'DINHEIRO' && trocoPara ? Number(trocoPara) : undefined;
-    }
+    if (trocoPara !== undefined) pedido.trocoPara = trocoPara ? Number(trocoPara) : undefined;
     if (valorRecebido !== undefined) pedido.valorRecebido = valorRecebido ? Number(valorRecebido) : undefined;
     if (observacoes !== undefined) pedido.observacoes = observacoes;
     if (tipoEntrega !== undefined) pedido.tipoEntrega = tipoEntrega;
     if (pedido.tipoEntrega === 'RETIRADA_BALCAO') {
       pedido.taxaEntrega = 0;
-      pedido.total = Math.max(0, pedido.subtotal - pedido.desconto);
+      pedido.total = Number(Math.max(0, pedido.subtotal - pedido.desconto).toFixed(2));
     }
     if (dataHoraEntregaAgendada !== undefined) pedido.dataHoraEntregaAgendada = dataHoraEntregaAgendada;
     if (previsaoMinutos !== undefined) pedido.previsaoMinutos = previsaoMinutos;
 
-    // Atualização de status e entregador
-    const statusAnterior = pedido.status;
-    const entregadorAnteriorId = pedido.entregadorId;
+    const proximoStatus = status || statusAnterior;
 
-    const empEditId = getTargetEmpresaId(req) || pedido.empresaId || 'emp1';
-    const empEdit = empresas.find((e) => e.id === empEditId);
-    const exigeTurnoAtivo = empresaPossuiModulo(empEdit, 'frota_jornadas');
-    if (exigeTurnoAtivo && entregadorId && (status === 'EM_ROTA' || pedido.status === 'EM_ROTA')) {
-      await getFreshTurnos();
-      const turnoAtivo = turnos.find((t) => t.entregadorId === entregadorId && t.status === 'EM_ANDAMENTO');
-      if (!turnoAtivo) {
-        return res.status(400).json({
-          error: `O entregador selecionado não possui um turno aberto no momento. O operador/caixa só pode despachar pedidos para entregadores com turno ativo em andamento.`,
-        });
+    // Ajusta delta de estoque se itens mudaram em um pedido que já baixou estoque (e não está sendo cancelado agora)
+    const jaBaixouEstoqueAntes =
+      statusAnterior === 'EM_ROTA' || statusAnterior === 'ENTREGUE' || statusAnterior === 'CONCLUIDO';
+    if (itensAlterados && jaBaixouEstoqueAntes && proximoStatus !== 'CANCELADO') {
+      const antPorProd = new Map<string, number>();
+      itensAnteriores.forEach((it) => {
+        antPorProd.set(it.produtoId, (antPorProd.get(it.produtoId) || 0) + Number(it.quantidade || 0));
+      });
+      const novPorProd = new Map<string, number>();
+      pedido.itens.forEach((it) => {
+        novPorProd.set(it.produtoId, (novPorProd.get(it.produtoId) || 0) + Number(it.quantidade || 0));
+      });
+      const todosProdIds = new Set([...antPorProd.keys(), ...novPorProd.keys()]);
+      for (const prodId of todosProdIds) {
+        const diff = (novPorProd.get(prodId) || 0) - (antPorProd.get(prodId) || 0);
+        if (diff !== 0) {
+          await registrarMovimentacaoEstoque({
+            produtoId: prodId,
+            empresaId: pedidoEmpId,
+            tipoMovimentacao: 'AJUSTE_MANUAL',
+            deltaCheio: -diff,
+            deltaVazio: 0,
+            pedidoId: pedido.id,
+            pedidoCodigo: pedido.codigo,
+            usuarioResponsavel: (req as any).user?.nome || 'Gerente / Edição',
+            motivo: `Ajuste de itens na edição do pedido ${pedido.codigo} (${diff > 0 ? `+${diff}` : diff})`,
+          });
+        }
       }
     }
 
-    if (status && status !== pedido.status) {
-      if (
-        (status === 'ENTREGUE' || status === 'CONCLUIDO') ||
-        (statusAnterior === 'ENTREGUE' || statusAnterior === 'CONCLUIDO')
-      ) {
-        return res.status(400).json({
-          error: 'Transições envolvendo ENTREGUE/CONCLUÍDO devem ser feitas pelos fluxos de Baixa, Estorno ou Acerto de Caixa.',
-        });
+    // Ajusta delta de fiado se pedido já entregue/concluído teve alteração de total ou pagamentos
+    const jaLiquidadoAntes = statusAnterior === 'ENTREGUE' || statusAnterior === 'CONCLUIDO';
+    if (jaLiquidadoAntes && proximoStatus !== 'CANCELADO') {
+      const fiadoAntes = valorFiadoDePagamentos(
+        pagamentosAnteriores,
+        pedido.formaPagamentoRealizada || pedido.formaPagamentoPrevista,
+        totalAnterior
+      );
+      const pagamentosNovos = pedido.pagamentosRealizados && pedido.pagamentosRealizados.length > 0
+        ? pedido.pagamentosRealizados
+        : [{ forma: pedido.formaPagamentoRealizada || pedido.formaPagamentoPrevista, valor: pedido.total }];
+      const fiadoDepois = valorFiadoDePagamentos(
+        pagamentosNovos,
+        pedido.formaPagamentoRealizada || pedido.formaPagamentoPrevista,
+        pedido.total
+      );
+      const deltaFiado = Number((fiadoDepois - fiadoAntes).toFixed(2));
+      if (deltaFiado !== 0) {
+        const cliObj = clientes.find((c) => c.id === pedido.clienteId && belongsToTenant(c.empresaId, pedidoEmpId));
+        if (cliObj) {
+          cliObj.saldoDevedor = Number(Math.max(0, (cliObj.saldoDevedor || 0) + deltaFiado).toFixed(2));
+          pedido.cliente.saldoDevedor = cliObj.saldoDevedor;
+          await persistirFinanceiroCliente(cliObj);
+        }
       }
-      if (status === 'CANCELADO') {
-        pedido.status = 'CANCELADO';
-        reverterEfeitosPedidoAoCancelar(
+    }
+
+    if (status && status !== statusAnterior) {
+      pedido.status = status;
+      if (status === 'EM_ROTA' && !pedido.despachadoEm) {
+        pedido.despachadoEm = new Date().toISOString();
+      } else if (status === 'ENTREGUE' && !pedido.entregueEm) {
+        pedido.entregueEm = new Date().toISOString();
+      } else if (status === 'CONCLUIDO' && !pedido.concluidoEm) {
+        pedido.concluidoEm = new Date().toISOString();
+      } else if (status === 'CANCELADO') {
+        await reverterEfeitosPedidoAoCancelar(
           pedido,
           statusAnterior,
           (req as any).user?.nome || 'Gerente / Edição'
         );
-      } else {
-        if (status === 'EM_ROTA' && (statusAnterior === 'PENDENTE' || statusAnterior === 'DEVOLVIDO_CORRECAO')) {
-          pedido.itens.forEach((it) => {
-            registrarMovimentacaoEstoque({
-              produtoId: it.produtoId,
-              tipoMovimentacao: 'DESPACHO_ROTA',
-              deltaCheio: -it.quantidade,
-              deltaVazio: 0,
-              pedidoId: pedido.id,
-              pedidoCodigo: pedido.codigo,
-              entregadorId: entregadorId || pedido.entregadorId,
-              usuarioResponsavel: (req as any).user?.nome || 'Gerente / Edição',
-              motivo: `Despacho via edição do pedido ${pedido.codigo}`,
-            });
-          });
-          if (!pedido.despachadoEm) pedido.despachadoEm = new Date().toISOString();
-        } else if (status === 'PENDENTE' && statusAnterior === 'EM_ROTA') {
-          pedido.itens.forEach((it) => {
-            registrarMovimentacaoEstoque({
-              produtoId: it.produtoId,
-              tipoMovimentacao: 'RETORNO_ROTA',
-              deltaCheio: it.quantidade,
-              deltaVazio: 0,
-              pedidoId: pedido.id,
-              pedidoCodigo: pedido.codigo,
-              entregadorId: pedido.entregadorId,
-              usuarioResponsavel: (req as any).user?.nome || 'Gerente / Edição',
-              motivo: `Retorno para base via edição do pedido ${pedido.codigo}`,
-            });
-          });
-        }
-        pedido.status = status;
       }
     }
 
@@ -9533,7 +11436,7 @@ Se algum campo não for identificado no documento, retorne null para ele.`;
         pedido.entregadorId = undefined;
         pedido.entregadorNome = undefined;
       } else {
-        const ent = entregadores.find((e) => e.id === entregadorId);
+        const ent = entregadores.find((e) => e.id === entregadorId && belongsToTenant(e.empresaId, pedidoEmpId));
         if (ent) {
           pedido.entregadorId = ent.id;
           pedido.entregadorNome = `${ent.nome} (${ent.veiculo})`;
@@ -9542,44 +11445,76 @@ Se algum campo não for identificado no documento, retorne null para ele.`;
     }
 
     sincronizarContagemEntregadores([entregadorAnteriorId, pedido.entregadorId]);
-
     pedido.versao += 1;
 
-    if (motivoAjuste) {
-      const dataHoraStr = new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
-      const registroAudit = `\n[Ajuste Gerencial ${dataHoraStr}]: ${motivoAjuste}`;
-      pedido.observacoes = (pedido.observacoes || '') + registroAudit;
-    }
+    await registrarEventoPedido({
+      empresaId: pedidoEmpId,
+      pedidoId: pedido.id,
+      tipo: statusAnterior !== pedido.status ? `STATUS_${pedido.status}` : 'EDICAO_GERENCIAL',
+      descricao: motivoAjuste
+        ? `Edição gerencial: ${motivoAjuste}`
+        : `Pedido atualizado (${statusAnterior} -> ${pedido.status})`,
+      usuarioId: (req as any).user?.id,
+      usuarioNome: (req as any).user?.nome || 'Gerência',
+      metadata: {
+        statusAnterior,
+        statusNovo: pedido.status,
+        totalAnterior,
+        totalNovo: pedido.total,
+        itensAlterados,
+      },
+    });
 
-    console.log(`[Gerência] Pedido ${pedido.codigo} atualizado pelo gerente.`);
     try {
       const supabase = getSupabase();
       if (supabase) {
-         await supabase.from('pedidos').update({
-            status: pedido.status,
-            entregador_id: pedido.entregadorId || null,
-            entregador_nome: pedido.entregadorNome || null,
-            subtotal: pedido.subtotal,
-            taxa_entrega: pedido.taxaEntrega,
-            desconto: pedido.desconto,
-            total: pedido.total,
-            itens: pedido.itens,
-            tipo_entrega: pedido.tipoEntrega || 'IMEDIATA',
-            data_hora_entrega_agendada: pedido.dataHoraEntregaAgendada || null,
-            forma_pagamento_prevista: pedido.formaPagamentoPrevista,
-            pagamentos_previstos: pedido.pagamentosPrevistos || [],
-            forma_pagamento_realizada: pedido.formaPagamentoRealizada || null,
-            pagamentos_realizados: pedido.pagamentosRealizados || null,
-            valor_recebido: pedido.valorRecebido ?? null,
-            troco_para: pedido.trocoPara || null,
-            despachado_em: pedido.despachadoEm || null,
-            entregue_em: pedido.entregueEm || null,
-            concluido_em: pedido.concluidoEm || null,
-            observacoes: pedido.observacoes,
-            versao: pedido.versao,
-         }).eq('id', pedido.id);
+        await supabase.from('pedidos').update({
+          status: pedido.status,
+          entregador_id: pedido.entregadorId || null,
+          entregador_nome: pedido.entregadorNome || null,
+          subtotal: pedido.subtotal,
+          taxa_entrega: pedido.taxaEntrega,
+          desconto: pedido.desconto,
+          total: pedido.total,
+          tipo_entrega: pedido.tipoEntrega || 'IMEDIATA',
+          data_hora_entrega_agendada: pedido.dataHoraEntregaAgendada || null,
+          forma_pagamento_prevista: pedido.formaPagamentoPrevista,
+          pagamentos_previstos: pedido.pagamentosPrevistos || [],
+          forma_pagamento_realizada: pedido.formaPagamentoRealizada || null,
+          pagamentos_realizados: pedido.pagamentosRealizados || null,
+          valor_recebido: pedido.valorRecebido ?? null,
+          troco_para: pedido.trocoPara || null,
+          despachado_em: pedido.despachadoEm || null,
+          entregue_em: pedido.entregueEm || null,
+          concluido_em: pedido.concluidoEm || null,
+          observacoes: pedido.observacoes || '',
+          itens: pedido.itens,
+          versao: pedido.versao,
+        }).eq('id', pedido.id);
+
+        if (itensAlterados) {
+          await supabase.from('itens_pedido').delete().eq('pedido_id', pedido.id);
+          if (pedido.itens.length > 0) {
+            await supabase.from('itens_pedido').upsert(
+              pedido.itens.map((it) => ({
+                id: it.id,
+                pedido_id: pedido.id,
+                produto_id: it.produtoId,
+                nome_produto: it.nomeProduto,
+                categoria: it.categoria,
+                tipo_vasilhame: it.tipoVasilhame,
+                tipo_venda: it.tipoVenda,
+                quantidade: it.quantidade,
+                preco_unitario: it.precoUnitario,
+                subtotal: it.subtotal,
+                vasilhames_recolhidos_esperados: it.vasilhamesRecolhidosEsperados,
+                vasilhames_recolhidos_reais: it.vasilhamesRecolhidosReais ?? 0,
+              }))
+            );
+          }
+        }
       }
-    } catch(e) {}
+    } catch (e) {}
     res.json({ sucesso: true, pedido });
   });
 
@@ -9593,23 +11528,33 @@ Se algum campo não for identificado no documento, retorne null para ele.`;
     if (empId && pedido.empresaId && pedido.empresaId !== empId) {
       return res.status(403).json({ error: 'Acesso negado: este pedido pertence a outra empresa.' });
     }
+    if (pedido.status === 'CANCELADO') {
+      return res.status(400).json({ error: 'Este pedido já está cancelado.' });
+    }
 
     const statusAnterior = pedido.status;
     pedido.status = 'CANCELADO';
     pedido.versao += 1;
 
-    reverterEfeitosPedidoAoCancelar(
+    await reverterEfeitosPedidoAoCancelar(
       pedido,
       statusAnterior,
       (req as any).user?.nome || 'Gerente / Balcão'
     );
     sincronizarContagemEntregadores([pedido.entregadorId]);
 
-    const registroCancel = `\n[CANCELADO GERENTE ${new Date().toLocaleTimeString()}]: ${motivo || 'Cancelado pelo gerente'}`;
-    pedido.observacoes = (pedido.observacoes || '') + registroCancel;
+    await registrarEventoPedido({
+      empresaId: pedido.empresaId || empId || 'emp1',
+      pedidoId: pedido.id,
+      tipo: 'CANCELAMENTO',
+      descricao: motivo || 'Cancelado pelo gerente',
+      usuarioId: (req as any).user?.id,
+      usuarioNome: (req as any).user?.nome || 'Gerente / Balcão',
+      metadata: { statusAnterior },
+    });
 
     if (pedido.entregadorId) {
-      dispararNotificacaoPush({
+      await dispararNotificacaoPush({
         entregadorId: pedido.entregadorId,
         titulo: `⚠️ Pedido ${pedido.codigo} Cancelado`,
         corpo: `O gerente cancelou o pedido de ${pedido.cliente.nome}. Não prossiga com a entrega.`,
@@ -9626,10 +11571,11 @@ Se algum campo não for identificado no documento, retorne null para ele.`;
         await supabase.from('pedidos').update({
           status: pedido.status,
           versao: pedido.versao,
-          observacoes: pedido.observacoes,
+          observacoes: pedido.observacoes || '',
+          cashback_ganho: pedido.cashbackGanho ?? 0,
         }).eq('id', pedido.id);
       }
-    } catch(e: any) {
+    } catch (e: any) {
       console.warn('[Supabase Cancelar] Erro:', e?.message || e);
     }
 
@@ -9645,15 +11591,28 @@ Se algum campo não for identificado no documento, retorne null para ele.`;
     if (empId && pedido.empresaId && pedido.empresaId !== empId) {
       return res.status(403).json({ error: 'Acesso negado: este pedido pertence a outra empresa.' });
     }
-    if (pedido.status !== 'CANCELADO') {
-      return res.status(400).json({ error: 'Apenas pedidos cancelados podem ser reabertos.' });
+    if (pedido.status !== 'CANCELADO' && pedido.status !== 'DEVOLVIDO_CORRECAO') {
+      return res.status(400).json({ error: 'Apenas pedidos cancelados ou devolvidos podem ser reabertos.' });
     }
 
+    const statusAnterior = pedido.status;
     pedido.status = 'PENDENTE';
     pedido.entregadorId = undefined;
     pedido.entregadorNome = undefined;
+    pedido.devolvidoParaCorrecao = false;
+    pedido.despachadoEm = undefined;
+    pedido.entregueEm = undefined;
+    pedido.concluidoEm = undefined;
     pedido.versao += 1;
-    pedido.observacoes = (pedido.observacoes || '') + `\n[REABERTO GERENTE ${new Date().toLocaleTimeString()}]`;
+
+    await registrarEventoPedido({
+      empresaId: pedido.empresaId || empId || 'emp1',
+      pedidoId: pedido.id,
+      tipo: 'REABERTURA',
+      descricao: `Pedido reaberto de ${statusAnterior} para PENDENTE`,
+      usuarioId: (req as any).user?.id,
+      usuarioNome: (req as any).user?.nome || 'Gerente',
+    });
 
     try {
       const supabase = getSupabase();
@@ -9662,11 +11621,11 @@ Se algum campo não for identificado no documento, retorne null para ele.`;
           status: pedido.status,
           entregador_id: null,
           entregador_nome: null,
+          devolvido_para_correcao: false,
           despachado_em: null,
           entregue_em: null,
           concluido_em: null,
           versao: pedido.versao,
-          observacoes: pedido.observacoes,
         }).eq('id', pedido.id);
       }
     } catch (e: any) {
@@ -9686,10 +11645,31 @@ Se algum campo não for identificado no documento, retorne null para ele.`;
       return res.status(403).json({ error: 'Acesso negado: este pedido pertence a outra empresa.' });
     }
 
+    const alvo = pedidos[index];
+    const statusAnterior = alvo.status;
+    if (statusAnterior !== 'CANCELADO') {
+      await reverterEfeitosPedidoAoCancelar(
+        alvo,
+        statusAnterior,
+        (req as any).user?.nome || 'Exclusão de Pedido'
+      );
+    }
     const [removido] = pedidos.splice(index, 1);
+    sincronizarContagemEntregadores([removido.entregadorId]);
+    await registrarAuditLog({
+      empresaId: removido.empresaId || empId || 'emp1',
+      usuarioId: (req as any).user?.id,
+      usuarioNome: (req as any).user?.nome,
+      acao: 'EXCLUIR_PEDIDO',
+      entidade: 'pedidos',
+      entidadeId: removido.id,
+      detalhes: { codigo: removido.codigo, statusAnterior, total: removido.total },
+    });
+
     try {
       const supabase = getSupabase();
       if (supabase) {
+        await supabase.from('itens_pedido').delete().eq('pedido_id', id);
         await supabase.from('pedidos').delete().eq('id', id);
       }
     } catch (err: any) {}
@@ -9736,6 +11716,12 @@ Se algum campo não for identificado no documento, retorne null para ele.`;
         dataHoraEntregaAgendada,
         previsaoMinutos,
         desconto = 0,
+        cupomCodigo,
+        descontoCupom,
+        descontoCashbackUsado,
+        cashbackUsado,
+        caixaBalcaoId,
+        origemCanal = 'PDV',
         emitidoPorId,
         emitidoPorNome,
         emitidoPorPerfil,
@@ -9743,27 +11729,23 @@ Se algum campo não for identificado no documento, retorne null para ele.`;
 
       let cliente = clientes.find((c) => c.id === clienteId && belongsToTenant(c.empresaId, empId));
       if (!cliente && clienteNovo) {
-        const bairro = bairros.find((b) => b.id === clienteNovo.bairroId && (b.empresaId || 'emp1') === empId) || bairros.find((b) => (b.empresaId || 'emp1') === empId) || bairros[0];
+        const bairro = bairros.find((b) => b.id === clienteNovo.bairroId && belongsToTenant(b.empresaId, empId)) || bairros.find((b) => belongsToTenant(b.empresaId, empId)) || bairros[0];
         cliente = {
           id: `c_${Date.now()}`,
           empresaId: empId,
           nome: clienteNovo.nome,
-          telefone: String(clienteNovo.telefone || '').trim() || '(00) 00000-0000',
-          cpfCnpj: clienteNovo.cpfCnpj || '',
-          email: clienteNovo.email || '',
-          cep: clienteNovo.cep || '',
-          endereco: String(clienteNovo.endereco || '').trim() || 'Não informado',
-          numero: String(clienteNovo.numero || '').trim() || 'S/N',
+          telefone: clienteNovo.telefone,
+          endereco: clienteNovo.endereco,
+          numero: clienteNovo.numero,
           complemento: clienteNovo.complemento || '',
           bairroId: bairro ? bairro.id : 'b1',
           bairroNome: bairro ? bairro.nome : 'Centro',
-          cidade: clienteNovo.cidade || empAtual?.cidade || 'São Paulo',
-          estado: clienteNovo.estado || empAtual?.estado || 'SP',
           referencia: clienteNovo.referencia || '',
           lat: clienteNovo.lat || -23.55052 + (Math.random() - 0.5) * 0.02,
           lng: clienteNovo.lng || -46.633308 + (Math.random() - 0.5) * 0.02,
           saldoDevedor: 0,
-          limiteCredito: clienteNovo.limiteCredito ?? null,
+          saldoCashback: 0,
+          pontosFidelidade: 0,
           totalPedidos: 1,
           vasilhamesPendentes: { P13: 0, P20L: 0, P45: 0 },
           vasilhamesComCliente: { P13: 0, P20L: 0, P45: 0 },
@@ -9778,34 +11760,23 @@ Se algum campo não for identificado no documento, retorne null para ele.`;
               empresa_id: cliente.empresaId,
               nome: cliente.nome,
               telefone: cliente.telefone,
-              cpf_cnpj: cliente.cpfCnpj || null,
-              email: cliente.email || null,
-              cep: cliente.cep || null,
               endereco: cliente.endereco,
               numero: cliente.numero,
               complemento: cliente.complemento,
               bairro_id: cliente.bairroId,
               bairro_nome: cliente.bairroNome,
-              cidade: cliente.cidade,
-              estado: cliente.estado,
+              cidade: empAtual?.cidade || 'São Paulo',
+              estado: empAtual?.estado || 'SP',
               referencia: cliente.referencia,
               lat: cliente.lat,
               lng: cliente.lng,
-              vasilhames_pendentes: cliente.vasilhamesPendentes,
-              vasilhames_com_cliente: cliente.vasilhamesComCliente,
-              limite_credito: cliente.limiteCredito,
+              total_pedidos: cliente.totalPedidos,
               status: 'ATIVO'
             }]);
           }
         } catch (e) {}
       } else if (cliente) {
-        cliente.totalPedidos += 1;
-        const supabase = getSupabase();
-        if (supabase) {
-          Promise.resolve(
-            supabase.from('clientes').update({ total_pedidos: cliente.totalPedidos }).eq('id', cliente.id)
-          ).catch(() => {});
-        }
+        cliente.totalPedidos = (cliente.totalPedidos || 0) + 1;
       }
 
       if (!cliente) {
@@ -9825,6 +11796,7 @@ Se algum campo não for identificado no documento, retorne null para ele.`;
                 ? Math.max(0, Number(taxaRecebida) || 0)
                 : 0));
 
+      const qtdPorProduto = quantidadesTotaisPorProduto(itens || []);
       for (const item of itens || []) {
         const prodCheck = produtos.find((p) => p.id === item.produtoId && belongsToTenant(p.empresaId, empId));
         if (!prodCheck) {
@@ -9832,14 +11804,74 @@ Se algum campo não for identificado no documento, retorne null para ele.`;
         }
       }
 
+      // Estoque disponível = físico − pedidos em emissão − reservas de carrinho − insumos de OP
+      const bloquearSemEstoque = empAtual?.configuracoes?.bloquearVendaSemEstoque !== false;
+      const sessionReserva = String(req.body.reservaSessionId || req.headers['x-pdv-session'] || '').trim();
+      if (bloquearSemEstoque) {
+        const itensCheck = filtrarProdutosNaoSobEncomenda(
+          produtos.filter((p) => belongsToTenant(p.empresaId, empId)),
+          Array.from(qtdPorProduto.entries()).map(([produtoId, quantidade]) => ({
+            produtoId,
+            quantidade,
+          }))
+        );
+        const checkEstoque = validarDisponibilidadeItens(
+          itensCheck,
+          produtos.filter((p) => belongsToTenant(p.empresaId, empId)),
+          montarFonteCompromisso({
+            empId,
+            pedidos,
+            ordensProducao,
+            ordensProducaoInsumos,
+            belongsToTenant,
+            extras: { excluirReservaSessionId: sessionReserva || null },
+          })
+        );
+        if (!checkEstoque.ok) {
+          return res.status(409).json({
+            error: `Estoque insuficiente para concluir a venda: ${checkEstoque.erros.join(' ')}`,
+            codigo: 'ESTOQUE_INSUFICIENTE',
+            detalhes: checkEstoque.detalhes,
+          });
+        }
+      }
+
+      const fusoPedido = fusoDaEmpresa(empAtual);
+      const hojePedido = new Date().toLocaleDateString('en-CA', { timeZone: fusoPedido });
+      for (const [produtoId, quantidadePedido] of qtdPorProduto) {
+        const motivoLimite = motivoLimiteVenda({
+          limites: empAtual?.configuracoes?.limitesVenda,
+          produtoId,
+          quantidadePedido,
+          quantidadeNoDia: quantidadeVendidaNoDia(pedidos, cliente.id, produtoId, fusoPedido),
+          clienteId: cliente.id,
+        });
+        if (motivoLimite) {
+          const nomeProduto = produtos.find((p) => p.id === produtoId && belongsToTenant(p.empresaId, empId))?.nome || 'Produto';
+          return res.status(400).json({ error: `${nomeProduto}: ${motivoLimite}` });
+        }
+      }
+
       let subtotal = 0;
       const itensProcessados: ItemPedido[] = (itens || []).map((item: any, idx: number) => {
         const prod = produtos.find((p) => p.id === item.produtoId && belongsToTenant(p.empresaId, empId));
-        const precoUnit =
+        const precoBase =
           item.tipoVenda === 'COMPLETO' && prod?.permiteVendaCasco
             ? prod.precoCompleto
             : prod?.precoRecarga || 0;
-        const itemSubtotal = precoUnit * item.quantidade;
+        const qtdTotalProd = qtdPorProduto.get(item.produtoId) || Number(item.quantidade) || 0;
+        const precoUnit = aplicarPromocao(
+          precoBase,
+          item.produtoId,
+          Number(item.quantidade) || 0,
+          empAtual?.configuracoes?.promocoes,
+          hojePedido,
+          {
+            precoLiquido: prod?.precoRecarga,
+            quantidadeTotalProduto: qtdTotalProd,
+          }
+        ).preco;
+        const itemSubtotal = Number((precoUnit * Number(item.quantidade || 0)).toFixed(2));
         subtotal += itemSubtotal;
 
         const precisaCasco = item.tipoVenda === 'RECARGA' && prod && prod.tipoVasilhame !== 'NENHUM';
@@ -9847,20 +11879,57 @@ Se algum campo não for identificado no documento, retorne null para ele.`;
         return {
           id: `it_${Date.now()}_${idx}`,
           produtoId: item.produtoId,
+          codigoProduto: prod?.codigo,
           nomeProduto: prod?.nome || 'Item',
           categoria: prod?.categoria || 'OUTROS',
           tipoVasilhame: prod?.tipoVasilhame || 'NENHUM',
           tipoVenda: item.tipoVenda,
-          quantidade: item.quantidade,
+          quantidade: Number(item.quantidade) || 1,
           precoUnitario: precoUnit,
           subtotal: itemSubtotal,
-          vasilhamesRecolhidosEsperados: precisaCasco ? item.quantidade : 0,
-          vasilhamesRecolhidosReais: isRetiradaBalcao && precisaCasco ? item.quantidade : 0,
+          vasilhamesRecolhidosEsperados: precisaCasco ? Number(item.quantidade || 0) : 0,
+          vasilhamesRecolhidosReais: isRetiradaBalcao && precisaCasco ? Number(item.quantidade || 0) : 0,
         };
       });
+      subtotal = Number(subtotal.toFixed(2));
 
-      const descontoSeguro = Math.max(0, Number(desconto) || 0);
-      const total = Math.max(0, subtotal + taxaEntrega - descontoSeguro);
+      // Aplicação de Cupom de Desconto
+      const descontoManual = Math.max(0, Number(desconto) || 0);
+      let descontoCupomFinal = Math.max(0, Number(descontoCupom) || 0);
+      let cupomAplicadoObj: CupomDesconto | undefined;
+      const codigoCupomLimpo = cupomCodigo ? String(cupomCodigo).trim().toUpperCase() : '';
+      if (codigoCupomLimpo) {
+        cupomAplicadoObj = cuponsDesconto.find(
+          (c) => belongsToTenant(c.empresaId, empId) && c.codigo.toUpperCase() === codigoCupomLimpo
+        );
+        if (!cupomAplicadoObj || !cupomAplicadoObj.ativo) {
+          return res.status(400).json({ error: `Cupom "${codigoCupomLimpo}" inválido ou inativo.` });
+        }
+        if (cupomAplicadoObj.validoAte && cupomAplicadoObj.validoAte < hojePedido) {
+          return res.status(400).json({ error: `Cupom "${codigoCupomLimpo}" expirado em ${cupomAplicadoObj.validoAte}.` });
+        }
+        if (cupomAplicadoObj.limiteUsos != null && cupomAplicadoObj.usosAtuais >= cupomAplicadoObj.limiteUsos) {
+          return res.status(400).json({ error: `Cupom "${codigoCupomLimpo}" atingiu o limite de usos.` });
+        }
+        if (subtotal < Number(cupomAplicadoObj.pedidoMinimo || 0)) {
+          return res.status(400).json({
+            error: `Cupom "${codigoCupomLimpo}" exige pedido mínimo de R$ ${Number(cupomAplicadoObj.pedidoMinimo || 0).toFixed(2)}.`,
+          });
+        }
+        descontoCupomFinal =
+          cupomAplicadoObj.tipo === 'PERCENTUAL'
+            ? Number(((subtotal * Number(cupomAplicadoObj.valor || 0)) / 100).toFixed(2))
+            : Number(Math.min(subtotal, Number(cupomAplicadoObj.valor || 0)).toFixed(2));
+      }
+
+      // Resgate de Cashback do cliente
+      const cashbackSolicitado = Math.max(0, Number(descontoCashbackUsado ?? cashbackUsado ?? 0) || 0);
+      const saldoCashbackCliente = Math.max(0, Number(cliente.saldoCashback || 0));
+      const tetoCashback = Math.max(0, subtotal + taxaEntrega - descontoManual - descontoCupomFinal);
+      const cashbackUsadoFinal = Number(Math.min(cashbackSolicitado, saldoCashbackCliente, tetoCashback).toFixed(2));
+      const descontoTotal = Number((descontoManual + descontoCupomFinal + cashbackUsadoFinal).toFixed(2));
+
+      const total = Number(Math.max(0, subtotal + taxaEntrega - descontoTotal).toFixed(2));
       const formaPrincipalResolvidaPrevia =
         formaPagamentoPrevista || (pagamentosPrevistos && pagamentosPrevistos[0]?.forma) || 'DINHEIRO';
       const pagamentosParaFiado =
@@ -9872,6 +11941,7 @@ Se algum campo não for identificado no documento, retorne null para ele.`;
       if (recusaFiado) {
         return res.status(400).json({ error: recusaFiado });
       }
+
       const prazoBairro = Number(bairro?.tempoMedioMin || 0);
       const prazoPedido = isRetiradaBalcao
         ? undefined
@@ -9887,14 +11957,97 @@ Se algum campo não for identificado no documento, retorne null para ele.`;
         pagamentosPrevistos && pagamentosPrevistos.length > 0
           ? pagamentosPrevistos
           : [{ forma: formaPrincipalResolvida, valor: total }];
-
-      const caixaAtivoPedido = isRetiradaBalcao
-        ? caixasBalcao.find((c) => (c.empresaId || 'emp1') === empId && c.status === 'ABERTO')
+      const rastreioToken = crypto.randomBytes(12).toString('hex');
+      const caixaBalcaoAtivo = isRetiradaBalcao
+        ? caixaBalcaoId || caixasBalcao.find((c) => belongsToTenant(c.empresaId, empId) && c.status === 'ABERTO')?.id
         : undefined;
-      const rastreioTokenNovo = !isRetiradaBalcao ? crypto.randomBytes(8).toString('hex') : undefined;
+
+      const pedidoId = `ped_${Date.now()}_${Math.random().toString(36).substring(2, 6)}`;
+
+      const usaPixPedido =
+        formaPrincipalResolvida === 'PIX' ||
+        pagamentosListaResolvida.some((pg: any) => pg.forma === 'PIX');
+      const empPix = empresas.find((e) => e.id === empId);
+      const chavePixPedido = empPix?.chavePix || empPix?.configuracoes?.chavePix;
+      let pixTxidAuto: string | undefined;
+      let pixCopiaColaAuto: string | undefined;
+      let pixStatusAuto: 'PENDENTE' | 'PAGO' | undefined;
+      if (usaPixPedido && chavePixPedido && total > 0) {
+        const valorPix =
+          pagamentosListaResolvida
+            .filter((pg: any) => pg.forma === 'PIX')
+            .reduce((acc: number, pg: any) => acc + (Number(pg.valor) || 0), 0) || total;
+        pixTxidAuto = sanitizarTxid(`${codigoPedido}${Date.now().toString().slice(-4)}`);
+        pixCopiaColaAuto = gerarPixCopiaCola({
+          chavePix: chavePixPedido,
+          nomeRecebedor: empPix?.nomeRecebedorPix || empPix?.configuracoes?.nomeRecebedorPix || empPix?.nomeFantasia,
+          cidade: empPix?.cidadePix || empPix?.configuracoes?.cidadePix || empPix?.cidade,
+          valor: valorPix,
+          txid: pixTxidAuto,
+          descricao: `Pedido ${codigoPedido}`,
+        });
+        pixStatusAuto = 'PENDENTE';
+      }
+
+      // Abate Vale-Gás Pré-Pago (comodatos_vasilhames) se utilizado
+      const usaValePrePago =
+        formaPrincipalResolvida === 'VALE_PRE_PAGO' ||
+        pagamentosListaResolvida.some((pg: any) => pg.forma === 'VALE_PRE_PAGO');
+      const comodatosAtualizados: ComodatoVasilhame[] = [];
+      if (usaValePrePago) {
+        const valesAtivosCliente = comodatosVasilhames.filter(
+          (c) =>
+            belongsToTenant(c.empresaId, empId) &&
+            c.clienteId === cliente.id &&
+            c.tipoRegistro === 'VALE_GAS_PRE_PAGO' &&
+            c.status === 'ATIVO' &&
+            Number(c.quantidadeSaldo || 0) > 0
+        );
+        if (valesAtivosCliente.length > 0) {
+          for (const it of itensProcessados) {
+            let restanteAbater = Number(it.quantidade) || 0;
+            const valesCompativeis = valesAtivosCliente.filter(
+              (v) =>
+                v.quantidadeSaldo > 0 &&
+                (v.produtoId ? v.produtoId === it.produtoId : v.tipoVasilhame === it.tipoVasilhame || v.tipoVasilhame === 'NENHUM')
+            );
+            const saldoDisponivelItem = valesCompativeis.reduce((acc, v) => acc + Number(v.quantidadeSaldo || 0), 0);
+            if (valesCompativeis.length > 0 && saldoDisponivelItem < restanteAbater) {
+              return res.status(400).json({
+                error: `Saldo de Vale-Gás Pré-Pago insuficiente para ${it.nomeProduto} (saldo: ${saldoDisponivelItem}, solicitado: ${restanteAbater}).`,
+              });
+            }
+            for (const vale of valesCompativeis) {
+              if (restanteAbater <= 0) break;
+              const abater = Math.min(vale.quantidadeSaldo, restanteAbater);
+              vale.quantidadeSaldo -= abater;
+              restanteAbater -= abater;
+              vale.atualizadoEm = agoraIso;
+              if (vale.quantidadeSaldo <= 0) vale.status = 'ENCERRADO';
+              comodatosAtualizados.push(vale);
+            }
+          }
+        }
+      }
+
+      if (cupomAplicadoObj) {
+        cupomAplicadoObj.usosAtuais = (cupomAplicadoObj.usosAtuais || 0) + 1;
+      }
+      if (cashbackUsadoFinal > 0) {
+        cliente.saldoCashback = Number(Math.max(0, (cliente.saldoCashback || 0) - cashbackUsadoFinal).toFixed(2));
+        await registrarExtratoCashbackDb({
+          empresaId: empId,
+          clienteId: cliente.id,
+          pedidoId,
+          tipo: 'DEBITO',
+          valor: cashbackUsadoFinal,
+          saldoApos: cliente.saldoCashback || 0,
+          descricao: `Resgate de cashback no pedido ${codigoPedido}`,
+        });
+      }
 
       const novoPedido: Pedido = {
-        id: `ped_${Date.now()}`,
+        id: pedidoId,
         empresaId: empId,
         codigo: codigoPedido,
         clienteId: cliente.id,
@@ -9903,7 +12056,10 @@ Se algum campo não for identificado no documento, retorne null para ele.`;
         itens: itensProcessados,
         subtotal,
         taxaEntrega,
-        desconto,
+        desconto: descontoTotal,
+        cupomCodigo: cupomAplicadoObj?.codigo || (codigoCupomLimpo || undefined),
+        descontoCupom: descontoCupomFinal > 0 ? descontoCupomFinal : undefined,
+        descontoCashbackUsado: cashbackUsadoFinal > 0 ? cashbackUsadoFinal : undefined,
         total,
         formaPagamentoPrevista: formaPrincipalResolvida,
         pagamentosPrevistos: pagamentosPrevistos && pagamentosPrevistos.length > 0 ? pagamentosPrevistos : undefined,
@@ -9913,6 +12069,8 @@ Se algum campo não for identificado no documento, retorne null para ele.`;
               pagamentosRealizados: pagamentosListaResolvida,
               valorRecebido: total,
               entregueEm: agoraIso,
+              concluidoEm: agoraIso,
+              caixaBalcaoId: caixaBalcaoAtivo,
             }
           : {}),
         trocoPara: trocoPara ? Number(trocoPara) : undefined,
@@ -9920,35 +12078,35 @@ Se algum campo não for identificado no documento, retorne null para ele.`;
         tipoEntrega: isRetiradaBalcao ? 'RETIRADA_BALCAO' : tipoEntrega,
         dataHoraEntregaAgendada,
         previsaoMinutos: prazoPedido,
+        rastreioToken,
+        pixTxid: pixTxidAuto,
+        pixCopiaCola: pixCopiaColaAuto,
+        pixStatus: pixStatusAuto,
+        origemCanal,
         emitidoPorId: (req as any).user?.id || emitidoPorId || 'u3',
         emitidoPorNome: (req as any).user?.nome || emitidoPorNome || 'Atendente PDV',
         emitidoPorPerfil: (req as any).user?.perfil || emitidoPorPerfil || 'ATENDENTE_PDV',
-        rastreioToken: rastreioTokenNovo,
-        etapaRota: isRetiradaBalcao ? 'ENTREGUE' : 'AGUARDANDO',
-        caixaBalcaoId: caixaAtivoPedido?.id,
         criadoEm: agoraIso,
         sincronizado: true,
         versao: 1,
       };
 
-      const possuiPix =
-        formaPrincipalResolvida === 'PIX' ||
-        pagamentosListaResolvida.some((pg: any) => pg.forma === 'PIX');
-      if (possuiPix) {
-        const pixGerado = gerarPixParaPedido(novoPedido, empAtual);
-        if (pixGerado) {
-          novoPedido.pixTxid = pixGerado.txid;
-          novoPedido.pixCopiaCola = pixGerado.copiaCola;
-          novoPedido.pixStatus = 'AGUARDANDO';
+      // Captura estoque antes da baixa do balcão para cálculo correto da OP automática
+      const estoqueAntesPorProduto = new Map<string, number>();
+      for (const it of itensProcessados) {
+        if (!estoqueAntesPorProduto.has(it.produtoId)) {
+          const pRef = produtos.find((p) => p.id === it.produtoId && belongsToTenant(p.empresaId, empId));
+          if (pRef) estoqueAntesPorProduto.set(it.produtoId, Number(pRef.estoqueCheio ?? pRef.estoqueAtual ?? 0));
         }
       }
 
       if (isRetiradaBalcao) {
         // Baixa estoque imediatamente no balcão (cheio sai, vazio entra quando for recarga de casco)
-        itensProcessados.forEach((it) => {
+        for (const it of itensProcessados) {
           const retornaCascoVazio = it.tipoVenda === 'RECARGA' && it.tipoVasilhame !== 'NENHUM';
-          registrarMovimentacaoEstoque({
+          await registrarMovimentacaoEstoque({
             produtoId: it.produtoId,
+            empresaId: empId,
             tipoMovimentacao: 'SAIDA_VENDA',
             deltaCheio: -it.quantidade,
             deltaVazio: retornaCascoVazio ? it.quantidade : 0,
@@ -9957,7 +12115,16 @@ Se algum campo não for identificado no documento, retorne null para ele.`;
             usuarioResponsavel: novoPedido.emitidoPorNome,
             motivo: `Venda Balcão / Retirada (${novoPedido.codigo})`,
           });
-        });
+
+          // Venda COMPLETO no balcão acrescenta vasilhame em posse do cliente
+          if (it.tipoVenda === 'COMPLETO') {
+            const chave = chaveCasco(it.tipoVasilhame);
+            if (chave) {
+              cliente.vasilhamesComCliente = normalizarSaldoCasco(cliente.vasilhamesComCliente);
+              cliente.vasilhamesComCliente[chave] = (cliente.vasilhamesComCliente[chave] || 0) + it.quantidade;
+            }
+          }
+        }
 
         // Lança fiado no saldo devedor do cliente se aplicável
         const valorFiado = pagamentosListaResolvida
@@ -9965,12 +12132,39 @@ Se algum campo não for identificado no documento, retorne null para ele.`;
           .reduce((acc: number, p: any) => acc + (Number(p.valor) || 0), 0);
         if (valorFiado > 0) {
           cliente.saldoDevedor = Number(((cliente.saldoDevedor || 0) + valorFiado).toFixed(2));
-          persistirFinanceiroCliente(cliente);
         }
         aplicarCashbackNoPedido(novoPedido);
       }
 
+      // Persiste total_pedidos, saldoDevedor, saldoCashback e vasilhames do cliente no Supabase
+      await persistirFinanceiroCliente(cliente);
+
+      // Gera OP automática vinculada ao pedido conforme regras configuradas na empresa
+      const opsCriadas = await gerarOpsAutomaticasParaPedido({
+        pedido: novoPedido,
+        empId,
+        origemLabel: 'PDV',
+        estoqueAntesPorProduto,
+        persistirSupabase: false,
+      });
+
       pedidos.unshift(novoPedido);
+      await registrarEventoPedido({
+        empresaId: empId,
+        pedidoId: novoPedido.id,
+        tipo: 'CRIACAO',
+        descricao: isRetiradaBalcao
+          ? `Venda balcão ${novoPedido.codigo} concluída (R$ ${novoPedido.total.toFixed(2)})`
+          : `Pedido ${novoPedido.codigo} criado via ${origemCanal} (R$ ${novoPedido.total.toFixed(2)})`,
+        usuarioId: novoPedido.emitidoPorId,
+        usuarioNome: novoPedido.emitidoPorNome,
+        metadata: {
+          formaPagamentoPrevista: novoPedido.formaPagamentoPrevista,
+          cupomCodigo: novoPedido.cupomCodigo || null,
+          cashbackUsado: cashbackUsadoFinal,
+          opsGeradas: opsCriadas.map((o) => o.numeroOp),
+        },
+      });
 
       try {
         const supabase = getSupabase();
@@ -9985,6 +12179,10 @@ Se algum campo não for identificado no documento, retorne null para ele.`;
             subtotal: novoPedido.subtotal,
             taxa_entrega: novoPedido.taxaEntrega,
             desconto: novoPedido.desconto,
+            cupom_codigo: novoPedido.cupomCodigo || null,
+            desconto_cupom: novoPedido.descontoCupom ?? 0,
+            desconto_cashback_usado: novoPedido.descontoCashbackUsado ?? 0,
+            cashback_ganho: novoPedido.cashbackGanho ?? 0,
             total: novoPedido.total,
             forma_pagamento: novoPedido.formaPagamentoPrevista,
             forma_pagamento_prevista: novoPedido.formaPagamentoPrevista,
@@ -9993,6 +12191,13 @@ Se algum campo não for identificado no documento, retorne null para ele.`;
             pagamentos_realizados: novoPedido.pagamentosRealizados || null,
             valor_recebido: novoPedido.valorRecebido ?? null,
             entregue_em: novoPedido.entregueEm || null,
+            concluido_em: novoPedido.concluidoEm || null,
+            caixa_balcao_id: novoPedido.caixaBalcaoId || null,
+            rastreio_token: novoPedido.rastreioToken,
+            pix_txid: novoPedido.pixTxid || null,
+            pix_copia_cola: novoPedido.pixCopiaCola || null,
+            pix_status: novoPedido.pixStatus || null,
+            origem_canal: novoPedido.origemCanal || 'PDV',
             troco_para: novoPedido.trocoPara || null,
             observacoes: novoPedido.observacoes || '',
             emitido_por_id: novoPedido.emitidoPorId || null,
@@ -10001,12 +12206,6 @@ Se algum campo não for identificado no documento, retorne null para ele.`;
             tipo_entrega: novoPedido.tipoEntrega || 'IMEDIATA',
             data_hora_entrega_agendada: novoPedido.dataHoraEntregaAgendada || null,
             tempo_estimado_min: novoPedido.previsaoMinutos || 30,
-            rastreio_token: novoPedido.rastreioToken || null,
-            etapa_rota: novoPedido.etapaRota || null,
-            pix_txid: novoPedido.pixTxid || null,
-            pix_copia_cola: novoPedido.pixCopiaCola || null,
-            pix_status: novoPedido.pixStatus || null,
-            caixa_balcao_id: novoPedido.caixaBalcaoId || null,
             criado_em: novoPedido.criadoEm,
             sincronizado: true,
             versao: novoPedido.versao,
@@ -10042,10 +12241,64 @@ Se algum campo não for identificado no documento, retorne null para ele.`;
               console.warn('[Supabase Sync] Erro itens_pedido:', e);
             }
           }
+
+          if (cupomAplicadoObj) {
+            await supabase.from('cupons_desconto').update({ usos_atuais: cupomAplicadoObj.usosAtuais }).eq('id', cupomAplicadoObj.id);
+          }
+
+          for (const vale of comodatosAtualizados) {
+            await supabase.from('comodatos_vasilhames').update({
+              quantidade_saldo: vale.quantidadeSaldo,
+              status: vale.status,
+              atualizado_em: vale.atualizadoEm,
+            }).eq('id', vale.id);
+          }
+
+          for (const op of opsCriadas) {
+            await supabase.from('ordens_producao').insert([{
+              id: op.id,
+              empresa_id: op.empresaId,
+              numero_op: op.numeroOp,
+              pedido_id: op.pedidoId || null,
+              cliente_id: op.clienteId || null,
+              cliente_nome: op.clienteNome || null,
+              produto_id: op.produtoId,
+              produto_nome: op.produtoNome,
+              quantidade_planejada: op.quantidadePlanejada,
+              quantidade_produzida: 0,
+              unidade_medida: op.unidadeMedida,
+              data_previsao_entrega: op.dataPrevisaoEntrega || null,
+              status: op.status,
+              tipo_origem: op.tipoOrigem,
+              responsavel_nome: op.responsavelNome || null,
+              created_by_user_id: op.createdByUserId || null,
+              observacoes: op.observacoes || '',
+              criado_em: op.criadoEm,
+            }]);
+            const insList = ordensProducaoInsumos.filter((i) => i.ordemProducaoId === op.id);
+            if (insList.length > 0) {
+              await supabase.from('ordens_producao_insumos').insert(insList.map((ins) => ({
+                id: ins.id,
+                empresa_id: op.empresaId,
+                ordem_producao_id: ins.ordemProducaoId,
+                insumo_id: ins.insumoId,
+                insumo_nome: ins.insumoNome,
+                quantidade_necessaria: ins.quantidadeNecessaria,
+                quantidade_utilizada: 0,
+                unidade_medida: ins.unidadeMedida,
+                baixado: false,
+              })));
+            }
+          }
         }
       } catch (err: any) {
         console.warn('[Supabase Sync] Erro pedido:', err?.message || err);
         novoPedido.sincronizado = false;
+      }
+
+      // Libera reserva temporária desta sessão (já virou pedido em emissão ou baixa de balcão)
+      if (sessionReserva) {
+        liberarReservaCarrinhoSessao(empId, sessionReserva, belongsToTenant);
       }
 
       res.status(201).json(novoPedido);
@@ -10056,7 +12309,7 @@ Se algum campo não for identificado no documento, retorne null para ele.`;
   });
 
   // 7.1 Devolução do Pedido pelo Entregador para Correção pelo Emitente
-  app.post('/api/entregador/devolver-pedido', async (req: any, res) => {
+  app.post('/api/entregador/devolver-pedido', requireModule('delivery_rotas'), requirePermission('devolverPedidos', 'despacharPedidos'), async (req, res) => {
     const { pedidoId, entregadorId, motivoDevolucao, observacao } = req.body;
     const empId = getTargetEmpresaId(req);
     const pedido = pedidos.find((p) => p.id === pedidoId);
@@ -10064,45 +12317,35 @@ Se algum campo não for identificado no documento, retorne null para ele.`;
     if (empId && pedido.empresaId && pedido.empresaId !== empId) {
       return res.status(403).json({ error: 'Acesso negado: este pedido pertence a outra empresa.' });
     }
-    const permsDevolucao = req.effectivePermissions || resolveEffectivePermissions(req.user);
-    const podeDevolver =
-      req.isSuperAdmin ||
-      req.user?.perfil === 'ADMIN' ||
-      permsDevolucao.devolverPedidos ||
-      permsDevolucao.despacharPedidos ||
-      permsDevolucao.editarPedidos ||
-      isAuthorizedForEntregador(req, pedido.entregadorId || entregadorId);
-    if (!podeDevolver) {
-      return res.status(403).json({ error: 'Você não possui permissão para devolver este pedido.' });
-    }
     if (pedido.status !== 'EM_ROTA') {
-      return res.status(400).json({ error: `Apenas pedidos EM ROTA podem ser devolvidos (status atual: ${pedido.status}).` });
+      return res.status(400).json({
+        error: `Somente pedidos EM_ROTA podem ser devolvidos pela rota (status atual: ${pedido.status}).`,
+      });
     }
 
-    const entregador = entregadores.find((e) => e.id === entregadorId) || {
-      id: entregadorId || 'e1',
-      nome: 'Entregador',
+    const pedidoEmpId = pedido.empresaId || empId || 'emp1';
+    const entregador = entregadores.find((e) => e.id === entregadorId && belongsToTenant(e.empresaId, pedidoEmpId)) || {
+      id: entregadorId || pedido.entregadorId || 'e1',
+      nome: (req as any).user?.nome || 'Entregador',
       veiculo: 'Moto',
     };
 
     // Estorna itens de volta ao estoque da base com registro no Ledger
-    pedido.itens.forEach((item) => {
-      const prod = produtos.find((pr) => pr.id === item.produtoId);
-      if (prod) {
-        registrarMovimentacaoEstoque({
-          produtoId: prod.id,
-          tipoMovimentacao: 'RETORNO_ROTA',
-          deltaCheio: item.quantidade,
-          deltaVazio: 0,
-          pedidoId: pedido.id,
-          pedidoCodigo: pedido.codigo,
-          entregadorId: entregador.id,
-          entregadorNome: entregador.nome,
-          usuarioResponsavel: entregador.nome,
-          motivo: `Devolução para correção do pedido ${pedido.codigo}: ${motivoDevolucao || 'Sem motivo'}`,
-        });
-      }
-    });
+    for (const item of pedido.itens) {
+      await registrarMovimentacaoEstoque({
+        produtoId: item.produtoId,
+        empresaId: pedidoEmpId,
+        tipoMovimentacao: 'RETORNO_ROTA',
+        deltaCheio: item.quantidade,
+        deltaVazio: 0,
+        pedidoId: pedido.id,
+        pedidoCodigo: pedido.codigo,
+        entregadorId: entregador.id,
+        entregadorNome: entregador.nome,
+        usuarioResponsavel: entregador.nome,
+        motivo: `Devolução para correção do pedido ${pedido.codigo}: ${motivoDevolucao || 'Sem motivo'}`,
+      });
+    }
 
     pedido.status = 'DEVOLVIDO_CORRECAO';
     pedido.devolvidoParaCorrecao = true;
@@ -10112,19 +12355,18 @@ Se algum campo não for identificado no documento, retorne null para ele.`;
     pedido.devolvidoPorNome = entregador.nome;
     pedido.versao += 1;
 
-    const dataHoraStr = new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
-    const registroDevolucao = `\n[DEVOLVIDO P/ CORREÇÃO ${dataHoraStr} por ${entregador.nome}]: Motivo: ${pedido.motivoDevolucao}${
-      observacao ? ` • Obs: ${observacao}` : ''
-    }`;
-    pedido.observacoes = (pedido.observacoes || '') + registroDevolucao;
+    await registrarEventoPedido({
+      empresaId: pedidoEmpId,
+      pedidoId: pedido.id,
+      tipo: 'DEVOLUCAO_ROTA',
+      descricao: `${pedido.motivoDevolucao}${observacao ? ` | Obs: ${observacao}` : ''}`,
+      usuarioId: (req as any).user?.id || entregador.id,
+      usuarioNome: entregador.nome,
+    });
 
-    // Atualiza contagem do entregador
-    const entObj = entregadores.find((e) => e.id === entregador.id);
-    if (entObj) {
-      entObj.pedidosAtivosCount = pedidos.filter(
-        (p) => p.entregadorId === entObj.id && (p.status === 'EM_ROTA' || p.status === 'ENTREGUE')
-      ).length;
-    }
+    // Atualiza contagem do entregador (apenas EM_ROTA)
+    sincronizarContagemEntregadores([entregador.id, pedido.entregadorId]);
+    const entObj = entregadores.find((e) => e.id === entregador.id && belongsToTenant(e.empresaId, pedidoEmpId));
 
     try {
       const supabase = getSupabase();
@@ -10134,7 +12376,6 @@ Se algum campo não for identificado no documento, retorne null para ele.`;
             status: pedido.status,
             devolvido_para_correcao: pedido.devolvidoParaCorrecao,
             motivo_devolucao: pedido.motivoDevolucao,
-            observacao_devolucao: observacao || null,
             devolvido_em: pedido.devolvidoEm,
             devolvido_por_id: pedido.devolvidoPorId,
             devolvido_por_nome: pedido.devolvidoPorNome,
@@ -10143,32 +12384,20 @@ Se algum campo não for identificado no documento, retorne null para ele.`;
           }).eq('id', pedido.id)
         ];
 
-        // Atualiza estoque devolvido
-        pedido.itens.forEach((item) => {
-          const prod = produtos.find((pr) => pr.id === item.produtoId);
-          if (prod) {
-            promises.push(
-              supabase.from('produtos').update({
-                estoque_cheio: prod.estoqueCheio,
-                estoque_atual: prod.estoqueCheio,
-              }).eq('id', prod.id)
-            );
-          }
-        });
-
         if (entObj) {
           promises.push(
-            supabase.from('entregadores').update({ pedidos_ativos_count: entObj.pedidosAtivosCount }).eq('id', entObj.id)
+            supabase.from('entregadores').update({
+              pedidos_ativos_count: entObj.pedidosAtivosCount,
+              status: entObj.status,
+            }).eq('id', entObj.id)
           );
         }
 
         await Promise.allSettled(promises);
       }
-    } catch(e: any) {
+    } catch (e: any) {
       console.warn('[Supabase Devolver] Erro:', e?.message || e);
     }
-
-    console.log(`[Devolução] Pedido ${pedido.codigo} devolvido por ${entregador.nome}: ${motivoDevolucao}`);
 
     res.json({
       sucesso: true,
@@ -10186,9 +12415,8 @@ Se algum campo não for identificado no documento, retorne null para ele.`;
     if (empId && pedido.empresaId && pedido.empresaId !== empId) {
       return res.status(403).json({ error: 'Acesso negado: este pedido pertence a outra empresa.' });
     }
-    if (pedido.status !== 'DEVOLVIDO_CORRECAO' && !pedido.devolvidoParaCorrecao) {
-      return res.status(400).json({ error: `Apenas pedidos devolvidos para correção podem ser reenviados (status atual: ${pedido.status}).` });
-    }
+    const pedidoEmpId = pedido.empresaId || empId || 'emp1';
+    const empPedido = empresas.find((e) => e.id === pedidoEmpId);
 
     const {
       cliente,
@@ -10203,27 +12431,73 @@ Se algum campo não for identificado no documento, retorne null para ele.`;
       corrigidoPorNome,
     } = req.body;
 
+    if (despacharDireto && entregadorId) {
+      await getFreshTurnos();
+      const turnoAtivo = turnos.find(
+        (t) => t.entregadorId === entregadorId && t.status === 'EM_ANDAMENTO' && belongsToTenant(t.empresaId, pedidoEmpId)
+      );
+      if (!turnoAtivo) {
+        return res.status(400).json({
+          error: 'O entregador selecionado não possui um turno aberto no momento para despacho imediato.',
+        });
+      }
+    }
+
     if (cliente) {
       pedido.cliente = { ...pedido.cliente, ...cliente };
-      const cliIdx = clientes.findIndex((c) => c.id === pedido.clienteId);
+      const cliIdx = clientes.findIndex((c) => c.id === pedido.clienteId && belongsToTenant(c.empresaId, pedidoEmpId));
       if (cliIdx !== -1) {
         clientes[cliIdx] = { ...clientes[cliIdx], ...cliente };
       }
     }
 
     if (Array.isArray(itens)) {
+      if (empPedido?.configuracoes?.bloquearVendaSemEstoque !== false) {
+        const checkCorrigir = validarDisponibilidadeItens(
+          filtrarProdutosNaoSobEncomenda(
+            produtos.filter((p) => belongsToTenant(p.empresaId, pedidoEmpId)),
+            itens.map((item: any) => ({
+              produtoId: item.produtoId,
+              quantidade: Number(item.quantidade) || 1,
+              nomeProduto: item.nomeProduto,
+            }))
+          ),
+          produtos.filter((p) => belongsToTenant(p.empresaId, pedidoEmpId)),
+          montarFonteCompromisso({
+            empId: pedidoEmpId,
+            pedidos,
+            ordensProducao,
+            ordensProducaoInsumos,
+            belongsToTenant,
+            extras: { excluirPedidoId: pedido.id },
+          })
+        );
+        if (!checkCorrigir.ok) {
+          return res.status(409).json({
+            error: `Estoque insuficiente na correção: ${checkCorrigir.erros.join(' ')}`,
+            codigo: 'ESTOQUE_INSUFICIENTE',
+            detalhes: checkCorrigir.detalhes,
+          });
+        }
+      }
+
       let subtotal = 0;
       pedido.itens = itens.map((item: any, idx: number) => {
-        const prod = produtos.find((p) => p.id === item.produtoId);
-        const precoUnit = typeof item.precoUnitario === 'number' ? item.precoUnitario : (prod?.precoRecarga || 0);
+        const prod = produtos.find((p) => p.id === item.produtoId && belongsToTenant(p.empresaId, pedidoEmpId));
+        const precoFallback =
+          item.tipoVenda === 'COMPLETO' && prod?.permiteVendaCasco
+            ? prod.precoCompleto
+            : prod?.precoRecarga || 0;
+        const precoUnit = typeof item.precoUnitario === 'number' ? item.precoUnitario : precoFallback;
         const qtd = Number(item.quantidade) || 1;
-        const itemSubtotal = precoUnit * qtd;
+        const itemSubtotal = Number((precoUnit * qtd).toFixed(2));
         subtotal += itemSubtotal;
         const precisaCasco = item.tipoVenda === 'RECARGA' && prod && prod.tipoVasilhame !== 'NENHUM';
 
         return {
           id: item.id || `it_${Date.now()}_${idx}`,
           produtoId: item.produtoId,
+          codigoProduto: prod?.codigo || item.codigoProduto,
           nomeProduto: item.nomeProduto || prod?.nome || 'Item',
           categoria: item.categoria || prod?.categoria || 'OUTROS',
           tipoVasilhame: item.tipoVasilhame || prod?.tipoVasilhame || 'NENHUM',
@@ -10235,12 +12509,12 @@ Se algum campo não for identificado no documento, retorne null para ele.`;
           vasilhamesRecolhidosReais: 0,
         };
       });
-      pedido.subtotal = subtotal;
+      pedido.subtotal = Number(subtotal.toFixed(2));
     }
 
     if (typeof taxaEntrega === 'number') pedido.taxaEntrega = Math.max(0, taxaEntrega);
     if (typeof desconto === 'number') pedido.desconto = Math.max(0, desconto);
-    pedido.total = Math.max(0, pedido.subtotal + pedido.taxaEntrega - pedido.desconto);
+    pedido.total = Number(Math.max(0, pedido.subtotal + pedido.taxaEntrega - pedido.desconto).toFixed(2));
 
     if (formaPagamentoPrevista) pedido.formaPagamentoPrevista = formaPagamentoPrevista;
     if (trocoPara !== undefined) pedido.trocoPara = trocoPara ? Number(trocoPara) : undefined;
@@ -10249,40 +12523,58 @@ Se algum campo não for identificado no documento, retorne null para ele.`;
     pedido.devolvidoParaCorrecao = false;
     pedido.versao += 1;
 
-    const dataHoraStr = new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
-    const logCorrecao = `\n[CORRIGIDO PELO EMITENTE ${dataHoraStr} (${corrigidoPorNome || 'Atendente'})]: Dados ajustados e liberados.`;
-    pedido.observacoes = (pedido.observacoes || '') + logCorrecao;
-
+    let entDespacho: Entregador | undefined;
     if (despacharDireto && entregadorId) {
-      const empReenvio = empresas.find((e) => e.id === (pedido.empresaId || empId || 'emp1'));
-      const exigeTurnoReenvio = empresaPossuiModulo(empReenvio, 'frota_jornadas');
-      if (exigeTurnoReenvio) {
-        await getFreshTurnos();
-        const temTurno = turnos.some((t) => t.entregadorId === entregadorId && t.status === 'EM_ANDAMENTO');
-        if (!temTurno) {
-          return res.status(400).json({ error: 'O entregador selecionado não possui turno aberto para despacho direto.' });
+      entDespacho = entregadores.find((e) => e.id === entregadorId && belongsToTenant(e.empresaId, pedidoEmpId));
+      if (entDespacho) {
+        if (empPedido?.configuracoes?.bloquearVendaSemEstoque !== false) {
+          const checkReenvio = validarDisponibilidadeItens(
+            filtrarProdutosNaoSobEncomenda(
+              produtos.filter((p) => belongsToTenant(p.empresaId, pedidoEmpId)),
+              (pedido.itens || []).map((it) => ({
+                produtoId: it.produtoId,
+                quantidade: Number(it.quantidade) || 0,
+                nomeProduto: it.nomeProduto,
+              }))
+            ),
+            produtos.filter((p) => belongsToTenant(p.empresaId, pedidoEmpId)),
+            montarFonteCompromisso({
+              empId: pedidoEmpId,
+              pedidos,
+              ordensProducao,
+              ordensProducaoInsumos,
+              belongsToTenant,
+              extras: { excluirPedidoId: pedido.id },
+            })
+          );
+          if (!checkReenvio.ok) {
+            return res.status(409).json({
+              error: `Estoque insuficiente para o reenvio: ${checkReenvio.erros.join(' ')}`,
+              codigo: 'ESTOQUE_INSUFICIENTE',
+              detalhes: checkReenvio.detalhes,
+            });
+          }
         }
-      }
-      const ent = entregadores.find((e) => e.id === entregadorId);
-      if (ent) {
-        pedido.entregadorId = ent.id;
-        pedido.entregadorNome = `${ent.nome} (${ent.veiculo})`;
+        pedido.entregadorId = entDespacho.id;
+        pedido.entregadorNome = `${entDespacho.nome} (${entDespacho.veiculo})`;
         pedido.status = 'EM_ROTA';
         pedido.despachadoEm = new Date().toISOString();
-        pedido.itens.forEach((it) => {
-          registrarMovimentacaoEstoque({
+        for (const it of pedido.itens) {
+          await registrarMovimentacaoEstoque({
             produtoId: it.produtoId,
+            empresaId: pedidoEmpId,
             tipoMovimentacao: 'DESPACHO_ROTA',
             deltaCheio: -it.quantidade,
             deltaVazio: 0,
             pedidoId: pedido.id,
             pedidoCodigo: pedido.codigo,
-            entregadorId: ent.id,
-            entregadorNome: ent.nome,
-            usuarioResponsavel: corrigidoPorNome || 'Atendente',
-            motivo: `Reenvio direto em rota do pedido ${pedido.codigo}`,
+            entregadorId: entDespacho.id,
+            entregadorNome: entDespacho.nome,
+            usuarioResponsavel: corrigidoPorNome || (req as any).user?.nome || 'Atendente',
+            motivo: `Reenvio após correção do pedido ${pedido.codigo}`,
           });
-        });
+        }
+        sincronizarContagemEntregadores([entDespacho.id]);
       } else {
         pedido.status = 'PENDENTE';
         pedido.entregadorId = undefined;
@@ -10294,36 +12586,56 @@ Se algum campo não for identificado no documento, retorne null para ele.`;
       pedido.entregadorNome = undefined;
     }
 
+    await registrarEventoPedido({
+      empresaId: pedidoEmpId,
+      pedidoId: pedido.id,
+      tipo: 'CORRECAO_REENVIO',
+      descricao: `Pedido corrigido por ${corrigidoPorNome || (req as any).user?.nome || 'Atendente'} (${pedido.status})`,
+      usuarioId: (req as any).user?.id,
+      usuarioNome: corrigidoPorNome || (req as any).user?.nome || 'Atendente',
+    });
+
     try {
       const supabase = getSupabase();
       if (supabase) {
-        const promises: Promise<any>[] = [
-          supabase.from('pedidos').update({
-            status: pedido.status,
-            entregador_id: pedido.entregadorId || null,
-            subtotal: pedido.subtotal,
-            taxa_entrega: pedido.taxaEntrega,
-            desconto: pedido.desconto,
-            total: pedido.total,
-            forma_pagamento_prevista: pedido.formaPagamentoPrevista,
-            troco_para: pedido.trocoPara,
-            observacoes: pedido.observacoes,
-            devolvido_para_correcao: false,
-            despachado_em: pedido.despachadoEm || null,
-            versao: pedido.versao,
-          }).eq('id', pedido.id)
-        ];
+        await supabase.from('pedidos').update({
+          status: pedido.status,
+          entregador_id: pedido.entregadorId || null,
+          entregador_nome: pedido.entregadorNome || null,
+          subtotal: pedido.subtotal,
+          taxa_entrega: pedido.taxaEntrega,
+          desconto: pedido.desconto,
+          total: pedido.total,
+          forma_pagamento_prevista: pedido.formaPagamentoPrevista,
+          troco_para: pedido.trocoPara,
+          observacoes: pedido.observacoes,
+          devolvido_para_correcao: false,
+          despachado_em: pedido.despachadoEm || null,
+          itens: pedido.itens,
+          versao: pedido.versao,
+        }).eq('id', pedido.id);
 
-        if (pedido.status === 'EM_ROTA') {
-          pedido.itens.forEach((it) => {
-            const pr = produtos.find((p) => p.id === it.produtoId);
-            if (pr) {
-              promises.push(supabase.from('produtos').update({ estoque_cheio: pr.estoqueCheio }).eq('id', pr.id));
-            }
-          });
+        if (Array.isArray(itens)) {
+          await supabase.from('itens_pedido').delete().eq('pedido_id', pedido.id);
+          if (pedido.itens.length > 0) {
+            await supabase.from('itens_pedido').upsert(
+              pedido.itens.map((it) => ({
+                id: it.id,
+                pedido_id: pedido.id,
+                produto_id: it.produtoId,
+                nome_produto: it.nomeProduto,
+                categoria: it.categoria,
+                tipo_vasilhame: it.tipoVasilhame,
+                tipo_venda: it.tipoVenda,
+                quantidade: it.quantidade,
+                preco_unitario: it.precoUnitario,
+                subtotal: it.subtotal,
+                vasilhames_recolhidos_esperados: it.vasilhamesRecolhidosEsperados,
+                vasilhames_recolhidos_reais: 0,
+              }))
+            );
+          }
         }
-
-        await Promise.allSettled(promises);
       }
     } catch (e: any) {
       console.warn('[Supabase Corrigir] Erro:', e?.message || e);
@@ -10344,53 +12656,102 @@ Se algum campo não for identificado no documento, retorne null para ele.`;
     }
 
     const empId = getTargetEmpresaId(req);
-    const entregador = entregadores.find((e) => e.id === entregadorId && (!empId || (e.empresaId || 'emp1') === empId));
+    const entregador = entregadores.find((e) => e.id === entregadorId && (!empId || belongsToTenant(e.empresaId, empId)));
 
     if (!entregador) {
       return res.status(404).json({ error: 'Entregador não encontrado' });
     }
+    const tenantId = empId || entregador.empresaId || 'emp1';
 
-    const empDespacho = empresas.find((e) => e.id === (empId || entregador.empresaId || 'emp1'));
-    const exigeTurnoAtivo = empresaPossuiModulo(empDespacho, 'frota_jornadas');
+    const empDespacho = empresas.find((e) => e.id === tenantId);
+    const temFrotaDespacho = empresaPossuiModulo(empDespacho, 'frota_jornadas');
 
-    // Regra: Quando o módulo de frota/jornadas está ativo, exige entregador com turno aberto
-    if (exigeTurnoAtivo) {
-      await getFreshTurnos();
-      const turnoAtivo = turnos.find(
-        (t) =>
-          t.entregadorId === entregador.id &&
-          t.status === 'EM_ANDAMENTO' &&
-          (!empId || (t.empresaId || 'emp1') === empId)
-      );
-      if (!turnoAtivo) {
-        return res.status(400).json({
-          error: `O entregador "${entregador.nome}" não possui um turno aberto no momento. O atendente de caixa só pode escolher e despachar pedidos para entregadores que estiverem com turno aberto.`,
-        });
-      }
+    // Regra: Quando o módulo frota_jornadas está ativo, o entregador precisa estar com turno aberto!
+    await getFreshTurnos();
+    const turnoAtivo = turnos.find(
+      (t) =>
+        t.entregadorId === entregador.id &&
+        t.status === 'EM_ANDAMENTO' &&
+        belongsToTenant(t.empresaId, tenantId)
+    );
+    if (temFrotaDespacho && !turnoAtivo) {
+      return res.status(400).json({
+        error: `O entregador "${entregador.nome}" não possui um turno aberto no momento. O atendente de caixa só pode escolher e despachar pedidos para entregadores que estiverem com turno aberto.`,
+      });
     }
 
     const antecedencia = minutosAntecedenciaAgenda(empDespacho);
     const selecionados = pedidos.filter(
-      (p) => targetIds.includes(p.id) && (!empId || (p.empresaId || 'emp1') === empId)
+      (p) => targetIds.includes(p.id) && belongsToTenant(p.empresaId, tenantId)
     );
-    const statusInvalidos = selecionados.filter((p) => p.status === 'CANCELADO' || p.status === 'ENTREGUE' || p.status === 'CONCLUIDO');
-    if (statusInvalidos.length > 0) {
+    if (selecionados.length === 0) {
+      return res.status(404).json({ error: 'Nenhum pedido válido encontrado para despacho.' });
+    }
+
+    const invalidosStatus = selecionados.filter(
+      (p) => p.status !== 'PENDENTE' && p.status !== 'DEVOLVIDO_CORRECAO' && p.status !== 'EM_ROTA'
+    );
+    if (invalidosStatus.length > 0) {
       return res.status(400).json({
-        error: `Pedido ${statusInvalidos[0].codigo} está com status ${statusInvalidos[0].status} e não pode ser despachado.`,
+        error: `Pedido ${invalidosStatus[0].codigo} não pode ser despachado no status ${invalidosStatus[0].status}.`,
       });
     }
+
     const foraDaJanela = selecionados.filter((p) => !pedidoDentroDaJanela(p, Date.now(), antecedencia));
     if (foraDaJanela.length > 0) {
       return res.status(400).json({
         error: `Pedido ${foraDaJanela[0].codigo} ainda está fora da janela de despacho (${antecedencia} min antes do horário agendado).`,
       });
     }
+
+    // Antes de despachar, garante estoque físico suficiente para pedidos que ainda vão baixar estoque.
+    if (empDespacho?.configuracoes?.bloquearVendaSemEstoque !== false) {
+      const aBaixar = selecionados.filter(
+        (p) => p.status === 'PENDENTE' || p.status === 'DEVOLVIDO_CORRECAO'
+      );
+      if (aBaixar.length > 0) {
+        const itensDespacho = filtrarProdutosNaoSobEncomenda(
+          produtos.filter((p) => belongsToTenant(p.empresaId, tenantId)),
+          aBaixar.flatMap((p) =>
+            (p.itens || []).map((it) => ({
+              produtoId: it.produtoId,
+              quantidade: Number(it.quantidade) || 0,
+              nomeProduto: it.nomeProduto,
+            }))
+          )
+        );
+        const demanda = new Map<string, { qtd: number; nome: string }>();
+        for (const it of itensDespacho) {
+          const cur = demanda.get(it.produtoId) || { qtd: 0, nome: it.nomeProduto || it.produtoId };
+          cur.qtd += it.quantidade;
+          if (it.nomeProduto) cur.nome = it.nomeProduto;
+          demanda.set(it.produtoId, cur);
+        }
+        const errosFisico: string[] = [];
+        for (const [produtoId, info] of demanda.entries()) {
+          const prod = produtos.find((p) => p.id === produtoId && belongsToTenant(p.empresaId, tenantId));
+          const fisico = Math.max(0, Number(prod?.estoqueCheio ?? prod?.estoqueAtual) || 0);
+          if (info.qtd > fisico) {
+            errosFisico.push(`"${info.nome}": necessário ${info.qtd}, físico ${fisico}.`);
+          }
+        }
+        if (errosFisico.length > 0) {
+          return res.status(409).json({
+            error: `Estoque físico insuficiente para despachar: ${errosFisico.join(' ')}`,
+            codigo: 'ESTOQUE_INSUFICIENTE',
+          });
+        }
+      }
+    }
+
+    // Capacidade considera apenas pedidos atualmente EM_ROTA (não ENTREGUE já deixados no cliente)
     const cargaAberta = pedidos
       .filter(
         (p) =>
           p.entregadorId === entregador.id &&
-          (p.status === 'EM_ROTA' || p.status === 'ENTREGUE') &&
-          (!empId || (p.empresaId || 'emp1') === empId)
+          p.status === 'EM_ROTA' &&
+          !targetIds.includes(p.id) &&
+          belongsToTenant(p.empresaId, tenantId)
       )
       .reduce((acc, p) => somarCarga(acc, cargaDeItens(p.itens)), { P13: 0, P20L: 0, P45: 0 });
     const cargaNova = selecionados.reduce((acc, p) => somarCarga(acc, cargaDeItens(p.itens)), cargaAberta);
@@ -10401,46 +12762,50 @@ Se algum campo não for identificado no documento, retorne null para ele.`;
 
     const pedidosAtualizados: Pedido[] = [];
 
-    pedidos.forEach((p) => {
-      if (targetIds.includes(p.id) && (!empId || (p.empresaId || 'emp1') === empId)) {
-        const statusAnterior = p.status;
-        p.entregadorId = entregador.id;
-        p.entregadorNome = `${entregador.nome} (${entregador.veiculo})`;
-        p.status = 'EM_ROTA';
-        p.despachadoEm = new Date().toISOString();
-        p.despachadoPor = despachadoPor || 'Gerência';
-        p.devolvidoParaCorrecao = false;
-        p.versao += 1;
+    for (const p of selecionados) {
+      const statusAnterior = p.status;
+      p.entregadorId = entregador.id;
+      p.entregadorNome = `${entregador.nome} (${entregador.veiculo})`;
+      p.status = 'EM_ROTA';
+      p.despachadoEm = new Date().toISOString();
+      p.despachadoPor = despachadoPor || (req as any).user?.nome || 'Gerência';
+      p.devolvidoParaCorrecao = false;
+      p.versao += 1;
 
-        // Deduz estoque cheio na base APENAS se o pedido estava PENDENTE ou DEVOLVIDO_CORRECAO
-        // (Evita deduzir estoque em duplicidade caso o pedido já estivesse em rota e esteja apenas sendo reatribuído)
-        if (statusAnterior === 'PENDENTE' || statusAnterior === 'DEVOLVIDO_CORRECAO') {
-          p.itens.forEach((item) => {
-            const prod = produtos.find((pr) => pr.id === item.produtoId);
-            if (prod) {
-              registrarMovimentacaoEstoque({
-                produtoId: prod.id,
-                tipoMovimentacao: 'DESPACHO_ROTA',
-                deltaCheio: -item.quantidade,
-                deltaVazio: 0,
-                pedidoId: p.id,
-                pedidoCodigo: p.codigo,
-                entregadorId: entregador.id,
-                entregadorNome: entregador.nome,
-                motivo: `Despacho em rota no pedido ${p.codigo} para o entregador ${entregador.nome}`,
-                usuarioResponsavel: despachadoPor || 'Gerência',
-              });
-            }
+      if (statusAnterior === 'PENDENTE' || statusAnterior === 'DEVOLVIDO_CORRECAO') {
+        for (const item of p.itens) {
+          await registrarMovimentacaoEstoque({
+            produtoId: item.produtoId,
+            empresaId: p.empresaId || tenantId,
+            tipoMovimentacao: 'DESPACHO_ROTA',
+            deltaCheio: -item.quantidade,
+            deltaVazio: 0,
+            pedidoId: p.id,
+            pedidoCodigo: p.codigo,
+            entregadorId: entregador.id,
+            entregadorNome: entregador.nome,
+            motivo: `Despacho em rota no pedido ${p.codigo} para o entregador ${entregador.nome}`,
+            usuarioResponsavel: p.despachadoPor,
           });
         }
-
-        pedidosAtualizados.push(p);
       }
-    });
+
+      await registrarEventoPedido({
+        empresaId: p.empresaId || tenantId,
+        pedidoId: p.id,
+        tipo: 'DESPACHO_ROTA',
+        descricao: `Despachado para ${entregador.nome} por ${p.despachadoPor}`,
+        usuarioId: (req as any).user?.id,
+        usuarioNome: p.despachadoPor,
+        metadata: { entregadorId: entregador.id, statusAnterior },
+      });
+
+      pedidosAtualizados.push(p);
+    }
 
     entregador.status = 'EM_ROTA';
     entregador.pedidosAtivosCount = pedidos.filter(
-      (p) => (!empId || (p.empresaId || 'emp1') === empId) && p.entregadorId === entregador.id && p.status === 'EM_ROTA'
+      (p) => belongsToTenant(p.empresaId, tenantId) && p.entregadorId === entregador.id && p.status === 'EM_ROTA'
     ).length;
 
     try {
@@ -10460,15 +12825,6 @@ Se algum campo não for identificado no documento, retorne null para ele.`;
               versao: p.versao,
             }).eq('id', p.id)
           );
-
-          p.itens.forEach((item) => {
-            const prod = produtos.find((pr) => pr.id === item.produtoId);
-            if (prod) {
-              promises.push(
-                supabase.from('produtos').update({ estoque_cheio: prod.estoqueCheio }).eq('id', prod.id)
-              );
-            }
-          });
         }
 
         promises.push(
@@ -10545,7 +12901,7 @@ Se algum campo não for identificado no documento, retorne null para ele.`;
   });
 
   // Registrar Token de Notificação / Subscrição do Dispositivo
-  app.post('/api/push/inscrever', requireModule('app_entregador_gps'), async (req: any, res) => {
+  app.post('/api/push/inscrever', requireModule('app_entregador_gps'), async (req, res) => {
     const empId = getTargetEmpresaId(req);
     const { entregadorId, endpoint, p256dh, authKey, plataforma, userAgent } = req.body;
     if (!entregadorId || !endpoint) {
@@ -10555,15 +12911,14 @@ Se algum campo não for identificado no documento, retorne null para ele.`;
     if (ent && !belongsToTenant(ent.empresaId, empId)) {
       return res.status(403).json({ error: 'Acesso negado: este entregador pertence a outra empresa.' });
     }
-    if (!isAuthorizedForEntregador(req, entregadorId)) {
-      return res.status(403).json({ error: 'Acesso negado: inscrição permitida apenas para seu vínculo de entregador.' });
-    }
 
     // Remove subscrição anterior duplicada se houver
     pushSubscriptions = pushSubscriptions.filter((s) => s.endpoint !== endpoint);
 
+    const empSub = ent?.empresaId || empId || 'emp1';
     const novaSub: PushSubscriptionData = {
       id: `sub_${Date.now()}`,
+      empresaId: empSub,
       entregadorId,
       endpoint,
       p256dh,
@@ -10576,26 +12931,24 @@ Se algum campo não for identificado no documento, retorne null para ele.`;
 
     pushSubscriptions.push(novaSub);
 
-    // Tenta persistir no Supabase resolvendo conflito pela coluna UNIQUE endpoint
+    // Tenta persistir no Supabase
     try {
       const supabase = getSupabase();
       if (supabase) {
-        await supabase.from('push_subscriptions').upsert(
-          [
-            {
-              id: novaSub.id,
-              entregador_id: entregadorId,
-              endpoint,
-              p256dh,
-              auth_key: authKey,
-              user_agent: userAgent,
-              plataforma: plataforma || 'WEB',
-              ativo: true,
-              atualizado_em: new Date().toISOString(),
-            },
-          ],
-          { onConflict: 'endpoint' }
-        );
+        await supabase.from('push_subscriptions').upsert([
+          {
+            id: novaSub.id,
+            empresa_id: empSub,
+            entregador_id: entregadorId,
+            endpoint,
+            p256dh,
+            auth_key: authKey,
+            user_agent: userAgent,
+            plataforma: plataforma || 'WEB',
+            ativo: true,
+            atualizado_em: new Date().toISOString(),
+          },
+        ]);
       }
     } catch (e) {
       // Ignora erro em modo offline/demo
@@ -10605,15 +12958,12 @@ Se algum campo não for identificado no documento, retorne null para ele.`;
     res.json({ sucesso: true, subscription: novaSub });
   });
 // Obter Histórico de Notificações Push do Entregador
-  app.get('/api/push/historico/:entregadorId', requireModule('app_entregador_gps'), (req: any, res) => {
+  app.get('/api/push/historico/:entregadorId', requireModule('app_entregador_gps'), (req, res) => {
     const { entregadorId } = req.params;
     const empId = getTargetEmpresaId(req);
     const ent = entregadores.find((e) => e.id === entregadorId);
     if (ent && !belongsToTenant(ent.empresaId, empId)) {
       return res.status(403).json({ error: 'Acesso negado: este entregador pertence a outra empresa.' });
-    }
-    if (!isAuthorizedForEntregador(req, entregadorId)) {
-      return res.status(403).json({ error: 'Acesso negado ao histórico de notificações deste entregador.' });
     }
     const historico = pushNotificationsLog.filter((n) => n.entregadorId === entregadorId);
     res.json(historico);
@@ -10630,23 +12980,20 @@ Se algum campo não for identificado no documento, retorne null para ele.`;
         return res.status(403).json({ error: 'Acesso negado: notificação pertence a outra empresa.' });
       }
       notif.lida = true;
+      try {
+        const supabase = getSupabase();
+        if (supabase) {
+          await supabase.from('notificacoes_push').update({ lida: true }).eq('id', id);
+        }
+      } catch (e) {}
     }
-    try {
-      const supabase = getSupabase();
-      if (supabase) {
-        await supabase.from('notificacoes_push').update({ lida: true }).eq('id', id);
-      }
-    } catch {}
     res.json({ sucesso: true });
   });
 
   // Stream Server-Sent Events (SSE) para Notificações em Tempo Real no Navegador
-  app.get('/api/push/stream', requireModule('app_entregador_gps'), (req: any, res) => {
+  app.get('/api/push/stream', requireModule('app_entregador_gps'), (req, res) => {
     const entregadorId = req.query.entregadorId as string;
     const empresaId = getTargetEmpresaId(req) || undefined;
-    if (entregadorId && !isAuthorizedForEntregador(req, entregadorId)) {
-      return res.status(403).json({ error: 'Acesso negado ao stream de notificações deste entregador.' });
-    }
 
     res.setHeader('Content-Type', 'text/event-stream');
     res.setHeader('Cache-Control', 'no-cache');
@@ -10668,8 +13015,7 @@ Se algum campo não for identificado no documento, retorne null para ele.`;
   // 9. ROTA DE CARGA OFFLINE PARA O ENTREGADOR
   // Essa rota é chamada via Wi-Fi na base ou quando o entregador conecta.
   // Retorna os dados completos necessários para o app funcionar 100% offline.
-  app.get('/api/entregador/:id/carga', requireModule('app_entregador_gps'), async (req: any, res) => {
-    await Promise.all([getFreshEntregadores(), getFreshPedidos(), getFreshProdutos()]);
+  app.get('/api/entregador/:id/carga', requireModule('app_entregador_gps'), (req, res) => {
     const { id } = req.params;
     const empId = getTargetEmpresaId(req);
     const entregador = entregadores.find((e) => e.id === id);
@@ -10681,7 +13027,7 @@ Se algum campo não for identificado no documento, retorne null para ele.`;
       return res.status(403).json({ error: 'Acesso negado: este entregador pertence a outra empresa.' });
     }
     if (!isAuthorizedForEntregador(req, id)) {
-      return res.status(403).json({ error: 'Acesso negado à carga deste entregador.' });
+      return res.status(403).json({ error: 'Acesso negado: carga permitida apenas para seu vínculo de entregador.' });
     }
 
     const entEmpId = entregador.empresaId || empId || 'emp1';
@@ -10722,7 +13068,7 @@ Se algum campo não for identificado no documento, retorne null para ele.`;
   // 10. ROTA DE SINCRONIZAÇÃO DE BAIXAS OFFLINE
   // Recebe um array de ações executadas offline pelo entregador na rua.
   // Garante idempotência e atualiza pedidos, pagamentos e vasilhames recolhidos.
-  app.post('/api/entregador/sincronizar-baixas', requireModule('app_entregador_gps'), async (req: any, res) => {
+  app.post('/api/entregador/sincronizar-baixas', requireModule('app_entregador_gps'), async (req, res) => {
     const empId = getTargetEmpresaId(req);
     const { entregadorId, itensSincronizacao } = req.body as {
       entregadorId: string;
@@ -10736,9 +13082,6 @@ Se algum campo não for identificado no documento, retorne null para ele.`;
     const entregador = entregadores.find((e) => e.id === entregadorId);
     if (entregador && !belongsToTenant(entregador.empresaId, empId)) {
       return res.status(403).json({ error: 'Acesso negado: este entregador pertence a outra empresa.' });
-    }
-    if (entregadorId && !isAuthorizedForEntregador(req, entregadorId)) {
-      return res.status(403).json({ error: 'Acesso negado para sincronizar baixas deste entregador.' });
     }
     if (entregador) {
       entregador.ultimaSincronizacao = new Date().toISOString();
@@ -10828,15 +13171,11 @@ Se algum campo não for identificado no documento, retorne null para ele.`;
           const qtdPendente = Number(c.quantidadePendente) || 0;
 
           if (qtdRecolhida > 0) {
-            const syncEmpId = pedido.empresaId || empId;
-            const prodAlvo =
-              produtos.find((pr) => belongsToTenant(pr.empresaId, syncEmpId) && pr.id === c.produtoId) ||
-              produtos.find(
-                (pr) =>
-                  belongsToTenant(pr.empresaId, syncEmpId) &&
-                  c.tipoVasilhame !== 'NENHUM' &&
-                  pr.tipoVasilhame === c.tipoVasilhame
-              );
+            const prodAlvo = produtos.find(
+              (pr) =>
+                belongsToTenant(pr.empresaId, pedido.empresaId || empId) &&
+                (pr.id === c.produtoId || (c.tipoVasilhame !== 'NENHUM' && pr.tipoVasilhame === c.tipoVasilhame))
+            );
             if (prodAlvo) {
               registrarMovimentacaoEstoque({
                 produtoId: prodAlvo.id,
@@ -10855,20 +13194,17 @@ Se algum campo não for identificado no documento, retorne null para ele.`;
           // Se gerou pendência (Vale-Casco), registra débito na ficha do cliente
           if (qtdPendente > 0 && pedido.cliente) {
             if (!pedido.cliente.vasilhamesPendentes) {
-              pedido.cliente.vasilhamesPendentes = { P13: 0, P20L: 0, P45: 0 };
+              pedido.cliente.vasilhamesPendentes = { P13: 0, P20L: 0 };
             }
             if (c.tipoVasilhame === 'P13' || c.nomeCasco.toUpperCase().includes('P13') || c.nomeCasco.toUpperCase().includes('13KG')) {
               pedido.cliente.vasilhamesPendentes.P13 = (pedido.cliente.vasilhamesPendentes.P13 || 0) + qtdPendente;
             } else if (c.tipoVasilhame === 'P20L' || c.nomeCasco.toUpperCase().includes('20L') || c.nomeCasco.toUpperCase().includes('GALÃO')) {
               pedido.cliente.vasilhamesPendentes.P20L = (pedido.cliente.vasilhamesPendentes.P20L || 0) + qtdPendente;
-            } else if (c.tipoVasilhame === 'P45' || c.nomeCasco.toUpperCase().includes('P45') || c.nomeCasco.toUpperCase().includes('45KG')) {
-              pedido.cliente.vasilhamesPendentes.P45 = (pedido.cliente.vasilhamesPendentes.P45 || 0) + qtdPendente;
             }
 
             const cliNaMemoria = clientes.find((cli) => cli.id === pedido.clienteId && belongsToTenant(cli.empresaId, pedidoEmpId));
             if (cliNaMemoria) {
               cliNaMemoria.vasilhamesPendentes = { ...pedido.cliente.vasilhamesPendentes };
-              cliNaMemoria.vasilhamesComCliente = { ...pedido.cliente.vasilhamesPendentes };
               persistirFinanceiroCliente(cliNaMemoria);
             }
           }
@@ -10977,12 +13313,10 @@ Se algum campo não for identificado no documento, retorne null para ele.`;
             });
 
           if (pedido.cliente && pedido.cliente.vasilhamesPendentes) {
-            const saldoEspelhado = unificarSaldoCasco(pedido.cliente.vasilhamesPendentes, pedido.cliente.vasilhamesPendentes);
             supabase
               .from('clientes')
               .update({
-                vasilhames_pendentes: saldoEspelhado,
-                vasilhames_com_cliente: saldoEspelhado,
+                vasilhames_pendentes: pedido.cliente.vasilhamesPendentes,
               })
               .eq('id', pedido.cliente.id)
               .then();
@@ -10993,58 +13327,9 @@ Se algum campo não for identificado no documento, retorne null para ele.`;
       }
     }
 
-    const keysParaChecar = itensSincronizacao.map((it) => it.idempotencyKey).filter(Boolean);
-    const keysExistentesDb = new Set<string>();
-    try {
-      const sbSync = getSupabase();
-      if (sbSync && keysParaChecar.length > 0) {
-        const { data: auditRows, error: auditErr } = await sbSync
-          .from('sync_queue_audit')
-          .select('idempotency_key')
-          .in('idempotency_key', keysParaChecar);
-        if (!auditErr && Array.isArray(auditRows)) {
-          auditRows.forEach((r: any) => keysExistentesDb.add(r.idempotency_key));
-        }
-      }
-    } catch {}
-
-    const registrarSyncAudit = (syncItem: SyncQueueItem) => {
-      const entry = {
-        id: syncItem.id,
-        idempotencyKey: syncItem.idempotencyKey,
-        entregadorId: syncItem.entregadorId,
-        pedidoId: syncItem.pedidoId,
-        timestampOffline: syncItem.timestampOffline,
-        timestampServidor: new Date().toISOString(),
-      };
-      syncAuditLog.push(entry);
-      try {
-        const sbSync = getSupabase();
-        if (sbSync) {
-          Promise.resolve(
-            sbSync.from('sync_queue_audit').upsert(
-              [
-                {
-                  id: entry.id,
-                  idempotency_key: entry.idempotencyKey,
-                  entregador_id: entry.entregadorId,
-                  pedido_id: entry.pedidoId,
-                  timestamp_offline: entry.timestampOffline,
-                  timestamp_servidor: entry.timestampServidor,
-                },
-              ],
-              { onConflict: 'idempotency_key' }
-            )
-          ).catch(() => {});
-        }
-      } catch {}
-    };
-
     for (const syncItem of itensSincronizacao) {
-      // 1. Verificar idempotência (memória + banco)
-      const jaProcessado =
-        keysExistentesDb.has(syncItem.idempotencyKey) ||
-        syncAuditLog.some((log) => log.idempotencyKey === syncItem.idempotencyKey);
+      // 1. Verificar idempotência
+      const jaProcessado = syncAuditLog.some((log) => log.idempotencyKey === syncItem.idempotencyKey);
       if (jaProcessado) {
         processados.push({ id: syncItem.id, pedidoId: syncItem.pedidoId, status: 'OK' });
         continue;
@@ -11071,19 +13356,6 @@ Se algum campo não for identificado no documento, retorne null para ele.`;
       }
 
       if (syncItem.tipoAcao === 'DEVOLVER_PEDIDO') {
-        if (pedido.status === 'DEVOLVIDO_CORRECAO') {
-          processados.push({ id: syncItem.id, pedidoId: syncItem.pedidoId, status: 'OK' });
-          continue;
-        }
-        if (pedido.status !== 'EM_ROTA') {
-          processados.push({
-            id: syncItem.id,
-            pedidoId: syncItem.pedidoId,
-            status: 'ERRO',
-            erro: `Pedido ${pedido.codigo} não está EM_ROTA (status atual: ${pedido.status})`,
-          });
-          continue;
-        }
         const entDev = entregadores.find(
           (e) => e.id === (syncItem.entregadorId || pedido.entregadorId) && belongsToTenant(e.empresaId, pedido.empresaId || empId)
         );
@@ -11126,9 +13398,6 @@ Se algum campo não for identificado no documento, retorne null para ele.`;
               .from('pedidos')
               .update({
                 status: pedido.status,
-                devolvido_para_correcao: pedido.devolvidoParaCorrecao,
-                motivo_devolucao: pedido.motivoDevolucao,
-                devolvido_em: pedido.devolvidoEm,
                 versao: pedido.versao,
                 observacoes: pedido.observacoes,
               })
@@ -11137,32 +13406,31 @@ Se algum campo não for identificado no documento, retorne null para ele.`;
           }
         } catch {}
 
-        registrarSyncAudit(syncItem);
-
-        processados.push({ id: syncItem.id, pedidoId: syncItem.pedidoId, status: 'OK' });
-        continue;
-      }
-
-      if (pedido.status === 'ENTREGUE' || pedido.status === 'CONCLUIDO') {
-        registrarSyncAudit(syncItem);
-        processados.push({ id: syncItem.id, pedidoId: syncItem.pedidoId, status: 'OK' });
-        continue;
-      }
-      if (pedido.status !== 'EM_ROTA') {
-        processados.push({
+        syncAuditLog.push({
           id: syncItem.id,
+          idempotencyKey: syncItem.idempotencyKey,
+          entregadorId: syncItem.entregadorId,
           pedidoId: syncItem.pedidoId,
-          status: 'ERRO',
-          erro: `Pedido ${pedido.codigo} não está EM_ROTA (status atual: ${pedido.status})`,
+          timestampOffline: syncItem.timestampOffline,
+          timestampServidor: new Date().toISOString(),
         });
+
+        processados.push({ id: syncItem.id, pedidoId: syncItem.pedidoId, status: 'OK' });
         continue;
       }
 
       // Executa a baixa com dinâmica de vasilhames, itens parciais e GPS
       executarBaixaInterna(pedido, syncItem.payload, syncItem.timestampOffline, true);
 
-      // Registrar no log de auditoria (memória + Supabase)
-      registrarSyncAudit(syncItem);
+      // Registrar no log de auditoria
+      syncAuditLog.push({
+        id: syncItem.id,
+        idempotencyKey: syncItem.idempotencyKey,
+        entregadorId: syncItem.entregadorId,
+        pedidoId: syncItem.pedidoId,
+        timestampOffline: syncItem.timestampOffline,
+        timestampServidor: new Date().toISOString(),
+      });
 
       processados.push({ id: syncItem.id, pedidoId: syncItem.pedidoId, status: 'OK' });
     }
@@ -11175,7 +13443,7 @@ Se algum campo não for identificado no documento, retorne null para ele.`;
   });
 
   // 10.1 BAIXA DIRETA DE PEDIDO (Via Hub / Kanban Desktop ou Web)
-  app.post('/api/pedidos/:id/baixa', async (req: any, res) => {
+  app.post('/api/pedidos/:id/baixa', async (req, res) => {
     const { id } = req.params;
     const empId = getTargetEmpresaId(req);
     const pedido = pedidos.find((p) => p.id === id);
@@ -11183,20 +13451,9 @@ Se algum campo não for identificado no documento, retorne null para ele.`;
     if (empId && pedido.empresaId && pedido.empresaId !== empId) {
       return res.status(403).json({ error: 'Acesso negado: este pedido pertence a outra empresa.' });
     }
-    const permsBaixa = req.effectivePermissions || resolveEffectivePermissions(req.user);
-    const podeDarBaixa =
-      req.isSuperAdmin ||
-      req.user?.perfil === 'ADMIN' ||
-      permsBaixa.despacharPedidos ||
-      permsBaixa.realizarAcertoCaixa ||
-      permsBaixa.emitirPedidos ||
-      isAuthorizedForEntregador(req, pedido.entregadorId);
-    if (!podeDarBaixa) {
-      return res.status(403).json({ error: 'Você não possui permissão para dar baixa neste pedido.' });
-    }
     if (pedido.status !== 'EM_ROTA') {
       return res.status(400).json({
-        error: `Apenas pedidos EM ROTA podem receber baixa (status atual: ${pedido.status}).`,
+        error: `Somente pedidos EM_ROTA podem receber baixa. Status atual: ${pedido.status}.`,
       });
     }
 
@@ -11224,7 +13481,7 @@ Se algum campo não for identificado no documento, retorne null para ele.`;
     const pagamentosProcessados =
       pedido.pagamentosRealizados && pedido.pagamentosRealizados.length > 0
         ? pedido.pagamentosRealizados
-        : [{ forma: pedido.formaPagamentoRealizada || pedido.formaPagamentoPrevista, valor: pedido.valorRecebido || pedido.total }];
+        : [{ forma: pedido.formaPagamentoRealizada || pedido.formaPagamentoPrevista, valor: Number(pedido.total) || 0 }];
 
     const valorFiado = pagamentosProcessados
       .filter((pg) => pg.forma === 'A_PRAZO_FIADO')
@@ -11282,14 +13539,11 @@ Se algum campo não for identificado no documento, retorne null para ele.`;
         const qtdPendente = Number(c.quantidadePendente) || 0;
 
         if (qtdRecolhida > 0) {
-          const prodAlvo =
-            produtos.find((pr) => belongsToTenant(pr.empresaId, pedidoEmpId) && pr.id === c.produtoId) ||
-            produtos.find(
-              (pr) =>
-                belongsToTenant(pr.empresaId, pedidoEmpId) &&
-                c.tipoVasilhame !== 'NENHUM' &&
-                pr.tipoVasilhame === c.tipoVasilhame
-            );
+          const prodAlvo = produtos.find(
+            (pr) =>
+              belongsToTenant(pr.empresaId, pedidoEmpId) &&
+              (pr.id === c.produtoId || (c.tipoVasilhame !== 'NENHUM' && pr.tipoVasilhame === c.tipoVasilhame))
+          );
           if (prodAlvo) {
             registrarMovimentacaoEstoque({
               produtoId: prodAlvo.id,
@@ -11307,20 +13561,17 @@ Se algum campo não for identificado no documento, retorne null para ele.`;
 
         if (qtdPendente > 0 && pedido.cliente) {
           if (!pedido.cliente.vasilhamesPendentes) {
-            pedido.cliente.vasilhamesPendentes = { P13: 0, P20L: 0, P45: 0 };
+            pedido.cliente.vasilhamesPendentes = { P13: 0, P20L: 0 };
           }
           if (c.tipoVasilhame === 'P13' || c.nomeCasco.toUpperCase().includes('P13') || c.nomeCasco.toUpperCase().includes('13KG')) {
             pedido.cliente.vasilhamesPendentes.P13 = (pedido.cliente.vasilhamesPendentes.P13 || 0) + qtdPendente;
           } else if (c.tipoVasilhame === 'P20L' || c.nomeCasco.toUpperCase().includes('20L') || c.nomeCasco.toUpperCase().includes('GALÃO')) {
             pedido.cliente.vasilhamesPendentes.P20L = (pedido.cliente.vasilhamesPendentes.P20L || 0) + qtdPendente;
-          } else if (c.tipoVasilhame === 'P45' || c.nomeCasco.toUpperCase().includes('P45') || c.nomeCasco.toUpperCase().includes('45KG')) {
-            pedido.cliente.vasilhamesPendentes.P45 = (pedido.cliente.vasilhamesPendentes.P45 || 0) + qtdPendente;
           }
 
           const cliNaMemoria = clientes.find((cli) => cli.id === pedido.clienteId && belongsToTenant(cli.empresaId, pedidoEmpId));
           if (cliNaMemoria) {
             cliNaMemoria.vasilhamesPendentes = { ...pedido.cliente.vasilhamesPendentes };
-            cliNaMemoria.vasilhamesComCliente = { ...pedido.cliente.vasilhamesPendentes };
             persistirFinanceiroCliente(cliNaMemoria);
           }
         }
@@ -11337,26 +13588,16 @@ Se algum campo não for identificado no documento, retorne null para ele.`;
             sincronizado: true,
             versao: pedido.versao,
             observacoes: pedido.observacoes,
-            subtotal: pedido.subtotal,
-            total: pedido.total,
-            itens: pedido.itens,
             forma_pagamento_realizada: pedido.formaPagamentoRealizada,
             pagamentos_realizados: pedido.pagamentosRealizados || [],
             valor_recebido: pedido.valorRecebido,
-            cascos_recolhidos: pedido.cascosRecolhidos || null,
-            total_cascos_recolhidos: pedido.totalCascosRecolhidos ?? 0,
-            total_cascos_pendentes: pedido.totalCascosPendentes ?? 0,
-            vale_casco_gerado: Boolean(pedido.valeCascoGerado),
-            cashback_ganho: pedido.cashbackGanho ?? 0,
           }).eq('id', pedido.id)
         ];
 
         if (pedido.cliente && pedido.cliente.vasilhamesPendentes) {
-          const saldoEspelhado = unificarSaldoCasco(pedido.cliente.vasilhamesPendentes, pedido.cliente.vasilhamesPendentes);
           promises.push(
             supabase.from('clientes').update({
-              vasilhames_pendentes: saldoEspelhado,
-              vasilhames_com_cliente: saldoEspelhado,
+              vasilhames_pendentes: pedido.cliente.vasilhamesPendentes,
             }).eq('id', pedido.cliente.id)
           );
         }
@@ -11375,7 +13616,7 @@ Se algum campo não for identificado no documento, retorne null para ele.`;
   });
 
   // 10.1.1 ESTORNAR BAIXA DE PEDIDO (Reabrir para EM_ROTA caso haja correção necessária)
-  app.post('/api/pedidos/:id/estornar-baixa', requirePermission('realizarAcertoCaixa', 'despacharPedidos', 'editarPedidos'), async (req, res) => {
+  app.post('/api/pedidos/:id/estornar-baixa', async (req, res) => {
     const { id } = req.params;
     const empId = getTargetEmpresaId(req);
     const pedido = pedidos.find((p) => p.id === id);
@@ -11480,12 +13721,6 @@ Se algum campo não for identificado no documento, retorne null para ele.`;
           forma_pagamento_realizada: null,
           pagamentos_realizados: null,
           valor_recebido: null,
-          cascos_recolhidos: null,
-          total_cascos_recolhidos: 0,
-          total_cascos_pendentes: 0,
-          vale_casco_gerado: false,
-          cashback_ganho: 0,
-          itens: pedido.itens,
           versao: pedido.versao,
           observacoes: pedido.observacoes,
         }).eq('id', pedido.id);
@@ -11498,8 +13733,7 @@ Se algum campo não for identificado no documento, retorne null para ele.`;
   });
 
   // 10.2 CONSULTAR CLIENTES COM VALES-CASCO PENDENTES
-  app.get('/api/vasilhames/pendencias-clientes', requireModule('vasilhames'), async (req, res) => {
-    await Promise.all([getFreshClientes(), getFreshPedidos()]);
+  app.get('/api/vasilhames/pendencias-clientes', requireModule('vasilhames'), (req, res) => {
     const empId = getTargetEmpresaId(req);
     const cliLista = empId ? clientes.filter((c) => (c.empresaId || 'emp1') === empId) : clientes;
 
@@ -11508,7 +13742,7 @@ Se algum campo não for identificado no documento, retorne null para ele.`;
       clienteNome: string;
       telefone: string;
       endereco: string;
-      tipoVasilhame: 'P13' | 'P20L' | 'P45';
+      tipoVasilhame: 'P13' | 'P20L';
       quantidadePendente: number;
       pedidosAfetados: string[];
       dataUltimaOcorrencia: string;
@@ -11517,8 +13751,7 @@ Se algum campo não for identificado no documento, retorne null para ele.`;
     cliLista.forEach((c) => {
       const p13Pend = Number(c.vasilhamesPendentes?.P13 || 0);
       const p20Pend = Number(c.vasilhamesPendentes?.P20L || 0);
-      const p45Pend = Number(c.vasilhamesPendentes?.P45 || 0);
-      if (p13Pend <= 0 && p20Pend <= 0 && p45Pend <= 0) return;
+      if (p13Pend <= 0 && p20Pend <= 0) return;
 
       const pedidosComVale = pedidos.filter(
         (p) => p.clienteId === c.id && p.valeCascoGerado && (!empId || (p.empresaId || 'emp1') === empId)
@@ -11549,19 +13782,6 @@ Se algum campo não for identificado no documento, retorne null para ele.`;
           endereco: enderecoFmt,
           tipoVasilhame: 'P20L',
           quantidadePendente: p20Pend,
-          pedidosAfetados: codigosPedidos,
-          dataUltimaOcorrencia: dataUltima,
-        });
-      }
-
-      if (p45Pend > 0) {
-        pendentes.push({
-          clienteId: c.id,
-          clienteNome: c.nome,
-          telefone: c.telefone,
-          endereco: enderecoFmt,
-          tipoVasilhame: 'P45',
-          quantidadePendente: p45Pend,
           pedidosAfetados: codigosPedidos,
           dataUltimaOcorrencia: dataUltima,
         });
@@ -11617,23 +13837,16 @@ Se algum campo não for identificado no documento, retorne null para ele.`;
           motivo: `Devolução de vale-casco 20L na base pelo cliente ${cli.nome} (${obsTexto})`,
         });
       }
-    } else if (tipoVasilhame === 'P45') {
-      cli.vasilhamesPendentes.P45 = Math.max(0, (cli.vasilhamesPendentes.P45 || 0) - qtd);
-      const prodP45 = produtos.find((p) => p.tipoVasilhame === 'P45' && (p.empresaId || 'emp1') === cliEmpId) || produtos.find((p) => p.tipoVasilhame === 'P45');
-      if (prodP45) {
-        registrarMovimentacaoEstoque({
-          produtoId: prodP45.id,
-          tipoMovimentacao: 'ENTRADA',
-          deltaCheio: 0,
-          deltaVazio: qtd,
-          usuarioResponsavel: responsavel,
-          motivo: `Devolução de vale-casco P45 na base pelo cliente ${cli.nome} (${obsTexto})`,
-        });
-      }
     }
 
-    cli.vasilhamesComCliente = { ...cli.vasilhamesPendentes };
-    persistirFinanceiroCliente(cli);
+    try {
+      const supabase = getSupabase();
+      if (supabase) {
+        supabase.from('clientes').update({
+          vasilhames_pendentes: cli.vasilhamesPendentes,
+        }).eq('id', cli.id).then();
+      }
+    } catch(e) {}
 
     res.json({ sucesso: true, mensagem: `Devolução de ${qtd}x vasilhame ${tipoVasilhame} registrada com sucesso!`, cliente: cli });
   });
@@ -11642,32 +13855,41 @@ Se algum campo não for identificado no documento, retorne null para ele.`;
   app.post('/api/acerto/fechamento', requireModule('acerto_financeiro'), requirePermission('realizarAcertoCaixa'), async (req, res) => {
     const {
       entregadorId,
-      pedidosIds,
+      pedidosIds = [],
       totalDinheiroInformado,
       observacoes,
       cascosP13Recolhidos,
       cascosP20LRecolhidos,
+      cascosP45Recolhidos,
+      justificativaDivergencia,
       acertoParcial,
+      encerrarTurno,
+      kmFinal,
+      forcarFechamentoComEmRota,
     } = req.body;
     const empId = getTargetEmpresaId(req);
+    const idsPedidos: string[] = Array.isArray(pedidosIds) ? pedidosIds : [];
+
+    await Promise.all([getFreshPedidos(), getFreshTurnos(), getFreshEntregadores(), getFreshVeiculos()]);
 
     const entregador = entregadores.find((e) => e.id === entregadorId && (!empId || (e.empresaId || 'emp1') === empId));
     if (!entregador) return res.status(404).json({ error: 'Entregador não encontrado' });
 
-    if (!Array.isArray(pedidosIds) || pedidosIds.length === 0) {
-      return res.status(400).json({ error: 'Selecione ao menos um pedido entregue para realizar o acerto.' });
+    const deveEncerrarTurno = Boolean(encerrarTurno) && !acertoParcial;
+    if (idsPedidos.length === 0 && !deveEncerrarTurno) {
+      return res.status(400).json({ error: 'Selecione pedidos para acerto/sangria ou marque o encerramento do turno.' });
     }
 
     const pedidosFechamento = pedidos.filter(
       (p) =>
-        pedidosIds.includes(p.id) &&
-        p.entregadorId === entregador.id &&
-        p.status === 'ENTREGUE' &&
-        (!empId || (p.empresaId || 'emp1') === empId)
+        idsPedidos.includes(p.id) &&
+        (!empId || (p.empresaId || 'emp1') === empId) &&
+        p.status === 'ENTREGUE'
     );
-    if (pedidosFechamento.length !== pedidosIds.length) {
+
+    if (idsPedidos.length > 0 && pedidosFechamento.length === 0) {
       return res.status(400).json({
-        error: 'Um ou mais pedidos selecionados não pertencem a este entregador ou não estão com status ENTREGUE.',
+        error: 'Nenhum dos pedidos informados está com status ENTREGUE aguardando acerto.',
       });
     }
 
@@ -11684,34 +13906,26 @@ Se algum campo não for identificado no documento, retorne null para ele.`;
       p.status = 'CONCLUIDO';
       p.concluidoEm = new Date().toISOString();
 
+      const totais = extrairTotaisPagamentoPedido(p);
+      totalDinheiroEsperado += totais.dinheiro;
+      totalPix += totais.pix;
+      totalCartao += totais.cartao;
+      totalFiado += totais.fiado;
+
       const pagamentos: PagamentoItem[] =
         p.pagamentosRealizados && p.pagamentosRealizados.length > 0
           ? p.pagamentosRealizados
           : p.pagamentosPrevistos && p.pagamentosPrevistos.length > 0
-          ? p.pagamentosPrevistos
-          : [
-              {
-                forma: p.formaPagamentoRealizada || p.formaPagamentoPrevista,
-                valor: p.valorRecebido || p.total,
-              },
-            ];
-
+            ? p.pagamentosPrevistos
+            : [
+                {
+                  forma: p.formaPagamentoRealizada || p.formaPagamentoPrevista || 'DINHEIRO',
+                  valor: Number(p.total) || 0,
+                },
+              ];
       pagamentos.forEach((pg) => {
-        const f = pg.forma;
-        const v = Number(pg.valor) || 0;
-        if (f === 'DINHEIRO') {
-          totalDinheiroEsperado += v;
-        } else if (f === 'PIX') {
-          totalPix += v;
-        } else if (f === 'CARTAO_DEBITO') {
-          totalCartaoDebito += v;
-          totalCartao += v;
-        } else if (f === 'CARTAO_CREDITO') {
-          totalCartaoCredito += v;
-          totalCartao += v;
-        } else if (f === 'A_PRAZO_FIADO') {
-          totalFiado += v;
-        }
+        if (pg.forma === 'CARTAO_DEBITO') totalCartaoDebito += Number(pg.valor) || 0;
+        else if (pg.forma === 'CARTAO_CREDITO') totalCartaoCredito += Number(pg.valor) || 0;
       });
 
       p.itens.forEach((it) => {
@@ -11723,7 +13937,7 @@ Se algum campo não for identificado no documento, retorne null para ele.`;
       });
     });
 
-    // Ajuste de cascos físicos na base apenas se houver divergência entre o físico e o registrado na rota
+    // Ajuste de cascos físicos na base apenas via registrarMovimentacaoEstoque (sem dupla contagem) e com match por produtoId
     const p13ItemId = pedidosFechamento
       .flatMap((p) => p.itens)
       .find((it) => it.tipoVasilhame === 'P13')?.produtoId;
@@ -11768,9 +13982,32 @@ Se algum campo não for identificado no documento, retorne null para ele.`;
         t.status === 'EM_ANDAMENTO' &&
         (!empId || (t.empresaId || 'emp1') === empId)
     );
-    const trocoJaPrestadoNoTurno = Boolean(
-      turnoAtivo && (turnoAtivo as any).trocoInicialPrestado
-    );
+
+    if (deveEncerrarTurno && !turnoAtivo) {
+      return res.status(400).json({ error: 'Não há turno aberto para encerrar neste acerto.' });
+    }
+
+    if (deveEncerrarTurno && turnoAtivo) {
+      const empTurno = empresas.find((e) => e.id === (turnoAtivo.empresaId || empId || 'emp1'));
+      const permiteForcarEmRota =
+        empTurno?.configuracoes?.fechamentoTurnoComEmRota === 'PERMITIR_COM_CONFIRMACAO' &&
+        Boolean(forcarFechamentoComEmRota);
+      const pedidosEmRotaTurno = pedidos.filter(
+        (p) =>
+          (!empId || (p.empresaId || 'emp1') === empId) &&
+          p.entregadorId === turnoAtivo.entregadorId &&
+          p.status === 'EM_ROTA'
+      );
+      if (pedidosEmRotaTurno.length > 0 && !permiteForcarEmRota) {
+        const codigos = pedidosEmRotaTurno.slice(0, 3).map((p) => p.codigo).join(', ');
+        return res.status(400).json({
+          error: `Não é possível encerrar o turno: o entregador ainda possui ${pedidosEmRotaTurno.length} pedido(s) EM ROTA (${codigos}). Dê baixa ou devolva ao Kanban antes de fechar.`,
+        });
+      }
+    }
+
+    const dinheiroLote = Number(totalDinheiroEsperado.toFixed(2));
+    const trocoJaPrestadoNoTurno = Boolean(turnoAtivo && (turnoAtivo as any).trocoInicialPrestado);
     const trocoInicialTurno =
       turnoAtivo && !acertoParcial && !trocoJaPrestadoNoTurno
         ? Number(turnoAtivo.trocoInicial || 0)
@@ -11778,8 +14015,19 @@ Se algum campo não for identificado no documento, retorne null para ele.`;
     if (turnoAtivo && trocoInicialTurno > 0) {
       (turnoAtivo as any).trocoInicialPrestado = true;
     }
-    const totalDinheiroEsperadoComTroco = totalDinheiroEsperado + trocoInicialTurno;
-    const diferenca = (Number(totalDinheiroInformado) || 0) - totalDinheiroEsperadoComTroco;
+    const totalDinheiroEsperadoComTroco = Number((dinheiroLote + trocoInicialTurno).toFixed(2));
+    const diferenca = Number(((Number(totalDinheiroInformado) || 0) - totalDinheiroEsperadoComTroco).toFixed(2));
+
+    // Sangria: acumula dinheiro já recolhido para o fechamento não recontabilizar
+    if (turnoAtivo && acertoParcial && dinheiroLote > 0) {
+      turnoAtivo.totalDinheiroSangrado = Number(
+        (Number(turnoAtivo.totalDinheiroSangrado || 0) + dinheiroLote).toFixed(2)
+      );
+      const notaSangria = `[SANGRIA ${new Date().toLocaleTimeString('pt-BR', { hour: '2-digit', minute: '2-digit' })}] R$ ${dinheiroLote.toFixed(2)} (${pedidosFechamento.length} pedido(s))`;
+      turnoAtivo.observacoes = turnoAtivo.observacoes
+        ? `${turnoAtivo.observacoes} | ${notaSangria}`
+        : notaSangria;
+    }
 
     // Atualiza status e contagem ativa real do entregador (suporta Sangria Parcial com pedidos EM_ROTA)
     entregador.pedidosAtivosCount = pedidos.filter(
@@ -11790,13 +14038,17 @@ Se algum campo não for identificado no documento, retorne null para ele.`;
     }
     entregador.totalEntregasHoje += pedidosFechamento.length;
 
+    const obsFechamento = acertoParcial
+      ? `${observacoes ? `${observacoes} | ` : ''}Sangria parcial (turno permanece aberto)`
+      : observacoes;
+
     const fechamento: FechamentoCaixaEntregador = {
-      id: `fech_${Date.now()}`,
+      id: `fech_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`,
       empresaId: empId || entregador.empresaId || 'emp1',
       entregadorId: entregador.id,
       entregadorNome: entregador.nome,
       data: new Date().toISOString(),
-      pedidosIds,
+      pedidosIds: pedidosFechamento.map((p) => p.id),
       totalDinheiroEsperado: totalDinheiroEsperadoComTroco,
       totalDinheiroInformado: Number(totalDinheiroInformado) || 0,
       totalPix,
@@ -11807,13 +14059,45 @@ Se algum campo não for identificado no documento, retorne null para ele.`;
       diferenca,
       cascosP13Recolhidos: p13Informado,
       cascosP20LRecolhidos: p20Informado,
+      cascosP45Recolhidos: Number(cascosP45Recolhidos) || 0,
       cascosP13Pendentes: 0,
       cascosP20LPendentes: 0,
+      cascosP45Pendentes: 0,
       status: 'CONCLUIDO',
-      observacoes,
+      observacoes: obsFechamento,
+      justificativaDivergencia,
     };
 
     fechamentos.push(fechamento);
+
+    let turnoFechado: TurnoEntregador | null = null;
+    if (turnoAtivo && deveEncerrarTurno) {
+      const entRef = entregadores.find((e) => e.id === turnoAtivo.entregadorId);
+      const vecRef = veiculos.find((v) => v.id === turnoAtivo.veiculoId);
+      aplicarFechamentoNoTurno({
+        turno: turnoAtivo,
+        empId: empId || turnoAtivo.empresaId || 'emp1',
+        kmFinal,
+        totalDinheiroInformado: fechamento.totalDinheiroInformado,
+        totalDinheiroEsperadoConferencia: fechamento.totalDinheiroEsperado,
+        diferencaConferencia: fechamento.diferenca,
+        cascosP13Recolhidos: p13Informado,
+        cascosP20LRecolhidos: p20Informado,
+        observacoes,
+        fechamentoCaixaId: fechamento.id,
+      });
+      await persistirTurnoELiberarRecursos(turnoAtivo, entRef, vecRef);
+      turnoFechado = turnoAtivo;
+    } else if (turnoAtivo && acertoParcial) {
+      try {
+        const supabase = getSupabase();
+        if (supabase) {
+          await supabase.from('turnos_entregador').update(mapTurnoToDb(turnoAtivo)).eq('id', turnoAtivo.id);
+        }
+      } catch (e: any) {
+        console.warn('[Supabase Sangria Turno] Erro:', e?.message || e);
+      }
+    }
 
     // Tenta persistir no Supabase
     try {
@@ -11827,25 +14111,30 @@ Se algum campo não for identificado no documento, retorne null para ele.`;
           data_inicio: fechamento.data,
           data_fim: fechamento.data,
           pedidos_ids: fechamento.pedidosIds,
-          total_entregas: pedidosIds.length,
+          total_entregas: fechamento.pedidosIds.length,
           total_dinheiro_esperado: fechamento.totalDinheiroEsperado,
           total_dinheiro_informado: fechamento.totalDinheiroInformado,
           total_pix: fechamento.totalPix,
           total_cartao: fechamento.totalCartao,
+          total_cartao_debito: fechamento.totalCartaoDebito || 0,
+          total_cartao_credito: fechamento.totalCartaoCredito || 0,
+          total_fiado: fechamento.totalFiado || 0,
           diferenca_dinheiro: fechamento.diferenca,
           cascos_p13_recolhidos: fechamento.cascosP13Recolhidos,
           cascos_p20l_recolhidos: fechamento.cascosP20LRecolhidos,
+          cascos_p45_recolhidos: fechamento.cascosP45Recolhidos || 0,
           cascos_p13_pendentes: 0,
           cascos_p20l_pendentes: 0,
+          cascos_p45_pendentes: 0,
           status: fechamento.status,
           observacoes: fechamento.observacoes,
+          justificativa_divergencia: fechamento.justificativaDivergencia || null,
           criado_em: fechamento.data,
         };
         await supabase.from('fechamentos_caixa').insert([fechamentoDb]);
 
         const fechamentoPromises: Promise<any>[] = [];
 
-        // Atualiza todos os pedidos para CONCLUIDO no Supabase
         for (const p of pedidosFechamento) {
           fechamentoPromises.push(
             supabase.from('pedidos').update({
@@ -11855,7 +14144,6 @@ Se algum campo não for identificado no documento, retorne null para ele.`;
           );
         }
 
-        // Atualiza status do entregador no Supabase
         fechamentoPromises.push(
           supabase.from('entregadores').update({
             status: entregador.status,
@@ -11864,7 +14152,6 @@ Se algum campo não for identificado no documento, retorne null para ele.`;
           }).eq('id', entregador.id)
         );
 
-        // Atualiza vasilhames em estoque no Supabase
         if (p13Prod) {
           fechamentoPromises.push(
             supabase.from('produtos').update({ estoque_vazio: p13Prod.estoqueVazio }).eq('id', p13Prod.id)
@@ -11875,7 +14162,6 @@ Se algum campo não for identificado no documento, retorne null para ele.`;
             supabase.from('produtos').update({ estoque_vazio: p20Prod.estoqueVazio }).eq('id', p20Prod.id)
           );
         }
-
         if (turnoAtivo && trocoInicialTurno > 0) {
           fechamentoPromises.push(
             supabase.from('turnos_entregador').update({ troco_inicial_prestado: true }).eq('id', turnoAtivo.id)
@@ -11892,12 +14178,13 @@ Se algum campo não for identificado no documento, retorne null para ele.`;
       sucesso: true,
       fechamento,
       entregador,
+      turno: turnoFechado,
+      turnoAtualizado: turnoAtivo && !turnoFechado ? turnoAtivo : undefined,
     });
   });
 
   // Histórico de Fechamentos de Caixa Realizados
-  app.get('/api/acerto/fechamentos', requireModule('acerto_financeiro'), async (req, res) => {
-    await getFreshFechamentos();
+  app.get('/api/acerto/fechamentos', requireModule('acerto_financeiro'), (req, res) => {
     const empId = getTargetEmpresaId(req);
     const { entregadorId } = req.query as { entregadorId?: string };
     let lista = empId ? fechamentos.filter((f) => (f.empresaId || 'emp1') === empId) : [...fechamentos];
@@ -11907,16 +14194,15 @@ Se algum campo não for identificado no documento, retorne null para ele.`;
     res.json(lista);
   });
 
-  app.get('/api/acerto/historico', requireModule('acerto_financeiro'), async (req, res) => {
-    await getFreshFechamentos();
+  app.get('/api/acerto/historico', requireModule('acerto_financeiro'), (req, res) => {
     const empId = getTargetEmpresaId(req);
     const lista = empId ? fechamentos.filter((f) => (f.empresaId || 'emp1') === empId) : fechamentos;
     res.json(lista);
   });
 
+  // (Rotas de comodatos e cupons registradas em estoqueFinRoutes.ts e pdvCatalogoRoutes.ts)
   // 12. Balanço Geral de Vasilhames (Cheios, Vazios, Em Trânsito, Pendentes c/ Clientes)
-  app.get('/api/vasilhames/balanco', requireModule('vasilhames'), async (req, res) => {
-    await Promise.all([getFreshPedidos(), getFreshClientes(), getFreshProdutos()]);
+  app.get('/api/vasilhames/balanco', requireModule('vasilhames'), (req, res) => {
     const empId = getTargetEmpresaId(req);
     const pedidosEmRota = pedidos.filter((p) => (!empId || (p.empresaId || 'emp1') === empId) && p.status === 'EM_ROTA');
 
@@ -11968,368 +14254,85 @@ Se algum campo não for identificado no documento, retorne null para ele.`;
     });
   });
 
-  // 13. Download / Exibição do Script SQL (Restrito ao Super Admin)
-  app.get('/api/schema/sql', (req: any, res) => {
-    if (!req.isSuperAdmin) {
-      return res.status(403).json({ error: 'Acesso restrito ao Super Admin.' });
-    }
+  // 13. Download / Exibição do Script SQL (restrito ao Super Admin)
+  app.get('/api/schema/sql', requireSuperAdmin, (req, res) => {
     res.type('text/plain').send(SQL_SCHEMA_POSTGRESQL + '\n\n' + SQL_TRIGGER_ESTOQUE);
   });
 
-  // 14. Rastreio Público do Pedido pelo Cliente (sem autenticação, token seguro)
-  app.get('/api/public/rastreio/:token', async (req, res) => {
-    const token = String(req.params.token || '').trim();
-    if (!token || token.length < 8) {
-      return res.status(404).json({ error: 'Link de rastreio inválido.' });
-    }
-    await Promise.all([getFreshPedidos(), getFreshEmpresas()]);
-    const pedido = pedidos.find((p) => p.rastreioToken === token);
-    if (!pedido) {
-      return res.status(404).json({ error: 'Pedido não encontrado para este código de rastreio.' });
-    }
-    const emp = empresas.find((e) => e.id === (pedido.empresaId || 'emp1'));
-    const primeiroNome = String(pedido.cliente?.nome || 'Cliente').trim().split(/\s+/)[0];
-    res.json({
-      codigo: pedido.codigo,
-      status: pedido.status,
-      etapaRota: pedido.etapaRota || (pedido.status === 'ENTREGUE' || pedido.status === 'CONCLUIDO' ? 'ENTREGUE' : pedido.status === 'EM_ROTA' ? 'A_CAMINHO' : 'AGUARDANDO'),
-      clientePrimeiroNome: primeiroNome,
-      bairroNome: pedido.cliente?.bairroNome || '',
-      entregadorNome: pedido.entregadorNome ? String(pedido.entregadorNome).split('(')[0].trim() : undefined,
-      previsaoMinutos: pedido.previsaoMinutos,
-      criadoEm: pedido.criadoEm,
-      despachadoEm: pedido.despachadoEm,
-      aceitoEntregadorEm: pedido.aceitoEntregadorEm,
-      chegadaClienteEm: pedido.chegadaClienteEm,
-      entregueEm: pedido.entregueEm,
-      concluidoEm: pedido.concluidoEm,
-      pixStatus: pedido.pixStatus,
-      pixCopiaCola: pedido.pixCopiaCola,
-      total: pedido.pixCopiaCola ? pedido.total : undefined,
-      itens: pedido.itens.map((it) => ({
-        nomeProduto: it.nomeProduto,
-        quantidade: it.quantidade,
-        tipoVenda: it.tipoVenda,
-      })),
-      empresa: {
-        nomeFantasia: emp?.nomeFantasia || 'Disk Entrega',
-        telefone: emp?.telefone || '',
-      },
-    });
-  });
+  // 14. Registro das Rotas Modulares (SaaS/Auth, PDV/Catálogo, Logística/Frota, Estoque/Financeiro)
+  const serverRouteContext: ServerRouteContext = {
+    getSupabase,
+    ensureInitialSync,
+    getState: () => ({
+      empresas,
+      bairros,
+      produtos,
+      clientes,
+      entregadores,
+      colaboradores,
+      veiculos,
+      turnos,
+      usuarios,
+      pedidos,
+      fechamentos,
+      solicitacoesUpgrade,
+      billingEventos,
+      recebimentosFiado,
+      produtosEstruturas,
+      ordensProducao,
+      ordensProducaoInsumos,
+      roles,
+      userRoleAssignments,
+      movimentacoesEstoque,
+      historicoLocalizacoes,
+      pushSubscriptions,
+      pushNotificationsLog,
+      caixasBalcao,
+      comprasEstoque,
+      contasPagar,
+      cuponsDesconto,
+      comodatosVasilhames,
+      frotaAbastecimentos,
+      frotaManutencoes,
+      faturasSaas,
+      pedidosEventos,
+      auditLogs,
+    }),
+    getTargetEmpresaId,
+    belongsToTenant,
+    requireModule,
+    requirePermission,
+    requireSuperAdmin,
+    gerarTokenJwt,
+    verificarTokenJwt,
+    hashSenha,
+    verificarSenha,
+    gerarProximoCodigoPedido,
+    gerarProximoNumeroOp,
+    gerarOpsAutomaticasParaPedido,
+    registrarMovimentacaoEstoque,
+    registrarEventoPedido,
+    registrarAuditLog,
+    dispararNotificacaoPush,
+    getFreshEmpresas,
+    getFreshProdutos,
+    getFreshClientes,
+    getFreshPedidos,
+    getFreshUsuarios,
+    getFreshEntregadores,
+    getFreshTurnos,
+    getFreshVeiculos,
+    enrichUsuarioWithRoles,
+    sincronizarEmpresaModulosSupabase,
+    sanitizarUsuarioSaida: (u: Usuario) => sanitizeUsuario(u) as Usuario,
+    syncSupabaseAuthUser,
+  };
 
-  // 15. PIX BR Code Dinâmico e Confirmação Manual
-  app.post('/api/pedidos/:id/gerar-pix', async (req: any, res) => {
-    const { id } = req.params;
-    const empId = getTargetEmpresaId(req);
-    const pedido = pedidos.find((p) => p.id === id);
-    if (!pedido) return res.status(404).json({ error: 'Pedido não encontrado' });
-    if (empId && pedido.empresaId && pedido.empresaId !== empId) {
-      return res.status(403).json({ error: 'Acesso negado: este pedido pertence a outra empresa.' });
-    }
-    const perms = req.effectivePermissions || resolveEffectivePermissions(req.user);
-    const permitido =
-      req.isSuperAdmin ||
-      req.user?.perfil === 'ADMIN' ||
-      perms.emitirPedidos ||
-      perms.realizarAcertoCaixa ||
-      perms.despacharPedidos ||
-      isAuthorizedForEntregador(req, pedido.entregadorId);
-    if (!permitido) {
-      return res.status(403).json({ error: 'Sem permissão para gerar PIX deste pedido.' });
-    }
-
-    await getFreshEmpresas();
-    const emp = empresas.find((e) => e.id === (pedido.empresaId || empId || 'emp1'));
-    const pixGerado = gerarPixParaPedido(pedido, emp);
-    if (!pixGerado) {
-      return res.status(400).json({
-        error: 'Configure a Chave PIX da empresa em Cadastros -> Regras Operacionais antes de gerar o QR Code.',
-      });
-    }
-
-    pedido.pixTxid = pixGerado.txid;
-    pedido.pixCopiaCola = pixGerado.copiaCola;
-    pedido.pixStatus = pedido.pixStatus === 'PAGO' ? 'PAGO' : 'AGUARDANDO';
-    pedido.versao += 1;
-
-    try {
-      const supabase = getSupabase();
-      if (supabase) {
-        await supabase.from('pedidos').update({
-          pix_txid: pedido.pixTxid,
-          pix_copia_cola: pedido.pixCopiaCola,
-          pix_status: pedido.pixStatus,
-          versao: pedido.versao,
-        }).eq('id', pedido.id);
-      }
-    } catch {}
-
-    res.json({ sucesso: true, pixTxid: pedido.pixTxid, pixCopiaCola: pedido.pixCopiaCola, pixStatus: pedido.pixStatus, pedido });
-  });
-
-  app.post('/api/pedidos/:id/confirmar-pix', async (req: any, res) => {
-    const { id } = req.params;
-    const empId = getTargetEmpresaId(req);
-    const pedido = pedidos.find((p) => p.id === id);
-    if (!pedido) return res.status(404).json({ error: 'Pedido não encontrado' });
-    if (empId && pedido.empresaId && pedido.empresaId !== empId) {
-      return res.status(403).json({ error: 'Acesso negado: este pedido pertence a outra empresa.' });
-    }
-    const perms = req.effectivePermissions || resolveEffectivePermissions(req.user);
-    const permitido =
-      req.isSuperAdmin ||
-      req.user?.perfil === 'ADMIN' ||
-      perms.emitirPedidos ||
-      perms.realizarAcertoCaixa ||
-      perms.despacharPedidos ||
-      isAuthorizedForEntregador(req, pedido.entregadorId);
-    if (!permitido) {
-      return res.status(403).json({ error: 'Sem permissão para confirmar PIX deste pedido.' });
-    }
-
-    pedido.pixStatus = 'PAGO';
-    pedido.versao += 1;
-    const nota = `[PIX CONFIRMADO em ${new Date().toLocaleTimeString('pt-BR', { hour: '2-digit', minute: '2-digit' })} por ${req.user?.nome || 'Operador'}]`;
-    pedido.observacoes = pedido.observacoes ? `${pedido.observacoes} | ${nota}` : nota;
-
-    try {
-      const supabase = getSupabase();
-      if (supabase) {
-        await supabase.from('pedidos').update({
-          pix_status: 'PAGO',
-          observacoes: pedido.observacoes,
-          versao: pedido.versao,
-        }).eq('id', pedido.id);
-      }
-    } catch {}
-
-    res.json({ sucesso: true, pedido });
-  });
-
-  // 16. Etapas Intermediárias e Reordenação de Rota pelo Entregador
-  app.post('/api/entregador/etapa-rota', requireModule('delivery_rotas'), async (req: any, res) => {
-    const { pedidoId, etapaRota } = req.body || {};
-    const empId = getTargetEmpresaId(req);
-    const pedido = pedidos.find((p) => p.id === pedidoId);
-    if (!pedido) return res.status(404).json({ error: 'Pedido não encontrado.' });
-    if (empId && pedido.empresaId && pedido.empresaId !== empId) {
-      return res.status(403).json({ error: 'Acesso negado.' });
-    }
-    if (!isAuthorizedForEntregador(req, pedido.entregadorId)) {
-      return res.status(403).json({ error: 'Você só pode atualizar etapas da sua própria rota.' });
-    }
-    if (pedido.status !== 'EM_ROTA') {
-      return res.status(400).json({ error: 'Apenas pedidos em rota podem atualizar etapa de deslocamento.' });
-    }
-    const etapaValida = etapaRota === 'A_CAMINHO' || etapaRota === 'NO_LOCAL' ? etapaRota : 'A_CAMINHO';
-    const agoraIso = new Date().toISOString();
-    pedido.etapaRota = etapaValida;
-    if (etapaValida === 'A_CAMINHO' && !pedido.aceitoEntregadorEm) {
-      pedido.aceitoEntregadorEm = agoraIso;
-    }
-    if (etapaValida === 'NO_LOCAL') {
-      if (!pedido.aceitoEntregadorEm) pedido.aceitoEntregadorEm = agoraIso;
-      pedido.chegadaClienteEm = agoraIso;
-    }
-    pedido.versao += 1;
-
-    try {
-      const supabase = getSupabase();
-      if (supabase) {
-        await supabase.from('pedidos').update({
-          etapa_rota: pedido.etapaRota,
-          aceito_entregador_em: pedido.aceitoEntregadorEm || null,
-          chegada_cliente_em: pedido.chegadaClienteEm || null,
-          versao: pedido.versao,
-        }).eq('id', pedido.id);
-      }
-    } catch {}
-
-    res.json({ sucesso: true, pedido });
-  });
-
-  app.put('/api/entregador/reordenar-rota', requireModule('delivery_rotas'), async (req: any, res) => {
-    const { entregadorId, ordemIds } = req.body || {};
-    const empId = getTargetEmpresaId(req);
-    if (!entregadorId || !Array.isArray(ordemIds)) {
-      return res.status(400).json({ error: 'entregadorId e ordemIds são obrigatórios.' });
-    }
-    if (!isAuthorizedForEntregador(req, entregadorId)) {
-      return res.status(403).json({ error: 'Sem permissão para reordenar esta rota.' });
-    }
-
-    const supabase = getSupabase();
-    for (let idx = 0; idx < ordemIds.length; idx += 1) {
-      const p = pedidos.find(
-        (item) =>
-          item.id === ordemIds[idx] &&
-          item.entregadorId === entregadorId &&
-          (!empId || (item.empresaId || 'emp1') === empId)
-      );
-      if (p) {
-        p.ordemRota = idx + 1;
-        if (supabase) {
-          Promise.resolve(supabase.from('pedidos').update({ ordem_rota: p.ordemRota }).eq('id', p.id)).catch(() => {});
-        }
-      }
-    }
-
-    res.json({ sucesso: true });
-  });
-
-  // 17. Caixa do Balcão (Abertura, Suprimento, Sangria e Fechamento com Quebra por Forma)
-  app.get('/api/caixa-balcao/ativo', requireModule('acerto_financeiro'), async (req, res) => {
-    await Promise.all([getFreshCaixasBalcao(), getFreshPedidos(), getFreshRecebimentosFiado()]);
-    const empId = getTargetEmpresaId(req) || 'emp1';
-    const aberto = caixasBalcao.find((c) => (c.empresaId || 'emp1') === empId && c.status === 'ABERTO');
-    res.json(aberto ? recalcularResumoCaixaBalcao(aberto) : null);
-  });
-
-  app.get('/api/caixa-balcao/historico', requireModule('acerto_financeiro'), async (req, res) => {
-    await getFreshCaixasBalcao();
-    const empId = getTargetEmpresaId(req) || 'emp1';
-    const lista = caixasBalcao
-      .filter((c) => (c.empresaId || 'emp1') === empId)
-      .map((c) => (c.status === 'ABERTO' ? recalcularResumoCaixaBalcao(c) : c))
-      .sort((a, b) => new Date(b.abertoEm).getTime() - new Date(a.abertoEm).getTime());
-    res.json(lista);
-  });
-
-  app.post('/api/caixa-balcao/abrir', requireModule('acerto_financeiro'), requirePermission('realizarAcertoCaixa', 'emitirPedidos'), async (req: any, res) => {
-    await getFreshCaixasBalcao();
-    const empId = getTargetEmpresaId(req) || 'emp1';
-    const jaAberto = caixasBalcao.find((c) => (c.empresaId || 'emp1') === empId && c.status === 'ABERTO');
-    if (jaAberto) {
-      return res.status(400).json({ error: `Já existe um caixa de balcão aberto (${jaAberto.operadorNome || 'Operador'}). Feche-o antes de abrir outro.` });
-    }
-    const saldoInicial = Math.max(0, Number(req.body?.saldoInicial || 0));
-    const novoCaixa: CaixaBalcao = {
-      id: `cx_${Date.now()}`,
-      empresaId: empId,
-      operadorId: req.user?.id,
-      operadorNome: req.user?.nome || 'Operador de Balcão',
-      status: 'ABERTO',
-      saldoInicial,
-      totalSuprimentos: 0,
-      totalSangrias: 0,
-      totalDinheiroVendas: 0,
-      totalPixVendas: 0,
-      totalCartaoVendas: 0,
-      totalCartaoDebitoVendas: 0,
-      totalCartaoCreditoVendas: 0,
-      totalFiadoRecebido: 0,
-      saldoEsperadoDinheiro: saldoInicial,
-      movimentacoes: [],
-      abertoEm: new Date().toISOString(),
-      observacoes: req.body?.observacoes || undefined,
-    };
-    caixasBalcao.unshift(novoCaixa);
-
-    try {
-      const supabase = getSupabase();
-      if (supabase) {
-        const { error } = await supabase.from('caixas_balcao').insert([mapCaixaBalcaoToDb(novoCaixa)]);
-        if (error) console.warn('[Supabase CaixaBalcao Abrir]:', error.message);
-      }
-    } catch {}
-
-    res.status(201).json(recalcularResumoCaixaBalcao(novoCaixa));
-  });
-
-  app.post('/api/caixa-balcao/movimentar', requireModule('acerto_financeiro'), requirePermission('realizarAcertoCaixa', 'emitirPedidos'), async (req: any, res) => {
-    await getFreshCaixasBalcao();
-    const empId = getTargetEmpresaId(req) || 'emp1';
-    const caixa = caixasBalcao.find((c) => (c.empresaId || 'emp1') === empId && c.status === 'ABERTO');
-    if (!caixa) {
-      return res.status(400).json({ error: 'Não há caixa de balcão aberto para registrar movimentação.' });
-    }
-    const tipo = req.body?.tipo === 'SANGRIA' ? 'SANGRIA' : 'SUPRIMENTO';
-    const valor = Number(req.body?.valor || 0);
-    const motivo = String(req.body?.motivo || '').trim() || (tipo === 'SANGRIA' ? 'Sangria de caixa' : 'Suprimento de troco');
-    if (!Number.isFinite(valor) || valor <= 0) {
-      return res.status(400).json({ error: 'Informe um valor positivo para a movimentação.' });
-    }
-
-    const mov: MovimentacaoCaixaBalcao = {
-      id: `cxmov_${Date.now()}`,
-      tipo,
-      valor: Number(valor.toFixed(2)),
-      motivo,
-      usuarioNome: req.user?.nome || 'Operador',
-      timestamp: new Date().toISOString(),
-    };
-    caixa.movimentacoes = [mov, ...(caixa.movimentacoes || [])];
-    const atualizado = recalcularResumoCaixaBalcao(caixa);
-    Object.assign(caixa, atualizado);
-
-    try {
-      const supabase = getSupabase();
-      if (supabase) {
-        await supabase.from('caixas_balcao').update(mapCaixaBalcaoToDb(caixa)).eq('id', caixa.id);
-      }
-    } catch {}
-
-    res.json(caixa);
-  });
-
-  app.post('/api/caixa-balcao/fechar', requireModule('acerto_financeiro'), requirePermission('realizarAcertoCaixa', 'emitirPedidos'), async (req: any, res) => {
-    await Promise.all([getFreshCaixasBalcao(), getFreshPedidos(), getFreshRecebimentosFiado()]);
-    const empId = getTargetEmpresaId(req) || 'emp1';
-    const caixa = caixasBalcao.find((c) => (c.empresaId || 'emp1') === empId && c.status === 'ABERTO');
-    if (!caixa) {
-      return res.status(404).json({ error: 'Nenhum caixa de balcão aberto encontrado.' });
-    }
-
-    const consolidado = recalcularResumoCaixaBalcao(caixa);
-    const saldoInformadoDinheiro = Number(req.body?.saldoInformadoDinheiro ?? consolidado.saldoEsperadoDinheiro);
-    const totalPixInformado = Number(req.body?.totalPixInformado ?? consolidado.totalPixVendas);
-    const totalCartaoDebitoInformado = Number(req.body?.totalCartaoDebitoInformado ?? consolidado.totalCartaoDebitoVendas);
-    const totalCartaoCreditoInformado = Number(req.body?.totalCartaoCreditoInformado ?? consolidado.totalCartaoCreditoVendas);
-    const totalFiadoInformado = Number(req.body?.totalFiadoInformado ?? consolidado.totalFiadoRecebido);
-
-    const diferencaDinheiro = Number((saldoInformadoDinheiro - consolidado.saldoEsperadoDinheiro).toFixed(2));
-    const diferencaPix = Number((totalPixInformado - consolidado.totalPixVendas).toFixed(2));
-    const diferencaCartaoDebito = Number((totalCartaoDebitoInformado - consolidado.totalCartaoDebitoVendas).toFixed(2));
-    const diferencaCartaoCredito = Number((totalCartaoCreditoInformado - consolidado.totalCartaoCreditoVendas).toFixed(2));
-    const diferencaFiado = Number((totalFiadoInformado - consolidado.totalFiadoRecebido).toFixed(2));
-    const diferencaTotal = Number((diferencaDinheiro + diferencaPix + diferencaCartaoDebito + diferencaCartaoCredito + diferencaFiado).toFixed(2));
-
-    const fechado: CaixaBalcao = {
-      ...consolidado,
-      status: 'FECHADO',
-      saldoInformadoDinheiro,
-      totalPixInformado,
-      totalCartaoDebitoInformado,
-      totalCartaoCreditoInformado,
-      totalFiadoInformado,
-      diferencaDinheiro,
-      diferencaPix,
-      diferencaCartaoDebito,
-      diferencaCartaoCredito,
-      diferencaFiado,
-      diferencaTotal,
-      justificativaDivergencia: req.body?.justificativaDivergencia || undefined,
-      fechadoEm: new Date().toISOString(),
-      fechadoPorNome: req.user?.nome || 'Operador',
-      observacoes: req.body?.observacoes || consolidado.observacoes,
-    };
-    const idx = caixasBalcao.findIndex((c) => c.id === caixa.id);
-    if (idx !== -1) caixasBalcao[idx] = fechado;
-
-    try {
-      const supabase = getSupabase();
-      if (supabase) {
-        const { error } = await supabase.from('caixas_balcao').update({
-          ...mapCaixaBalcaoToDb(fechado),
-          autorizado_fechamento_por_id: req.user?.id || null,
-        }).eq('id', fechado.id);
-        if (error) console.warn('[Supabase CaixaBalcao Fechar]:', error.message);
-      }
-    } catch {}
-
-    res.json({ sucesso: true, caixa: fechado });
-  });
+  registerSaasAuthSecurityRoutes(app, serverRouteContext);
+  registerPdvCatalogoRoutes(app, serverRouteContext);
+  registerLogisticaFrotaRoutes(app, serverRouteContext);
+  registerEstoqueFinProducaoRoutes(app, serverRouteContext);
+  registerEstoqueCompromissoRoutes(app, serverRouteContext);
 
 
   app.use((err: any, req: express.Request, res: express.Response, next: express.NextFunction) => {
@@ -12371,8 +14374,11 @@ Se algum campo não for identificado no documento, retorne null para ele.`;
           res.sendFile(path.join(distPath, 'index.html'));
         });
       }
-      app.listen(PORT, '0.0.0.0', async () => {
-  await syncFromSupabase();
+      // Sem host explícito: Node faz dual-stack (:: + IPv4) quando IPv6 existe.
+      // Bind só em 0.0.0.0 quebrava browsers que resolvem localhost -> ::1
+      // (ERR_CONNECTION_REFUSED na tela de login /api/*).
+      app.listen(PORT, async () => {
+        await syncFromSupabase();
         console.log(`🚀 Disk Entrega Server rodando em http://localhost:${PORT}`);
       });
     })();

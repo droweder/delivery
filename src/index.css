@@ -2,11 +2,46 @@
 @custom-variant dark (&:where(.dark, .dark *));
 
 @layer base {
+  html,
+  body,
+  #root {
+    min-height: 100%;
+    min-height: 100dvh;
+  }
+
   body {
     background-color: #f1f5f9;
     color: #0f172a;
     font-feature-settings: "cv02", "cv03", "cv04", "cv11";
     -webkit-font-smoothing: antialiased;
+    overscroll-behavior-y: none;
+  }
+  .dark body {
+    background-color: #020617;
+    color: #f8fafc;
+  }
+
+  /* Safe areas para PWA standalone (notch / home indicator) em todas as telas */
+  .pwa-shell {
+    padding-top: env(safe-area-inset-top, 0px);
+    padding-right: env(safe-area-inset-right, 0px);
+    padding-bottom: env(safe-area-inset-bottom, 0px);
+    padding-left: env(safe-area-inset-left, 0px);
+  }
+
+  @media (display-mode: standalone) {
+    body {
+      user-select: none;
+      -webkit-user-select: none;
+      -webkit-tap-highlight-color: transparent;
+    }
+
+    input,
+    textarea,
+    [contenteditable='true'] {
+      user-select: text;
+      -webkit-user-select: text;
+    }
   }
 }
 
@@ -91,6 +126,31 @@ input:-webkit-autofill:active {
   -webkit-backdrop-filter: blur(22px) saturate(160%);
   border-right: 1px solid rgba(255, 255, 255, 0.08);
   box-shadow: 0 8px 32px 0 rgba(0, 0, 0, 0.4);
+}
+
+.acoes-da-tela {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: flex-start;
+  gap: 0.5rem;
+}
+
+@media (min-width: 640px) {
+  .acoes-da-tela {
+    justify-content: flex-end;
+  }
+}
+
+.acoes-da-tela input:not([type='checkbox']):not([type='radio']),
+.acoes-da-tela select {
+  background-color: #fff !important;
+  color: #0f172a !important;
+  border-color: #cbd5e1 !important;
+}
+
+.acoes-da-tela input::placeholder {
+  color: #94a3b8 !important;
 }
 
 .glass-topbar {

@@ -1,4 +1,5 @@
 import React, { useState, useEffect } from 'react';
+import { TABLE_TH_CLASS, TABLE_THEAD_CLASS, TABLE_TR_CLASS } from './DataTable';
 import {
   X,
   Save,
@@ -33,7 +34,10 @@ import {
   TipoEntrega,
   TipoVendaItem,
 } from '../types';
+import { nomeItemComCodigo, rotuloProduto } from '../lib/produto';
 import { useFeedback } from './FeedbackSystem';
+import { useModules } from '../contexts/TenantContext';
+import { dataNoFuso, fusoDaEmpresa, horaNoFuso, isoNoFuso } from '../lib/operacaoRegras';
 
 interface Props {
   pedido: Pedido | null;
@@ -63,11 +67,12 @@ export const ModalEditarPedido: React.FC<Props> = ({
   onImprimirComanda,
 }) => {
   const { toast, confirmDialog, priorityAlert } = useFeedback();
+  const { empresa } = useModules();
+  const fusoEmpresa = fusoDaEmpresa(empresa);
 
-  // Form State
+  // Form State (todos os hooks ANTES de qualquer return condicional)
   const [status, setStatus] = useState<StatusPedido>(pedido?.status || 'PENDENTE');
   const [entregadorId, setEntregadorId] = useState<string>(pedido?.entregadorId || '');
-  
   // Cliente & Endereço
   const [nomeCliente, setNomeCliente] = useState(pedido?.cliente?.nome || '');
   const [telefoneCliente, setTelefoneCliente] = useState(pedido?.cliente?.telefone || '');
@@ -80,12 +85,19 @@ export const ModalEditarPedido: React.FC<Props> = ({
   // Valores & Pagamento
   const [taxaEntrega, setTaxaEntrega] = useState<number>(pedido?.taxaEntrega || 0);
   const [desconto, setDesconto] = useState<number>(pedido?.desconto || 0);
-  const [formaPagamentoPrevista, setFormaPagamentoPrevista] = useState<FormaPagamento>(pedido?.formaPagamentoPrevista || 'DINHEIRO');
-  const [formaPagamentoRealizada, setFormaPagamentoRealizada] = useState<FormaPagamento | undefined>(pedido?.formaPagamentoRealizada);
+  const [formaPagamentoPrevista, setFormaPagamentoPrevista] = useState<FormaPagamento>(
+    pedido?.formaPagamentoPrevista || 'DINHEIRO'
+  );
+  const [formaPagamentoRealizada, setFormaPagamentoRealizada] = useState<FormaPagamento | undefined>(
+    pedido?.formaPagamentoRealizada
+  );
   const [trocoPara, setTrocoPara] = useState<string>(pedido?.trocoPara ? String(pedido.trocoPara) : '');
-  const [valorRecebido, setValorRecebido] = useState<string>(pedido?.valorRecebido ? String(pedido.valorRecebido) : '');
+  const [valorRecebido, setValorRecebido] = useState<string>(
+    pedido?.valorRecebido ? String(pedido.valorRecebido) : ''
+  );
   const [observacoes, setObservacoes] = useState<string>(pedido?.observacoes || '');
   const [motivoAjuste, setMotivoAjuste] = useState<string>('');
+  const [abaEdicao, setAbaEdicao] = useState<'operacao' | 'itens' | 'pagamento'>('operacao');
 
   const formatLocalDate = (d: Date) =>
     `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
@@ -94,18 +106,16 @@ export const ModalEditarPedido: React.FC<Props> = ({
   const [tipoEntrega, setTipoEntrega] = useState<TipoEntrega>(pedido?.tipoEntrega || 'IMEDIATA');
   const [dataEntregaAgendada, setDataEntregaAgendada] = useState<string>(() => {
     if (pedido?.dataHoraEntregaAgendada) {
-      return pedido.dataHoraEntregaAgendada.split('T')[0] || formatLocalDate(new Date());
+      return dataNoFuso(new Date(pedido.dataHoraEntregaAgendada), fusoEmpresa);
     }
-    return formatLocalDate(new Date());
+    return dataNoFuso(new Date(), fusoEmpresa);
   });
   const [horaEntregaAgendada, setHoraEntregaAgendada] = useState<string>(() => {
     if (pedido?.dataHoraEntregaAgendada) {
-      const parts = pedido.dataHoraEntregaAgendada.split('T');
-      if (parts[1]) return parts[1].substring(0, 5);
+      return horaNoFuso(pedido.dataHoraEntregaAgendada, fusoEmpresa);
     }
-    const d = new Date();
-    d.setHours(d.getHours() + 1);
-    return `${String(d.getHours()).padStart(2, '0')}:00`;
+    const d = new Date(Date.now() + 60 * 60_000);
+    return `${horaNoFuso(d.toISOString(), fusoEmpresa).slice(0, 2)}:00`;
   });
 
   const [modoMultiploPagamento, setModoMultiploPagamento] = useState<boolean>(
@@ -126,7 +136,9 @@ export const ModalEditarPedido: React.FC<Props> = ({
   });
 
   // Itens
-  const [itens, setItens] = useState<ItemPedido[]>(JSON.parse(JSON.stringify(pedido?.itens || [])));
+  const [itens, setItens] = useState<ItemPedido[]>(
+    pedido?.itens ? JSON.parse(JSON.stringify(pedido.itens)) : []
+  );
 
   // Adição rápida de item
   const [novoProdutoId, setNovoProdutoId] = useState<string>(produtos[0]?.id || '');
@@ -138,7 +150,7 @@ export const ModalEditarPedido: React.FC<Props> = ({
   const [modalCancelarAberto, setModalCancelarAberto] = useState(false);
   const [motivoCancelamento, setMotivoCancelamento] = useState('');
 
-  // Despacho manual: só entregadores com turno aberto. O condutor já vinculado ao pedido permanece na lista.
+  // Despacho manual: respeita turnoAtivoId ou mantém entregador já vinculado ao pedido
   const entregadoresSelecionaveis = entregadores.filter(
     (ent) => Boolean(ent.turnoAtivoId) || ent.id === pedido?.entregadorId
   );
@@ -167,17 +179,15 @@ export const ModalEditarPedido: React.FC<Props> = ({
       setModalCancelarAberto(false);
       setMotivoCancelamento('');
 
-      // Agendamento
+      // Agendamento usando fuso da empresa
       setTipoEntrega(pedido.tipoEntrega || 'IMEDIATA');
       if (pedido.dataHoraEntregaAgendada) {
-        const parts = pedido.dataHoraEntregaAgendada.split('T');
-        setDataEntregaAgendada(parts[0] || formatLocalDate(new Date()));
-        if (parts[1]) setHoraEntregaAgendada(parts[1].substring(0, 5));
+        setDataEntregaAgendada(dataNoFuso(new Date(pedido.dataHoraEntregaAgendada), fusoEmpresa));
+        setHoraEntregaAgendada(horaNoFuso(pedido.dataHoraEntregaAgendada, fusoEmpresa));
       } else {
-        setDataEntregaAgendada(formatLocalDate(new Date()));
-        const d = new Date();
-        d.setHours(d.getHours() + 1);
-        setHoraEntregaAgendada(`${String(d.getHours()).padStart(2, '0')}:00`);
+        setDataEntregaAgendada(dataNoFuso(new Date(), fusoEmpresa));
+        const d = new Date(Date.now() + 60 * 60_000);
+        setHoraEntregaAgendada(`${horaNoFuso(d.toISOString(), fusoEmpresa).slice(0, 2)}:00`);
       }
 
       if (!novoProdutoId && produtos.length > 0) {
@@ -200,7 +210,7 @@ export const ModalEditarPedido: React.FC<Props> = ({
         setModoMultiploPagamento(false);
       }
     }
-  }, [pedido, bairros]);
+  }, [pedido, bairros, fusoEmpresa]);
 
   if (!isOpen || !pedido) return null;
 
@@ -307,6 +317,7 @@ export const ModalEditarPedido: React.FC<Props> = ({
     const novoItem: ItemPedido = {
       id: `it_edit_${Date.now()}`,
       produtoId: prod.id,
+      codigoProduto: prod.codigo,
       nomeProduto: prod.nome,
       categoria: prod.categoria,
       tipoVasilhame: prod.tipoVasilhame,
@@ -371,8 +382,14 @@ export const ModalEditarPedido: React.FC<Props> = ({
 
     const dataHoraEntregaAgendadaFinal =
       tipoEntrega === 'AGENDADA' && dataEntregaAgendada && horaEntregaAgendada
-        ? `${dataEntregaAgendada}T${horaEntregaAgendada}:00`
+        ? isoNoFuso(dataEntregaAgendada, horaEntregaAgendada, fusoEmpresa)
         : undefined;
+
+    const trocoParaFinal = modoMultiploPagamento
+      ? pagamentosPrevistosFinal.find((p) => p.forma === 'DINHEIRO')?.trocoPara
+      : formaPagamentoPrevista === 'DINHEIRO' && trocoPara
+      ? Number(trocoPara)
+      : undefined;
 
     try {
       setSalvando(true);
@@ -402,7 +419,7 @@ export const ModalEditarPedido: React.FC<Props> = ({
         formaPagamentoPrevista: formaPrevistaFinal,
         pagamentosPrevistos: pagamentosPrevistosFinal,
         formaPagamentoRealizada: formaPagamentoRealizada || undefined,
-        trocoPara: formaPrevistaFinal === 'DINHEIRO' && trocoPara ? Number(trocoPara) : undefined,
+        trocoPara: trocoParaFinal,
         valorRecebido: valorRecebido ? Number(valorRecebido) : undefined,
         observacoes,
         motivoAjuste: motivoAjuste.trim() || undefined,
@@ -529,9 +546,27 @@ export const ModalEditarPedido: React.FC<Props> = ({
 
         {/* Modal Body (Scrollable) */}
         <div className="p-4 sm:p-6 overflow-y-auto space-y-5 text-xs text-slate-700">
+          <div className="flex flex-wrap gap-1 p-1 rounded-xl bg-slate-200/80">
+            {([
+              ['operacao', 'Operação'],
+              ['itens', 'Itens'],
+              ['pagamento', 'Pagamento'],
+            ] as const).map(([id, label]) => (
+              <button
+                key={id}
+                type="button"
+                onClick={() => setAbaEdicao(id)}
+                className={`px-3 py-1.5 rounded-lg text-xs font-black ${
+                  abaEdicao === id ? 'bg-slate-900 text-white' : 'text-slate-600'
+                }`}
+              >
+                {label}
+              </button>
+            ))}
+          </div>
           
           {/* Top Controls: Status & Entregador */}
-          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3 bg-slate-50 p-3.5 rounded-lg border border-slate-200">
+          <div className={`grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3 bg-slate-50 p-3.5 rounded-lg border border-slate-200 ${abaEdicao === 'operacao' ? '' : 'hidden'}`}>
             <div>
               <label className="block text-[11px] font-bold text-slate-700 uppercase tracking-wider mb-1 flex items-center gap-1">
                 <Clock className="w-3.5 h-3.5 text-blue-600" /> Status Operacional
@@ -586,7 +621,7 @@ export const ModalEditarPedido: React.FC<Props> = ({
           </div>
 
           {/* Section: Dados do Cliente & Entrega */}
-          <div className="border border-slate-200 rounded-lg p-3.5 bg-[#eaecf0]">
+          <div className={`border border-slate-200 rounded-lg p-3.5 bg-[#eaecf0] ${abaEdicao === 'operacao' ? '' : 'hidden'}`}>
             <h4 className="font-bold text-slate-900 text-xs uppercase tracking-wider mb-2.5 flex items-center gap-1.5 text-blue-700">
               <User className="w-4 h-4" /> 1. Dados do Cliente e Local de Entrega
             </h4>
@@ -775,7 +810,7 @@ export const ModalEditarPedido: React.FC<Props> = ({
           </div>
 
           {/* Section: Itens do Pedido */}
-          <div className="border border-slate-200 rounded-lg p-3.5 bg-[#eaecf0] space-y-3">
+          <div className={`border border-slate-200 rounded-lg p-3.5 bg-[#eaecf0] space-y-3 ${abaEdicao === 'itens' ? '' : 'hidden'}`}>
             <div className="flex items-center justify-between">
               <h4 className="font-bold text-slate-900 text-xs uppercase tracking-wider flex items-center gap-1.5 text-blue-700">
                 <Package className="w-4 h-4" /> 2. Produtos e Vasilhames ({itens.length} {itens.length === 1 ? 'item' : 'itens'})
@@ -786,25 +821,25 @@ export const ModalEditarPedido: React.FC<Props> = ({
             </div>
 
             {/* Tabela de Itens Editáveis */}
-            <div className="overflow-x-auto border border-slate-200 rounded-md">
+            <div className="overflow-x-auto border border-slate-200 dark:border-slate-700 rounded-md">
               <table className="w-full text-left text-xs border-collapse">
-                <thead className="bg-slate-100 text-slate-700 font-bold border-b border-slate-200">
+                <thead className={TABLE_THEAD_CLASS}>
                   <tr>
-                    <th className="py-1.5 px-2.5">Produto</th>
-                    <th className="py-1.5 px-2.5 w-32">Modalidade</th>
-                    <th className="py-1.5 px-2.5 w-24 text-center">Qtd</th>
-                    <th className="py-1.5 px-2.5 w-28 text-right">Preço Unit (R$)</th>
-                    <th className="py-1.5 px-2.5 w-28 text-right">Subtotal (R$)</th>
-                    <th className="py-1.5 px-2.5 w-12 text-center">Ação</th>
+                    <th scope="col" className={TABLE_TH_CLASS}>Produto</th>
+                    <th scope="col" className={`${TABLE_TH_CLASS} w-32`}>Modalidade</th>
+                    <th scope="col" className={`${TABLE_TH_CLASS} w-24 text-center`}>Qtd</th>
+                    <th scope="col" className={`${TABLE_TH_CLASS} w-28 text-right`}>Preço Unit (R$)</th>
+                    <th scope="col" className={`${TABLE_TH_CLASS} w-28 text-right`}>Subtotal (R$)</th>
+                    <th scope="col" className={`${TABLE_TH_CLASS} w-12 text-center`}>Ação</th>
                   </tr>
                 </thead>
-                <tbody className="divide-y divide-slate-200">
+                <tbody className="divide-y divide-slate-200 dark:divide-slate-800">
                   {itens.map((item, idx) => {
                     const prod = produtos.find((p) => p.id === item.produtoId);
                     return (
-                      <tr key={item.id || idx} className="hover:bg-slate-50">
+                      <tr key={item.id || idx} className={TABLE_TR_CLASS}>
                         <td className="py-1 px-2.5">
-                          <div className="font-bold text-slate-900">{item.nomeProduto}</div>
+                          <div className="font-bold text-slate-900">{nomeItemComCodigo(item, produtos)}</div>
                           {item.tipoVasilhame !== 'NENHUM' && (
                             <span className="text-[10px] text-amber-700 font-semibold">
                               Exige casco {item.tipoVasilhame} ({item.vasilhamesRecolhidosEsperados} esperado)
@@ -886,7 +921,7 @@ export const ModalEditarPedido: React.FC<Props> = ({
                 >
                   {produtos.map((p) => (
                     <option key={p.id} value={p.id}>
-                      {p.nome} (R$ {p.precoRecarga.toFixed(2)})
+                      {rotuloProduto(p)} (R$ {p.precoRecarga.toFixed(2)})
                     </option>
                   ))}
                 </select>
@@ -926,7 +961,7 @@ export const ModalEditarPedido: React.FC<Props> = ({
           </div>
 
           {/* Section: Pagamento, Taxa, Desconto e Total */}
-          <div className="border border-slate-200 rounded-lg p-3.5 bg-[#eaecf0] space-y-3">
+          <div className={`border border-slate-200 rounded-lg p-3.5 bg-[#eaecf0] space-y-3 ${abaEdicao === 'pagamento' ? '' : 'hidden'}`}>
             <div className="flex flex-wrap items-center justify-between gap-2">
               <h4 className="font-bold text-slate-900 text-xs uppercase tracking-wider flex items-center gap-1.5 text-blue-700">
                 <DollarSign className="w-4 h-4" /> 3. Fechamento Financeiro e Meio de Pagamento
@@ -938,10 +973,20 @@ export const ModalEditarPedido: React.FC<Props> = ({
                 onClick={() => {
                   const novoModo = !modoMultiploPagamento;
                   setModoMultiploPagamento(novoModo);
-                  if (novoModo && pagamentosMultiplos.length === 0) {
-                    setPagamentosMultiplos([
-                      { id: 'pg_1', forma: formaPagamentoPrevista, valor: totalCalculado, trocoPara: trocoPara ? Number(trocoPara) : undefined },
-                    ]);
+                  if (novoModo) {
+                    if (
+                      pagamentosMultiplos.length === 0 ||
+                      (pagamentosMultiplos.length === 1 && Number(pagamentosMultiplos[0].valor || 0) <= 0)
+                    ) {
+                      setPagamentosMultiplos([
+                        {
+                          id: 'pg_1',
+                          forma: formaPagamentoPrevista,
+                          valor: totalCalculado,
+                          trocoPara: trocoPara ? Number(trocoPara) : undefined,
+                        },
+                      ]);
+                    }
                   }
                 }}
                 className={`flex items-center gap-1.5 px-3 py-1 rounded-lg text-xs font-bold border transition-colors ${
@@ -1013,6 +1058,7 @@ export const ModalEditarPedido: React.FC<Props> = ({
                     <option value="CARTAO_DEBITO">💳 Cartão Débito</option>
                     <option value="CARTAO_CREDITO">💳 Cartão Crédito</option>
                     <option value="A_PRAZO_FIADO">📝 A Prazo / Fiado</option>
+                    <option value="VALE_PRE_PAGO">🎟️ Vale Pré-Pago</option>
                   </select>
                 </div>
 
@@ -1029,6 +1075,7 @@ export const ModalEditarPedido: React.FC<Props> = ({
                     <option value="CARTAO_DEBITO">Cartão Débito</option>
                     <option value="CARTAO_CREDITO">Cartão Crédito</option>
                     <option value="A_PRAZO_FIADO">A Prazo / Fiado</option>
+                    <option value="VALE_PRE_PAGO">Vale Pré-Pago</option>
                   </select>
                 </div>
 
@@ -1109,6 +1156,7 @@ export const ModalEditarPedido: React.FC<Props> = ({
                           <option value="CARTAO_DEBITO">💳 Débito</option>
                           <option value="CARTAO_CREDITO">💳 Crédito</option>
                           <option value="A_PRAZO_FIADO">📝 Fiado</option>
+                          <option value="VALE_PRE_PAGO">🎟️ Vale Pré-Pago</option>
                         </select>
 
                         <div className="relative flex-1">

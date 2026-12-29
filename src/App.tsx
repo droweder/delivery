@@ -27,6 +27,7 @@ import { LoginScreen } from './components/LoginScreen';
 import { registerServiceWorker } from './lib/registerSw';
 import { imprimirComanda } from './lib/thermalPrinter';
 import { useFeedback } from './components/FeedbackSystem';
+import { PwaInstallBanner } from './components/PwaInstallBanner';
 import { DIAS_TRIAL_PADRAO, empresaPossuiModulo, obterModuloCatalogo } from './config/modulesCatalog';
 import {
   MODULE_TABS_BY_ID,
@@ -49,6 +50,15 @@ const AppEntregador = lazy(() =>
 const AcertoCaixa = lazy(() =>
   import('./components/AcertoCaixa').then((m) => ({ default: m.AcertoCaixa }))
 );
+const ContasPagarModulo = lazy(() =>
+  import('./components/ContasPagarModulo').then((m) => ({ default: m.ContasPagarModulo }))
+);
+const ContasReceberModulo = lazy(() =>
+  import('./components/ContasReceberModulo').then((m) => ({ default: m.ContasReceberModulo }))
+);
+const RegrasNegocioCadastro = lazy(() =>
+  import('./components/RegrasNegocioCadastro').then((m) => ({ default: m.RegrasNegocioCadastro }))
+);
 const EstoqueGeralModulo = lazy(() =>
   import('./components/EstoqueGeralModulo').then((m) => ({ default: m.EstoqueGeralModulo }))
 );
@@ -58,8 +68,11 @@ const EstoqueVasilhames = lazy(() =>
 const DashboardGerente = lazy(() =>
   import('./components/DashboardGerente').then((m) => ({ default: m.DashboardGerente }))
 );
-const AbaHistoricoJornadas = lazy(() =>
-  import('./components/AbaHistoricoJornadas').then((m) => ({ default: m.AbaHistoricoJornadas }))
+const AnaliseVendas = lazy(() =>
+  import('./components/AnaliseVendas').then((m) => ({ default: m.AnaliseVendas }))
+);
+const GestaoPedidos = lazy(() =>
+  import('./components/GestaoPedidos').then((m) => ({ default: m.GestaoPedidos }))
 );
 const CadastrosHub = lazy(() =>
   import('./components/CadastrosHub').then((m) => ({ default: m.CadastrosHub }))
@@ -70,9 +83,40 @@ const MeuPlanoModulo = lazy(() =>
 const SuperAdminHub = lazy(() =>
   import('./components/SuperAdminHub').then((m) => ({ default: m.SuperAdminHub }))
 );
-const RastreioPublicoView = lazy(() =>
-  import('./components/RastreioPublicoView').then((m) => ({ default: m.RastreioPublicoView }))
+const CatalogoPublicoLoja = lazy(() =>
+  import('./components/CatalogoPublicoLoja').then((m) => ({ default: m.CatalogoPublicoLoja }))
 );
+const RastreioPublicoPedido = lazy(() =>
+  import('./components/RastreioPublicoPedido').then((m) => ({ default: m.RastreioPublicoPedido }))
+);
+
+const RESERVED_APP_SEGMENTS = new Set([
+  'api',
+  'rastreio',
+  'loja',
+  'login',
+  'assets',
+  'sw.js',
+  'manifest.json',
+  'favicon.ico',
+]);
+
+function parsePublicRoute(): { tipo: 'loja'; slug: string } | { tipo: 'rastreio'; token: string } | null {
+  if (typeof window === 'undefined') return null;
+  const params = new URLSearchParams(window.location.search);
+  const lojaParam = params.get('loja');
+  if (lojaParam) return { tipo: 'loja', slug: lojaParam };
+  const rastreioParam = params.get('rastreio');
+  if (rastreioParam) return { tipo: 'rastreio', token: rastreioParam };
+
+  const parts = window.location.pathname.replace(/^\/+|\/+$/g, '').split('/').filter(Boolean);
+  if (parts[0] === 'loja' && parts[1]) return { tipo: 'loja', slug: decodeURIComponent(parts[1]) };
+  if (parts[0] === 'rastreio' && parts[1]) return { tipo: 'rastreio', token: decodeURIComponent(parts[1]) };
+  if (parts.length === 1 && !RESERVED_APP_SEGMENTS.has(parts[0].toLowerCase()) && !parseTabFromUrl()) {
+    return { tipo: 'loja', slug: decodeURIComponent(parts[0]) };
+  }
+  return null;
+}
 
 const ModuleLoadingFallback = () => (
   <div className="flex flex-col items-center justify-center py-20 space-y-3">
@@ -83,8 +127,6 @@ const ModuleLoadingFallback = () => (
 
 export default function App() {
   const { toast, confirmDialog, priorityAlert } = useFeedback();
-  const loadingInFlightRef = useRef<Promise<void> | null>(null);
-  const pedidoRefreshPendingRef = useRef<string | null>(null);
   const [activeTab, setActiveTab] = useState<MainTab>(() => parseTabFromUrl() || 'pdv');
 
   const navigateTab = (tab: MainTab) => {
@@ -97,9 +139,12 @@ export default function App() {
     }
   };
 
+  const [publicRoute, setPublicRoute] = useState(parsePublicRoute);
+
   useEffect(() => {
     if (typeof window === 'undefined') return;
     const handlePopState = () => {
+      setPublicRoute(parsePublicRoute());
       const parsed = parseTabFromUrl();
       if (parsed) {
         setActiveTab(parsed);
@@ -107,6 +152,20 @@ export default function App() {
     };
     window.addEventListener('popstate', handlePopState);
     return () => window.removeEventListener('popstate', handlePopState);
+  }, []);
+
+  useEffect(() => {
+    if (typeof navigator === 'undefined' || !('serviceWorker' in navigator)) return;
+    const handleSwMessage = (event: MessageEvent) => {
+      if (event.data?.type === 'NAVIGATE_TO_PEDIDO') {
+        navigateTab('entregador');
+        if (event.data?.pedidoId && typeof window !== 'undefined') {
+          window.history.replaceState({ tab: 'entregador' }, '', `/entregador?pedido=${encodeURIComponent(event.data.pedidoId)}`);
+        }
+      }
+    };
+    navigator.serviceWorker.addEventListener('message', handleSwMessage);
+    return () => navigator.serviceWorker.removeEventListener('message', handleSwMessage);
   }, []);
   const [empresas, setEmpresas] = useState<Empresa[]>(INITIAL_EMPRESAS);
   const [empresaAtual, setEmpresaAtual] = useState<Empresa | null>(() => {
@@ -127,6 +186,11 @@ export default function App() {
 
   // Autenticação
   const [usuarioLogado, setUsuarioLogado] = useState<Usuario | null>(() => {
+    if (!localStorage.getItem('delivery_auth_token')) {
+      localStorage.removeItem('delivery_auth_user');
+      localStorage.removeItem('delivery_auth_empresa');
+      return null;
+    }
     const salvo = localStorage.getItem('delivery_auth_user');
     if (salvo) {
       try {
@@ -165,6 +229,8 @@ export default function App() {
   const [pedidoComandaModal, setPedidoComandaModal] = useState<Pedido | null>(null);
   const [modalAberturaTurnoApp, setModalAberturaTurnoApp] = useState(false);
   const [carregando, setCarregando] = useState(true);
+  const [sessaoConfirmada, setSessaoConfirmada] = useState(false);
+  const cargaEmAndamento = useRef(false);
   const [sincronizandoAgora, setSincronizandoAgora] = useState(false);
   const [quotasEmpresa, setQuotasEmpresa] = useState<QuotasEmpresa | null>(null);
   const [trialsAtivosEmpresa, setTrialsAtivosEmpresa] = useState<TrialModuloResumo[]>([]);
@@ -214,24 +280,51 @@ export default function App() {
     return fetch(input, { ...init, headers });
   };
 
-  // Carrega todos os dados do backend (single-flight para evitar rajada duplicada no mount)
-  const carregarDadosServidor = async (forceSupabaseSync = false) => {
-    if (loadingInFlightRef.current && !forceSupabaseSync) {
-      return loadingInFlightRef.current;
-    }
+  const encerrarSessaoLocal = () => {
+    localStorage.removeItem('delivery_auth_token');
+    localStorage.removeItem('delivery_auth_user');
+    localStorage.removeItem('delivery_auth_empresa');
+    localStorage.removeItem('delivery_empresa_nome');
+    setUsuarioLogado(null);
+    setEmpresaAtual(null);
+    setModoSuperAdminHub(false);
+    setSessaoConfirmada(false);
+    setCarregando(false);
+  };
 
-    const token = localStorage.getItem('delivery_auth_token');
-    const userSalvo = localStorage.getItem('delivery_auth_user');
+  // Carrega todos os dados do backend
+  const carregarDadosServidor = async (
+    forceOrOptions:
+      | boolean
+      | {
+          forceSupabaseSync?: boolean;
+          tokenOverride?: string;
+          usuarioOverride?: Usuario | null;
+          empresaOverride?: Empresa | null;
+        } = false
+  ) => {
+    const opts =
+      typeof forceOrOptions === 'boolean' ? { forceSupabaseSync: forceOrOptions } : forceOrOptions || {};
+    const forceSupabaseSync = Boolean(opts.forceSupabaseSync);
+    const token = opts.tokenOverride || localStorage.getItem('delivery_auth_token');
+    const usuarioContexto = opts.usuarioOverride !== undefined ? opts.usuarioOverride : usuarioLogado;
+    const empresaContexto =
+      opts.empresaOverride !== undefined
+        ? opts.empresaOverride
+        : usuarioContexto?.perfil === 'SUPER_ADMIN' && modoSuperAdminHub
+          ? null
+          : empresaAtual;
 
-    // Se o usuário não está autenticado (nem no estado nem no localStorage),
-    // ele está na tela de login. Não dispara chamadas privadas para evitar 401 Unauthorized no console.
-    if (!token && !usuarioLogado && !userSalvo) {
+    // Sem token não há sessão. A tela de login não consulta as APIs privadas.
+    if (!token) {
       setCarregando(false);
+      setSessaoConfirmada(false);
       return;
     }
+    if (cargaEmAndamento.current && !forceSupabaseSync) return;
+    cargaEmAndamento.current = true;
 
-    const exec = (async () => {
-      try {
+    try {
       if (forceSupabaseSync) {
         setSincronizandoAgora(true);
         try {
@@ -258,16 +351,14 @@ export default function App() {
         }
       }
 
-      const headers: Record<string, string> = {};
-      if (token) {
-        headers['Authorization'] = `Bearer ${token}`;
+      const headers: Record<string, string> = {
+        Authorization: `Bearer ${token}`,
+      };
+      if (empresaContexto?.id) {
+        headers['x-empresa-id'] = empresaContexto.id;
       }
-      if (empresaAtual?.id) {
-        headers['x-empresa-id'] = empresaAtual.id;
-      }
-      const userAtual = usuarioLogado || (userSalvo ? JSON.parse(userSalvo) : null);
-      if (userAtual?.id) {
-        headers['x-user-id'] = userAtual.id;
+      if (usuarioContexto?.id) {
+        headers['x-user-id'] = usuarioContexto.id;
       }
 
       const parseSafeJson = async (res: Response) => {
@@ -286,17 +377,20 @@ export default function App() {
       };
 
       // 1. Atualiza contexto da sessão e entitlements atuais da empresa
-      let empresaResolvida: Empresa | null = empresaAtual;
+      let empresaResolvida: Empresa | null = empresaContexto;
       const resCtx = await fetch('/api/me/context', { headers });
-      if (resCtx.status === 401) {
-        console.warn('[Auth] Sessão expirada ou não autenticada. Apresentando tela de login.');
-        localStorage.removeItem('delivery_auth_token');
-        localStorage.removeItem('delivery_auth_user');
-        setUsuarioLogado(null);
-        setCarregando(false);
+      if (!resCtx.ok) {
+        if (resCtx.status === 401) {
+          encerrarSessaoLocal();
+        }
         return;
       }
       const dataCtx = await parseSafeJson(resCtx);
+      const usuarioEnriquecidoCtx: Usuario | null = dataCtx?.usuario || null;
+      if (usuarioEnriquecidoCtx) {
+        setUsuarioLogado(usuarioEnriquecidoCtx);
+        localStorage.setItem('delivery_auth_user', JSON.stringify(usuarioEnriquecidoCtx));
+      }
       if (dataCtx?.empresa) {
         empresaResolvida = dataCtx.empresa;
         setEmpresaAtual(dataCtx.empresa);
@@ -311,9 +405,10 @@ export default function App() {
         setTrialsAtivosEmpresa(dataCtx.trialsAtivos);
       }
 
-      const temDelivery = empresaPossuiModulo(empresaResolvida, 'delivery_rotas');
-      const temFrota = empresaPossuiModulo(empresaResolvida, 'frota_jornadas');
-      const temProducao = empresaPossuiModulo(empresaResolvida, 'producao');
+      const modulosConhecidos = Array.isArray(empresaResolvida?.modulosAtivos);
+      const temDelivery = modulosConhecidos && empresaPossuiModulo(empresaResolvida, 'delivery_rotas');
+      const temFrota = modulosConhecidos && empresaPossuiModulo(empresaResolvida, 'frota_jornadas');
+      const temProducao = modulosConhecidos && empresaPossuiModulo(empresaResolvida, 'producao');
 
       const [
         resBairros,
@@ -342,17 +437,16 @@ export default function App() {
       ]);
 
       // Se a sessão expirou ou o token for inválido, limpa a sessão de forma suave
-      if (resUsuarios.status === 401 || resProdutos.status === 401) {
-        console.warn('[Auth] Sessão expirada ou não autenticada. Apresentando tela de login.');
-        localStorage.removeItem('delivery_auth_token');
-        localStorage.removeItem('delivery_auth_user');
-        setUsuarioLogado(null);
-        setCarregando(false);
-        return;
+      if (!resUsuarios?.ok || !resProdutos?.ok) {
+        if (resUsuarios?.status === 401 || resProdutos?.status === 401) {
+          encerrarSessaoLocal();
+          return;
+        }
       }
+      setSessaoConfirmada(true);
 
       const dataBairros = resBairros ? await parseSafeJson(resBairros) : [];
-      if (dataBairros) setBairros(dataBairros);
+      if (Array.isArray(dataBairros)) setBairros(dataBairros);
 
       const dataProdutos = await parseSafeJson(resProdutos);
       if (dataProdutos) setProdutos(dataProdutos);
@@ -381,7 +475,7 @@ export default function App() {
       }
 
       const dataVeiculos = resVeiculos ? await parseSafeJson(resVeiculos) : [];
-      if (dataVeiculos) setVeiculos(dataVeiculos);
+      if (Array.isArray(dataVeiculos)) setVeiculos(dataVeiculos);
 
       const dataColaboradores = resColaboradores ? await parseSafeJson(resColaboradores) : [];
       if (dataColaboradores) setColaboradores(dataColaboradores);
@@ -395,50 +489,41 @@ export default function App() {
       const dataUsuarios = await parseSafeJson(resUsuarios);
       if (dataUsuarios) {
         setUsuarios(dataUsuarios);
-        if (usuarioLogado) {
+        if (!usuarioEnriquecidoCtx && usuarioLogado) {
           setUsuarioLogado((prev) => (prev ? dataUsuarios.find((u: Usuario) => u.id === prev.id) || prev : null));
         }
       }
-      } catch (err) {
-        console.error('Erro ao buscar dados do servidor:', err);
-      } finally {
-        setCarregando(false);
-        loadingInFlightRef.current = null;
-      }
-    })();
-
-    loadingInFlightRef.current = exec;
-    return exec;
+    } catch (err) {
+      console.error('Erro ao buscar dados do servidor:', err);
+      if (localStorage.getItem('delivery_auth_token')) setSessaoConfirmada(true);
+    } finally {
+      cargaEmAndamento.current = false;
+      setCarregando(false);
+    }
   };
+
+  const carregarDadosRef = useRef(carregarDadosServidor);
+  carregarDadosRef.current = carregarDadosServidor;
 
   useEffect(() => {
     registerServiceWorker();
 
-    const token = localStorage.getItem('delivery_auth_token');
-    const userSalvo = localStorage.getItem('delivery_auth_user');
-
-    if (token || usuarioLogado || userSalvo) {
-      carregarDadosServidor();
+    if (localStorage.getItem('delivery_auth_token')) {
+      carregarDadosRef.current();
     } else {
       setCarregando(false);
     }
 
     const handleSyncComplete = () => {
       if (localStorage.getItem('delivery_auth_token')) {
-        carregarDadosServidor();
+        carregarDadosRef.current();
       }
     };
-    const handleSwNavigate = (event: MessageEvent) => {
-      if (event.data?.type === 'NAVIGATE_TO_PEDIDO') {
-        pedidoRefreshPendingRef.current = event.data.pedidoId || null;
-        navigateTab('entregador');
-      }
+    const handleAuthUnauthorized = () => {
+      encerrarSessaoLocal();
     };
-
     window.addEventListener('sync-completed', handleSyncComplete);
-    if ('serviceWorker' in navigator) {
-      navigator.serviceWorker.addEventListener('message', handleSwNavigate);
-    }
+    window.addEventListener('auth-unauthorized', handleAuthUnauthorized);
 
     // Atualização automática em tempo real no Hub Desktop (a cada 20s quando visível e online)
     const pollInterval = window.setInterval(() => {
@@ -448,18 +533,16 @@ export default function App() {
         navigator.onLine &&
         localStorage.getItem('delivery_auth_token')
       ) {
-        carregarDadosServidor();
+        carregarDadosRef.current();
       }
     }, 20000);
 
     return () => {
       window.removeEventListener('sync-completed', handleSyncComplete);
-      if ('serviceWorker' in navigator) {
-        navigator.serviceWorker.removeEventListener('message', handleSwNavigate);
-      }
+      window.removeEventListener('auth-unauthorized', handleAuthUnauthorized);
       window.clearInterval(pollInterval);
     };
-  }, [empresaAtual?.id, usuarioLogado?.id]);
+  }, []);
 
   // Handler de Login Sucesso
   const handleLoginSucesso = async (usuario: Usuario, empresa?: Empresa | null, token?: string) => {
@@ -469,8 +552,10 @@ export default function App() {
       localStorage.setItem('delivery_auth_token', token);
     }
 
+    let empresaParaCarga: Empresa | null = null;
     if (usuario.perfil === 'SUPER_ADMIN') {
       if (empresa) {
+        empresaParaCarga = empresa;
         setEmpresaAtual(empresa);
         setEmpresaNome(empresa.nomeFantasia);
         setModoSuperAdminHub(false);
@@ -478,12 +563,14 @@ export default function App() {
         localStorage.setItem('delivery_empresa_nome', empresa.nomeFantasia);
         navigateTab(getFirstAllowedTab(usuario, empresa, true));
       } else {
+        empresaParaCarga = null;
         setEmpresaAtual(null);
         setModoSuperAdminHub(true);
         localStorage.removeItem('delivery_auth_empresa');
       }
     } else {
-      const emp = empresa || empresas.find((e) => e.id === usuario.empresaId) || empresas[0];
+      const emp = empresa || empresas.find((e) => e.id === usuario.empresaId) || empresas[0] || null;
+      empresaParaCarga = emp;
       setEmpresaAtual(emp);
       setEmpresaNome(emp?.nomeFantasia || 'Disk Entrega & Conveniência');
       setModoSuperAdminHub(false);
@@ -494,8 +581,13 @@ export default function App() {
       navigateTab(getFirstAllowedTab(usuario, emp || null, false));
     }
 
+    setSessaoConfirmada(false);
     // Carrega imediatamente os dados do servidor com a nova sessão autenticada
-    await carregarDadosServidor();
+    await carregarDadosServidor({
+      tokenOverride: token,
+      usuarioOverride: usuario,
+      empresaOverride: empresaParaCarga,
+    });
   };
 
   // Garante que o usuário logado só fique em abas autorizadas para seu perfil (RBAC)
@@ -519,6 +611,7 @@ export default function App() {
     localStorage.setItem('delivery_auth_empresa', JSON.stringify(empresa));
     localStorage.setItem('delivery_empresa_nome', empresa.nomeFantasia);
     navigateTab(getFirstAllowedTab(usuarioLogado, empresa, true));
+    void carregarDadosServidor({ empresaOverride: empresa });
   };
 
   // Super Admin volta para o painel de empresas
@@ -543,15 +636,11 @@ export default function App() {
       }
     } catch {}
 
-    setUsuarioLogado(null);
-    setEmpresaAtual(null);
-    setModoSuperAdminHub(false);
+    authFetch('/api/auth/logout', { method: 'POST' }).catch(() => {});
+    encerrarSessaoLocal();
     setQuotasEmpresa(null);
     setTrialsAtivosEmpresa([]);
     setBannerAlertaDispensado(false);
-    localStorage.removeItem('delivery_auth_user');
-    localStorage.removeItem('delivery_auth_empresa');
-    localStorage.removeItem('delivery_auth_token');
     limparCacheOffline().catch(() => {});
     if (typeof window !== 'undefined' && 'caches' in window) {
       caches.keys().then((keys) => keys.forEach((k) => caches.delete(k))).catch(() => {});
@@ -754,6 +843,40 @@ export default function App() {
     await carregarDadosServidor();
   };
 
+  const handleImportarBairrosCidade = async (params?: {
+    cidade?: string;
+    estado?: string;
+    taxaEntrega?: number;
+    tempoMedioMin?: number;
+  }) => {
+    const res = await authFetch('/api/bairros/importar-cidade', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        cidade: params?.cidade || empresaAtual?.cidade,
+        estado: params?.estado || empresaAtual?.estado,
+        taxaEntrega:
+          params?.taxaEntrega ??
+          empresaAtual?.configuracoes?.cobrarTaxaEntregaPadrao ??
+          5,
+        tempoMedioMin: params?.tempoMedioMin ?? 25,
+      }),
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) {
+      throw new Error(data.error || 'Erro ao importar bairros da cidade');
+    }
+    await carregarDadosServidor();
+    return data as {
+      sucesso: boolean;
+      cidade: string;
+      estado: string;
+      encontrados: number;
+      importados: number;
+      ignorados: number;
+    };
+  };
+
   const handleSalvarUsuario = async (usuario: Partial<Usuario> & { id?: string }) => {
     const isEdicao = Boolean(usuario.id && usuarios.some((u) => u.id === usuario.id));
     const url = isEdicao ? `/api/usuarios/${usuario.id}` : '/api/usuarios';
@@ -900,39 +1023,67 @@ export default function App() {
     }
   };
 
-  const rastreioTokenPublico =
-    typeof window !== 'undefined' && window.location.pathname.startsWith('/rastreio/')
-      ? window.location.pathname.replace(/^\/rastreio\//, '').split('/')[0].trim()
-      : '';
-
-  if (rastreioTokenPublico) {
+  // Rotas públicas (Catálogo Web da loja e Rastreio de entrega)
+  if (publicRoute?.tipo === 'loja') {
     return (
       <Suspense fallback={<ModuleLoadingFallback />}>
-        <RastreioPublicoView token={rastreioTokenPublico} />
+        <CatalogoPublicoLoja
+          slug={publicRoute.slug}
+          onAbrirRastreio={(token) => {
+            if (typeof window !== 'undefined') {
+              window.history.pushState({}, '', `/rastreio/${encodeURIComponent(token)}`);
+            }
+            setPublicRoute({ tipo: 'rastreio', token });
+          }}
+        />
+      </Suspense>
+    );
+  }
+  if (publicRoute?.tipo === 'rastreio') {
+    return (
+      <Suspense fallback={<ModuleLoadingFallback />}>
+        <RastreioPublicoPedido token={publicRoute.token} />
       </Suspense>
     );
   }
 
   // Se o usuário não está autenticado, renderiza a tela de login
   if (!usuarioLogado) {
-    return <LoginScreen onLoginSucesso={handleLoginSucesso} />;
+    return (
+      <>
+        <PwaInstallBanner />
+        <LoginScreen onLoginSucesso={handleLoginSucesso} />
+      </>
+    );
+  }
+
+  if (!sessaoConfirmada) {
+    return (
+      <div className="min-h-screen bg-slate-950 flex flex-col items-center justify-center gap-3 text-slate-300">
+        <div className="w-8 h-8 border-3 border-blue-500 border-t-transparent rounded-full animate-spin" />
+        <p className="text-xs font-semibold">Confirmando sessão...</p>
+      </div>
+    );
   }
 
   // Se o usuário é Super Admin e está no modo Painel Geral de Empresas
   if (usuarioLogado.perfil === 'SUPER_ADMIN' && modoSuperAdminHub) {
     return (
-      <Suspense fallback={<ModuleLoadingFallback />}>
-        <SuperAdminHub
-          usuarioSuperAdmin={usuarioLogado}
-          empresas={empresas}
-          carregando={carregando}
-          onSelecionarEmpresa={handleSelecionarEmpresaSuperAdmin}
-          onSalvarEmpresa={handleSalvarEmpresa}
-          onExcluirEmpresa={handleExcluirEmpresa}
-          onLogout={handleLogout}
-          onRecarregar={carregarDadosServidor}
-        />
-      </Suspense>
+      <>
+        <PwaInstallBanner />
+        <Suspense fallback={<ModuleLoadingFallback />}>
+          <SuperAdminHub
+            usuarioSuperAdmin={usuarioLogado}
+            empresas={empresas}
+            carregando={carregando}
+            onSelecionarEmpresa={handleSelecionarEmpresaSuperAdmin}
+            onSalvarEmpresa={handleSalvarEmpresa}
+            onExcluirEmpresa={handleExcluirEmpresa}
+            onLogout={handleLogout}
+            onRecarregar={() => carregarDadosServidor()}
+          />
+        </Suspense>
+      </>
     );
   }
 
@@ -985,7 +1136,8 @@ export default function App() {
       trialsAtivos={trialsAtivosEmpresa}
       refreshTenantContext={() => carregarDadosServidor(false)}
     >
-      <div className="min-h-screen bg-slate-100 dark:bg-slate-950 text-slate-900 dark:text-slate-100 flex flex-col lg:flex-row font-sans selection:bg-blue-600 selection:text-white">
+      <div className="min-h-dvh min-h-screen bg-slate-100 dark:bg-slate-950 text-slate-900 dark:text-slate-100 flex flex-col lg:flex-row font-sans selection:bg-blue-600 selection:text-white">
+        <PwaInstallBanner />
         {/* Sidebar Navigation */}
         <Sidebar
           activeTab={activeTab}
@@ -1016,7 +1168,6 @@ export default function App() {
             empresaNome={empresaNome}
             operadorNome={usuarioLogado.nome}
             turnosNaRua={turnos.filter((turno) => turno.status === 'EM_ANDAMENTO').length}
-            onVoltarPainel={isSuperAdminAtivo ? handleVoltarSuperAdmin : undefined}
             setMobileSidebarOpen={setMobileSidebarOpen}
             pedidosPendentesCount={pendentesCount}
             pedidosEmRotaCount={emRotaCount}
@@ -1060,7 +1211,7 @@ export default function App() {
                   navigateTab(getFirstAllowedTab(usuarioLogado, empresaAtual, isSuperAdminAtivo))
                 }
                 onAbrirMeuPlano={podeGerenciarPlano ? () => navigateTab('plano') : undefined}
-                onIniciarTrial={handleIniciarTrialRapido}
+                onIniciarTrial={podeIniciarTrialLocked ? handleIniciarTrialRapido : undefined}
                 podeIniciarTrial={podeIniciarTrialLocked}
                 jaUsouTrial={jaUsouTrialLocked}
                 iniciandoTrial={iniciandoTrialModulo}
@@ -1076,6 +1227,8 @@ export default function App() {
                     activeTab={activeTab}
                     setActiveTab={navigateTab}
                     isSuperAdmin={isSuperAdminAtivo}
+                    empresaAtual={empresaAtual}
+                    onAtualizarEmpresa={handleSalvarEmpresa}
                     pedidosPendentesCount={pendentesCount}
                     pedidosEmRotaCount={emRotaCount}
                     pedidosEntreguesCount={entreguesCount}
@@ -1108,6 +1261,18 @@ export default function App() {
                   />
                 )}
 
+                {activeTab === 'pedidos' && (
+                  <GestaoPedidos
+                    pedidos={pedidos}
+                    produtos={produtos}
+                    bairros={bairros}
+                    entregadores={entregadores}
+                    clientes={clientes}
+                    onPedidoAtualizado={carregarDadosServidor}
+                    onVisualizarComanda={(p) => setPedidoComandaModal(p)}
+                  />
+                )}
+
                 {activeTab === 'despacho' && (
                   <DespachoKanban
                     pedidos={pedidos}
@@ -1117,6 +1282,8 @@ export default function App() {
                     activeTab={activeTab}
                     setActiveTab={navigateTab}
                     isSuperAdmin={isSuperAdminAtivo}
+                    empresaAtual={empresaAtual}
+                    onAtualizarEmpresa={handleSalvarEmpresa}
                     pedidosPendentesCount={pendentesCount}
                     pedidosEmRotaCount={emRotaCount}
                     pedidosEntreguesCount={entreguesCount}
@@ -1139,12 +1306,25 @@ export default function App() {
                     activeTab={activeTab}
                     setActiveTab={navigateTab}
                     isSuperAdmin={isSuperAdminAtivo}
+                    empresaAtual={empresaAtual}
+                    onAtualizarEmpresa={handleSalvarEmpresa}
                     pedidosPendentesCount={pendentesCount}
                     pedidosEmRotaCount={emRotaCount}
                     pedidosEntreguesCount={entreguesCount}
                     onAcertoConcluido={() => carregarDadosServidor()}
                     onTurnoIniciado={() => carregarDadosServidor()}
                     onTurnoFechado={() => carregarDadosServidor()}
+                  />
+                )}
+
+                {activeTab === 'contas_pagar' && <ContasPagarModulo />}
+
+                {activeTab === 'contas_receber' && (
+                  <ContasReceberModulo
+                    pedidos={pedidos}
+                    usuarioLogado={usuarioLogado}
+                    empresa={empresaAtual}
+                    onClienteAtualizado={() => carregarDadosServidor()}
                   />
                 )}
 
@@ -1168,6 +1348,8 @@ export default function App() {
                     activeTab={activeTab}
                     setActiveTab={navigateTab}
                     isSuperAdmin={isSuperAdminAtivo}
+                    empresaAtual={empresaAtual}
+                    onAtualizarEmpresa={handleSalvarEmpresa}
                     pedidosPendentesCount={pendentesCount}
                     pedidosEmRotaCount={emRotaCount}
                     pedidosEntreguesCount={entreguesCount}
@@ -1175,7 +1357,7 @@ export default function App() {
                   />
                 )}
 
-                {activeTab === 'gerencia' && (
+                {(activeTab === 'gerencia' || activeTab === 'ger_produtividade' || activeTab === 'ger_dre') && (
                   <DashboardGerente
                     pedidos={pedidos}
                     produtos={produtos}
@@ -1186,25 +1368,55 @@ export default function App() {
                     activeTab={activeTab}
                     setActiveTab={navigateTab}
                     isSuperAdmin={isSuperAdminAtivo}
+                    empresaAtual={empresaAtual}
+                    onAtualizarEmpresa={handleSalvarEmpresa}
                     pedidosPendentesCount={pendentesCount}
                     pedidosEmRotaCount={emRotaCount}
                     pedidosEntreguesCount={entreguesCount}
                     onPedidoAtualizado={carregarDadosServidor}
-                    onVisualizarComanda={(p) => setPedidoComandaModal(p)}
-                    onNovoPedidoClick={() => navigateTab('pdv')}
+                    secao={
+                      activeTab === 'ger_produtividade'
+                        ? 'entregadores'
+                        : activeTab === 'ger_dre'
+                        ? 'financeiro'
+                        : 'dashboard'
+                    }
                   />
                 )}
 
-                {activeTab === 'jornadas' && (
-                  <AbaHistoricoJornadas
-                    turnos={turnos}
-                    onAbrirTurno={() => setModalAberturaTurnoApp(true)}
-                    onIrParaAcerto={() => navigateTab('acerto')}
-                  />
-                )}
+                {activeTab === 'analise_vendas' && <AnaliseVendas produtos={produtos} />}
 
-                {(activeTab === 'cadastros' || activeTab === 'usuarios') && (
+                {(activeTab === 'cad_produtos' ||
+                  activeTab === 'cad_tabelas' ||
+                  activeTab === 'cad_clientes' ||
+                  activeTab === 'cad_colaboradores' ||
+                  activeTab === 'cad_usuarios' ||
+                  activeTab === 'cad_cargos' ||
+                  activeTab === 'cad_veiculos' ||
+                  activeTab === 'cad_bairros') && (
                   <CadastrosHub
+                    secao={
+                      activeTab === 'cad_tabelas'
+                        ? 'TABELAS'
+                        : activeTab === 'cad_clientes'
+                        ? 'CLIENTES'
+                        : activeTab === 'cad_colaboradores' || activeTab === 'cad_usuarios' || activeTab === 'cad_cargos'
+                        ? 'EQUIPE'
+                        : activeTab === 'cad_veiculos'
+                        ? 'VEICULOS'
+                        : activeTab === 'cad_bairros'
+                        ? 'BAIRROS'
+                        : 'PRODUTOS'
+                    }
+                    subSecao={
+                      activeTab === 'cad_usuarios'
+                        ? 'USUARIOS'
+                        : activeTab === 'cad_cargos'
+                        ? 'CARGOS'
+                        : activeTab === 'cad_colaboradores'
+                        ? 'COLABORADORES'
+                        : undefined
+                    }
                     produtos={produtos}
                     clientes={clientes}
                     entregadores={entregadores}
@@ -1217,6 +1429,8 @@ export default function App() {
                     activeTab={activeTab}
                     setActiveTab={navigateTab}
                     isSuperAdmin={isSuperAdminAtivo}
+                    empresaAtual={empresaAtual}
+                    onAtualizarEmpresa={handleSalvarEmpresa}
                     pedidosPendentesCount={pendentesCount}
                     pedidosEmRotaCount={emRotaCount}
                     pedidosEntreguesCount={entreguesCount}
@@ -1228,6 +1442,7 @@ export default function App() {
                     onExcluirEntregador={handleExcluirEntregador}
                     onSalvarBairro={handleSalvarBairro}
                     onExcluirBairro={handleExcluirBairro}
+                    onImportarBairrosCidade={handleImportarBairrosCidade}
                     onSalvarVeiculo={handleSalvarVeiculo}
                     onExcluirVeiculo={handleExcluirVeiculo}
                     onSalvarColaborador={handleSalvarColaborador}
@@ -1240,12 +1455,26 @@ export default function App() {
                   />
                 )}
 
+                {activeTab === 'config_regras' && (
+                  <RegrasNegocioCadastro
+                    produtos={produtos}
+                    podeEditar={Boolean(
+                      isSuperAdminAtivo ||
+                        usuarioLogado?.perfil === 'ADMIN' ||
+                        usuarioLogado?.perfil === 'SUPER_ADMIN' ||
+                        usuarioLogado?.permissoes?.configurarRegrasNegocio
+                    )}
+                  />
+                )}
+
                 {activeTab === 'plano' && (
                   <MeuPlanoModulo
                     usuarioLogado={usuarioLogado}
                     activeTab={activeTab}
                     setActiveTab={navigateTab}
                     isSuperAdmin={isSuperAdminAtivo}
+                    empresaAtual={empresaAtual}
+                    onAtualizarEmpresa={handleSalvarEmpresa}
                     pedidosPendentesCount={pendentesCount}
                     pedidosEmRotaCount={emRotaCount}
                     pedidosEntreguesCount={entreguesCount}
@@ -1259,6 +1488,8 @@ export default function App() {
                     activeTab={activeTab}
                     setActiveTab={navigateTab}
                     isSuperAdmin={isSuperAdminAtivo}
+                    empresaAtual={empresaAtual}
+                    onAtualizarEmpresa={handleSalvarEmpresa}
                     pedidosPendentesCount={pendentesCount}
                     pedidosEmRotaCount={emRotaCount}
                     pedidosEntreguesCount={entreguesCount}
