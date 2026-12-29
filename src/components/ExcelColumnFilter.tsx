@@ -11,6 +11,7 @@ import {
   X,
 } from 'lucide-react';
 import { ExcelColumnType, ExcelGridResult } from '../lib/excelGrid';
+import { useIsTabActive } from '../contexts/ActiveTabContext';
 
 interface ExcelThProps {
   label: string;
@@ -41,6 +42,7 @@ export function ExcelTh({
   align = 'left',
   className = '',
 }: ExcelThProps) {
+  const isTabActive = useIsTabActive();
   const [aberto, setAberto] = useState(false);
   const [buscaValor, setBuscaValor] = useState('');
   const [selecionados, setSelecionados] = useState<string[]>([]);
@@ -72,7 +74,7 @@ export function ExcelTh({
   }, []);
 
   useEffect(() => {
-    if (!aberto) return;
+    if (!aberto || !isTabActive) return;
     const ativos = grid.filters[colKey];
     setSelecionados(ativos ? [...ativos] : distintos.map((d) => d.value));
     setBuscaValor('');
@@ -82,9 +84,13 @@ export function ExcelTh({
     }, 0);
     return () => window.clearTimeout(timer);
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [aberto, colKey]);
+  }, [aberto, isTabActive, colKey]);
 
   useEffect(() => {
+    if (!isTabActive) {
+      setAberto(false);
+      return;
+    }
     if (!aberto) return;
     const handleClickFora = (e: MouseEvent) => {
       const target = e.target as Node;
@@ -115,7 +121,7 @@ export function ExcelTh({
       window.removeEventListener('scroll', handleReposition, true);
       window.removeEventListener('resize', handleReposition);
     };
-  }, [aberto, updatePosition]);
+  }, [aberto, isTabActive, updatePosition]);
 
   const visiveis = useMemo(() => {
     const q = buscaValor.trim().toLowerCase();
@@ -194,6 +200,7 @@ export function ExcelTh({
       </div>
 
       {aberto &&
+        isTabActive &&
         typeof document !== 'undefined' &&
         createPortal(
           <div

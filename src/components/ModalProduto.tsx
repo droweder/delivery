@@ -31,6 +31,7 @@ import {
   unidadesCompativeis,
 } from '../lib/producao';
 import { useFeedback } from './FeedbackSystem';
+import { useIsTabActive } from '../contexts/ActiveTabContext';
 
 export type AbaModalProduto = 'dados' | 'precos' | 'catalogo' | 'composicao';
 
@@ -74,6 +75,7 @@ export const ModalProduto: React.FC<ModalProdutoProps> = ({
   onSave,
 }) => {
   const { toast } = useFeedback();
+  const isTabActive = useIsTabActive();
 
   const [aba, setAba] = useState<AbaModalProduto>(initialTab);
   const [form, setForm] = useState<Partial<Produto>>({});
@@ -155,7 +157,7 @@ export const ModalProduto: React.FC<ModalProdutoProps> = ({
 
   // Close on Escape
   useEffect(() => {
-    if (!produto) return;
+    if (!produto || !isTabActive) return;
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key === 'Escape' && !salvando) {
         onClose();
@@ -163,7 +165,7 @@ export const ModalProduto: React.FC<ModalProdutoProps> = ({
     };
     document.addEventListener('keydown', onKeyDown);
     return () => document.removeEventListener('keydown', onKeyDown);
-  }, [produto, salvando, onClose]);
+  }, [produto, salvando, onClose, isTabActive]);
 
   const resumoCombo = useMemo(() => {
     const lista = form.itensCombo || [];

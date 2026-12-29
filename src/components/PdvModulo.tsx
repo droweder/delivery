@@ -2,6 +2,7 @@ import React, { useState, useRef, useEffect, useMemo } from 'react';
 import { LocationPickerMap } from './LocationPickerMap';
 import { CaixaBalcaoModulo } from './CaixaBalcaoModulo';
 import { useModules } from '../contexts/TenantContext';
+import { useIsTabActive } from '../contexts/ActiveTabContext';
 import {
   BairroTaxa,
   CategoriaProduto,
@@ -200,6 +201,7 @@ export const PdvModulo: React.FC<Props> = ({
   onAbrirTurnoModal,
 }) => {
   const { hasModule, empresa, quotas } = useModules();
+  const isTabActive = useIsTabActive();
   const temDelivery = hasModule('delivery_rotas');
   const temVasilhames = hasModule('vasilhames');
   const temFrota = hasModule('frota_jornadas');
@@ -2080,6 +2082,7 @@ export const PdvModulo: React.FC<Props> = ({
   finalizarRef.current = handleFinalizarPedido;
 
   useEffect(() => {
+    if (!isTabActive) return;
     const aoTeclar = (evento: KeyboardEvent) => {
       if (modalProdutosAberto) return;
       if (document.querySelector('.fixed.inset-0')) return;
@@ -2133,7 +2136,7 @@ export const PdvModulo: React.FC<Props> = ({
     };
     window.addEventListener('keydown', aoTeclar);
     return () => window.removeEventListener('keydown', aoTeclar);
-  }, [clienteSelecionado, carrinho.length, salvando, imprimirAoGravar, modalProdutosAberto]);
+  }, [clienteSelecionado, carrinho.length, salvando, imprimirAoGravar, modalProdutosAberto, isTabActive]);
 
   const tabsCategorias = useMemo<TabItem<CategoriaProduto | 'TODOS' | 'MAIS_UTILIZADOS'>[]>(() => {
     const catalogoCategorias: Record<CategoriaProduto, { label: string; icon: React.ComponentType<any> }> = {

@@ -9,6 +9,7 @@ import {
   useExcelGrid,
 } from '../lib/excelGrid';
 import { ExcelFilterBadgeBar, ExcelTh } from './ExcelColumnFilter';
+import { useIsTabActive } from '../contexts/ActiveTabContext';
 
 export const TABLE_THEAD_CLASS =
   'sticky top-0 z-10 bg-slate-100/95 dark:bg-slate-800/95 backdrop-blur-sm border-b border-slate-200 dark:border-slate-700/80 text-slate-600 dark:text-slate-300';
@@ -43,6 +44,7 @@ export function RowActionMenu({
   };
   items?: RowActionItem[];
 }) {
+  const isTabActive = useIsTabActive();
   const [open, setOpen] = useState(false);
   const btnRef = useRef<HTMLButtonElement | null>(null);
   const menuRef = useRef<HTMLDivElement | null>(null);
@@ -60,6 +62,10 @@ export function RowActionMenu({
   }, [items.length]);
 
   useEffect(() => {
+    if (!isTabActive) {
+      setOpen(false);
+      return;
+    }
     if (!open) return;
     updatePos();
     const onDown = (e: MouseEvent) => {
@@ -87,7 +93,7 @@ export function RowActionMenu({
       window.removeEventListener('scroll', onScroll, true);
       window.removeEventListener('resize', onScroll);
     };
-  }, [open, updatePos]);
+  }, [open, isTabActive, updatePos]);
 
   const variantCls = (v?: RowActionItem['variant']) => {
     switch (v) {
@@ -139,6 +145,7 @@ export function RowActionMenu({
         </button>
       )}
       {open &&
+        isTabActive &&
         items.length > 0 &&
         typeof document !== 'undefined' &&
         createPortal(

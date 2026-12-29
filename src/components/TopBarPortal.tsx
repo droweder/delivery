@@ -1,8 +1,18 @@
 import React, { useEffect, useState } from 'react';
 import { createPortal } from 'react-dom';
+import { useIsTabActive } from '../contexts/ActiveTabContext.tsx';
 
 interface TopBarActionsProps {
   children: React.ReactNode;
+}
+
+/**
+ * Determina se o portal da TopBar deve ser renderizado no DOM.
+ * Exige montagem no cliente e que a guia esteja ativa para evitar
+ * sobreposicao de botoes/abas entre telas montadas simultaneamente.
+ */
+export function shouldRenderTopBarPortal(mounted: boolean, isTabActive: boolean): boolean {
+  return mounted && isTabActive;
 }
 
 /**
@@ -11,13 +21,14 @@ interface TopBarActionsProps {
  */
 export const TopBarActions: React.FC<TopBarActionsProps> = ({ children }) => {
   const [mounted, setMounted] = useState(false);
+  const isTabActive = useIsTabActive();
 
   useEffect(() => {
     setMounted(true);
     return () => setMounted(false);
   }, []);
 
-  if (!mounted) return null;
+  if (!shouldRenderTopBarPortal(mounted, isTabActive)) return null;
 
   const target = document.getElementById('topbar-actions-slot');
   if (!target) return <div className="acoes-da-tela">{children}</div>;
@@ -31,13 +42,14 @@ export const TopBarActions: React.FC<TopBarActionsProps> = ({ children }) => {
  */
 export const TopBarTabs: React.FC<TopBarActionsProps> = ({ children }) => {
   const [mounted, setMounted] = useState(false);
+  const isTabActive = useIsTabActive();
 
   useEffect(() => {
     setMounted(true);
     return () => setMounted(false);
   }, []);
 
-  if (!mounted) return null;
+  if (!shouldRenderTopBarPortal(mounted, isTabActive)) return null;
 
   const target = document.getElementById('topbar-tabs-slot');
   if (!target) return null;

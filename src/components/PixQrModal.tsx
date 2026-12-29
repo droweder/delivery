@@ -5,6 +5,7 @@ import { Pedido } from '../types';
 import { formatarMoeda } from '../lib/thermalPrinter';
 import { abrirWhatsApp, gerarMensagemCobrancaPix } from '../utils/whatsapp';
 import { useFeedback } from './FeedbackSystem';
+import { useIsTabActive } from '../contexts/ActiveTabContext';
 
 interface PixQrModalProps {
   pedido: Pedido | null;
@@ -20,6 +21,7 @@ export const PixQrModal: React.FC<PixQrModalProps> = ({
   onPedidoAtualizado,
 }) => {
   const { toast } = useFeedback();
+  const isTabActive = useIsTabActive();
   const [qrSvgUrl, setQrSvgUrl] = useState<string>('');
   const [copiado, setCopiado] = useState(false);
   const [carregando, setCarregando] = useState(false);
@@ -51,13 +53,13 @@ export const PixQrModal: React.FC<PixQrModalProps> = ({
   }, [pedidoLocal?.pixCopiaCola]);
 
   useEffect(() => {
-    if (!pedido) return;
+    if (!pedido || !isTabActive) return;
     const onKey = (e: KeyboardEvent) => {
       if (e.key === 'Escape') onClose();
     };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
-  }, [pedido, onClose]);
+  }, [pedido, onClose, isTabActive]);
 
   if (!pedidoLocal) return null;
 
