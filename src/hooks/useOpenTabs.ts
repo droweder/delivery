@@ -49,9 +49,10 @@ function getLocalStorage(): Storage | null {
 
 function syncBrowserHistory(displayTab: MainTab, replaceHistory = false): void {
   if (typeof window === 'undefined') return;
-  if (window.location.pathname.startsWith('/rastreio/')) return;
+  const { pathname } = window.location;
+  if (pathname.startsWith('/rastreio/') || pathname.startsWith('/loja/')) return;
   const targetPath = `/${displayTab}`;
-  if (window.location.pathname === targetPath) return;
+  if (pathname === targetPath) return;
 
   if (replaceHistory) {
     window.history.replaceState({ tab: displayTab }, '', targetPath);
@@ -171,7 +172,11 @@ export function useOpenTabs({
       fallbackTab,
       preferredUrlTab
     );
-    applyState(nextState, { persist: canPersist, syncHistory: false });
+    applyState(nextState, {
+      persist: canPersist,
+      syncHistory: canPersist,
+      replaceHistory: canPersist,
+    });
   }, [scopeKey, canPersist, storageKey, isStrictAllowed, fallbackTab, initialUrlTab, applyState]);
 
   // Se permissoes RBAC do usuario ativo mudarem, remove guias sem acesso

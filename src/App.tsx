@@ -214,7 +214,19 @@ export default function App() {
     const handleSwMessage = (event: MessageEvent) => {
       if (event.data?.type === 'NAVIGATE_TO_PEDIDO') {
         const opened = openOrFocusTab('entregador');
-        if (opened && event.data?.pedidoId && typeof window !== 'undefined') {
+        const podeAcessarEntregador = Boolean(
+          usuarioLogado &&
+            MODULE_TABS_BY_ID.entregador.canUserAccess(
+              usuarioLogado,
+              usuarioLogado.perfil === 'SUPER_ADMIN'
+            )
+        );
+        if (
+          opened &&
+          podeAcessarEntregador &&
+          event.data?.pedidoId &&
+          typeof window !== 'undefined'
+        ) {
           window.history.replaceState(
             { tab: 'entregador' },
             '',
@@ -225,7 +237,7 @@ export default function App() {
     };
     navigator.serviceWorker.addEventListener('message', handleSwMessage);
     return () => navigator.serviceWorker.removeEventListener('message', handleSwMessage);
-  }, [openOrFocusTab]);
+  }, [openOrFocusTab, usuarioLogado]);
 
   const [bairros, setBairros] = useState<BairroTaxa[]>([]);
   const [produtos, setProdutos] = useState<Produto[]>([]);
@@ -292,6 +304,15 @@ export default function App() {
     return fetch(input, { ...init, headers });
   };
 
+  const resetBrowserUrlToRoot = () => {
+    if (typeof window === 'undefined') return;
+    const { pathname } = window.location;
+    if (pathname.startsWith('/rastreio/') || pathname.startsWith('/loja/')) return;
+    if (pathname !== '/' || window.location.search) {
+      window.history.replaceState({}, '', '/');
+    }
+  };
+
   const encerrarSessaoLocal = () => {
     localStorage.removeItem('delivery_auth_token');
     localStorage.removeItem('delivery_auth_user');
@@ -302,6 +323,7 @@ export default function App() {
     setModoSuperAdminHub(false);
     setSessaoConfirmada(false);
     setCarregando(false);
+    resetBrowserUrlToRoot();
   };
 
   // Carrega todos os dados do backend
@@ -615,6 +637,7 @@ export default function App() {
     setModoSuperAdminHub(true);
     setEmpresaAtual(null);
     localStorage.removeItem('delivery_auth_empresa');
+    resetBrowserUrlToRoot();
   };
 
   // Logout seguro (protege fila offline pendente contra descarte acidental)
@@ -1339,8 +1362,6 @@ export default function App() {
       tabKey === 'cad_tabelas' ||
       tabKey === 'cad_clientes' ||
       tabKey === 'cad_colaboradores' ||
-      tabKey === 'cad_usuarios' ||
-      tabKey === 'cad_cargos' ||
       tabKey === 'cad_veiculos' ||
       tabKey === 'cad_bairros'
     ) {
@@ -1351,7 +1372,7 @@ export default function App() {
               ? 'TABELAS'
               : tabKey === 'cad_clientes'
               ? 'CLIENTES'
-              : tabKey === 'cad_colaboradores' || tabKey === 'cad_usuarios' || tabKey === 'cad_cargos'
+              : tabKey === 'cad_colaboradores'
               ? 'EQUIPE'
               : tabKey === 'cad_veiculos'
               ? 'VEICULOS'
@@ -1359,15 +1380,7 @@ export default function App() {
               ? 'BAIRROS'
               : 'PRODUTOS'
           }
-          subSecao={
-            tabKey === 'cad_colaboradores'
-              ? equipeSubTab
-              : tabKey === 'cad_usuarios'
-              ? 'USUARIOS'
-              : tabKey === 'cad_cargos'
-              ? 'CARGOS'
-              : undefined
-          }
+          subSecao={tabKey === 'cad_colaboradores' ? equipeSubTab : undefined}
           produtos={produtos}
           clientes={clientes}
           entregadores={entregadores}
