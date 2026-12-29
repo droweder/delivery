@@ -26,7 +26,7 @@ import { useFeedback } from './FeedbackSystem';
 
 interface SidebarProps {
   activeTab: MainTab;
-  setActiveTab: (tab: MainTab) => void;
+  setActiveTab: (tab: MainTab, opts?: { preserveEquipeSubTab?: boolean }) => void;
   pedidosPendentesCount: number;
   pedidosEmRotaCount: number;
   pedidosEntreguesCount: number;
@@ -35,6 +35,7 @@ interface SidebarProps {
   empresaNome?: string;
   isSuperAdmin?: boolean;
   onVoltarSuperAdmin?: () => void;
+  onBeforeOperatorSwitch?: (nextUsuarioId?: string, nextEmpresaId?: string | null) => void;
   onLogout?: () => void;
   onRefreshAll: () => void;
   offlineMode: boolean;
@@ -109,6 +110,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
   empresaNome = 'Disk Entrega & Conveniência',
   isSuperAdmin = false,
   onVoltarSuperAdmin,
+  onBeforeOperatorSwitch,
   onLogout,
   onRefreshAll,
   offlineMode,
@@ -140,6 +142,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
   const [flyoutTop, setFlyoutTop] = useState<number>(8);
   const [hoverExpanded, setHoverExpanded] = useState(false);
   const collapseTimerRef = useRef<number | null>(null);
+  const wrapperRef = useRef<HTMLDivElement>(null);
   const flyoutRef = useRef<HTMLDivElement>(null);
   const triggerRefs = useRef<Partial<Record<ModuleMenuGroup, HTMLButtonElement | null>>>({});
 
@@ -252,11 +255,13 @@ export const Sidebar: React.FC<SidebarProps> = ({
     const triggerEl = triggerRefs.current[flyoutGrupo];
     const flyoutEl = flyoutRef.current;
     if (!triggerEl || !flyoutEl) return;
-    const nextTop = computeClampedFlyoutTop({
+    const clampedViewportTop = computeClampedFlyoutTop({
       triggerTop: triggerEl.getBoundingClientRect().top,
       flyoutHeight: flyoutEl.getBoundingClientRect().height,
       viewportHeight: window.innerHeight,
     });
+    const wrapperTop = wrapperRef.current?.getBoundingClientRect().top ?? 0;
+    const nextTop = clampedViewportTop - wrapperTop;
     setFlyoutTop((prev) => (prev === nextTop ? prev : nextTop));
   }, [hoverExpanded, flyoutGrupo]);
 
@@ -270,7 +275,9 @@ export const Sidebar: React.FC<SidebarProps> = ({
   }, [hoverExpanded, flyoutGrupo, itensDoFlyout.length, updateFlyoutPosition]);
 
   const handleSelectTab = (tab: MainTab, fromDesktop = false) => {
-    setActiveTab(tab);
+    const shouldPreserveEquipe =
+      tab === 'cad_colaboradores' && openTabsNormalizedSet.has('cad_colaboradores');
+    setActiveTab(tab, shouldPreserveEquipe ? { preserveEquipeSubTab: true } : undefined);
     setMobileOpen(false);
     if (fromDesktop) {
       recolherSidebarImediatamente();
@@ -309,6 +316,8 @@ export const Sidebar: React.FC<SidebarProps> = ({
 
       if (data.token) localStorage.setItem('delivery_auth_token', data.token);
       if (data.usuario) localStorage.setItem('delivery_auth_user', JSON.stringify(data.usuario));
+
+      onBeforeOperatorSwitch?.(data.usuario?.id, data.usuario?.empresaId);
 
       setModalPinAberto(false);
       setPinOperador('');
@@ -734,7 +743,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
         style={{ top: flyoutTop }}
         role="menu"
         aria-label={flyoutGrupoDef.title}
-        className="fixed left-[255px] z-50 w-64 max-h-[calc(100vh-20px)] overflow-y-auto glass-sidebar rounded-r-2xl border-l border-white/10 shadow-[16px_12px_40px_rgba(0,0,0,0.55)] p-2.5 space-y-1.5 text-slate-100 select-none [scrollbar-width:none] [-ms-overflow-style:none] [&::-webkit-scrollbar]:hidden"
+        className="absolute left-[calc(100%-1px)] z-50 w-64 max-h-[calc(100vh-20px)] overflow-y-auto glass-sidebar rounded-r-2xl border-l border-white/10 shadow-[16px_12px_40px_rgba(0,0,0,0.55)] p-2.5 space-y-1.5 text-slate-100 select-none [scrollbar-width:none] [-ms-overflow-style:none] [&::-webkit-scrollbar]:hidden"
       >
         <div className="flex items-center justify-between gap-2 px-1.5 pb-2 border-b border-white/10">
           <div className="flex items-center gap-2 min-w-0">
@@ -878,10 +887,11 @@ export const Sidebar: React.FC<SidebarProps> = ({
       {/* Desktop Sidebar (Reserva w-16 fixa no fluxo e expande em overlay no hover para evitar layout shift) */}
       <aside className="hidden lg:block sticky top-0 h-screen w-16 shrink-0 z-40">
         <div
+          ref={wrapperRef}
           onMouseEnter={handleMouseEnterSidebar}
           onMouseLeave={handleMouseLeaveSidebar}
           onMouseMove={onContainerMouseMove}
-          className={`h-full transition-[width] duration-200 ${
+          className={`h-full ${
             hoverExpanded
               ? 'absolute left-0 top-0 bottom-0 w-64 shadow-[12px_0_32px_rgba(0,0,0,0.45)]'
               : 'w-16'

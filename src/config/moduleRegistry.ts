@@ -474,26 +474,64 @@ export function getFirstAllowedTab(
   return 'pdv';
 }
 
+export const RESERVED_APP_SEGMENTS = new Set([
+  'api',
+  'rastreio',
+  'loja',
+  'login',
+  'assets',
+  'sw.js',
+  'manifest.json',
+  'favicon.ico',
+]);
+
+const TAB_URL_ALIASES: Record<string, MainTab> = {
+  usuarios: 'cad_usuarios',
+  cadastros: 'cad_produtos',
+  cad_regras: 'config_regras',
+  jornadas: 'acerto',
+  caixa_balcao: 'pdv',
+};
+
+function resolveTabFromSegmentOrQuery(value: string | null): MainTab | null {
+  if (!value) return null;
+  if (Object.prototype.hasOwnProperty.call(TAB_URL_ALIASES, value)) {
+    return TAB_URL_ALIASES[value];
+  }
+  if (Object.prototype.hasOwnProperty.call(MODULE_TABS_BY_ID, value)) {
+    return value as MainTab;
+  }
+  return null;
+}
+
+export function isPublicAppUrl(pathname?: string, search?: string): boolean {
+  const effectivePathname =
+    pathname ?? (typeof window !== 'undefined' ? window.location.pathname : '');
+  const effectiveSearch =
+    search ?? (typeof window !== 'undefined' ? window.location.search : '');
+
+  const params = new URLSearchParams(effectiveSearch);
+  if (params.get('loja') || params.get('rastreio')) return true;
+
+  const parts = effectivePathname.replace(/^\/+|\/+$/g, '').split('/').filter(Boolean);
+  if (parts[0] === 'loja' && parts[1]) return true;
+  if (parts[0] === 'rastreio' && parts[1]) return true;
+  if (parts.length === 1) {
+    const seg = parts[0];
+    const hasKnownTabQuery = Boolean(resolveTabFromSegmentOrQuery(params.get('tab')));
+    const hasKnownTabPath = Boolean(resolveTabFromSegmentOrQuery(seg));
+    if (!RESERVED_APP_SEGMENTS.has(seg.toLowerCase()) && !hasKnownTabPath && !hasKnownTabQuery) {
+      return true;
+    }
+  }
+  return false;
+}
+
 export function parseTabFromUrl(): MainTab | null {
   if (typeof window === 'undefined') return null;
   const params = new URLSearchParams(window.location.search);
-  const queryTab = params.get('tab');
-  if (queryTab === 'usuarios') return 'cad_usuarios';
-  if (queryTab === 'cadastros') return 'cad_produtos';
-  if (queryTab === 'cad_regras') return 'config_regras';
-  if (queryTab === 'jornadas') return 'acerto';
-  if (queryTab === 'caixa_balcao') return 'pdv';
-  if (queryTab && Object.prototype.hasOwnProperty.call(MODULE_TABS_BY_ID, queryTab)) {
-    return queryTab as MainTab;
-  }
+  const fromQuery = resolveTabFromSegmentOrQuery(params.get('tab'));
+  if (fromQuery) return fromQuery;
   const segment = window.location.pathname.replace(/^\/+|\/+$/g, '').split('/')[0];
-  if (segment === 'usuarios') return 'cad_usuarios';
-  if (segment === 'cadastros') return 'cad_produtos';
-  if (segment === 'cad_regras') return 'config_regras';
-  if (segment === 'jornadas') return 'acerto';
-  if (segment === 'caixa_balcao') return 'pdv';
-  if (segment && Object.prototype.hasOwnProperty.call(MODULE_TABS_BY_ID, segment)) {
-    return segment as MainTab;
-  }
-  return null;
+  return resolveTabFromSegmentOrQuery(segment || null);
 }

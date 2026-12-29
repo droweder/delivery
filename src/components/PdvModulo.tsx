@@ -2085,7 +2085,10 @@ export const PdvModulo: React.FC<Props> = ({
     if (!isTabActive) return;
     const aoTeclar = (evento: KeyboardEvent) => {
       if (modalProdutosAberto) return;
-      if (document.querySelector('.fixed.inset-0')) return;
+      const hasVisibleModal = Array.from(document.querySelectorAll('.fixed.inset-0')).some(
+        (el) => el.getClientRects().length > 0
+      );
+      if (hasVisibleModal) return;
 
       if (evento.key === 'Escape') return;
 

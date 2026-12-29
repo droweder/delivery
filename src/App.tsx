@@ -31,13 +31,19 @@ import { PwaInstallBanner } from './components/PwaInstallBanner';
 import { DIAS_TRIAL_PADRAO, empresaPossuiModulo, obterModuloCatalogo } from './config/modulesCatalog';
 import {
   MODULE_TABS_BY_ID,
+  RESERVED_APP_SEGMENTS,
   getFirstAllowedTab,
+  isPublicAppUrl,
   parseTabFromUrl,
 } from './config/moduleRegistry';
 import { TenantProvider } from './contexts/TenantContext';
 import { ActiveTabProvider } from './contexts/ActiveTabContext';
 import { useOpenTabs } from './hooks/useOpenTabs';
-import { resolveDisplayTab } from './lib/openTabsEngine';
+import {
+  buildOpenTabsStorageKey,
+  clearPersistedTabsState,
+  resolveDisplayTab,
+} from './lib/openTabsEngine';
 
 const PdvModulo = lazy(() => import('./components/PdvModulo').then((m) => ({ default: m.PdvModulo })));
 const OrdensProducaoModulo = lazy(() =>
@@ -91,17 +97,6 @@ const CatalogoPublicoLoja = lazy(() =>
 const RastreioPublicoPedido = lazy(() =>
   import('./components/RastreioPublicoPedido').then((m) => ({ default: m.RastreioPublicoPedido }))
 );
-
-const RESERVED_APP_SEGMENTS = new Set([
-  'api',
-  'rastreio',
-  'loja',
-  'login',
-  'assets',
-  'sw.js',
-  'manifest.json',
-  'favicon.ico',
-]);
 
 function parsePublicRoute(): { tipo: 'loja'; slug: string } | { tipo: 'rastreio'; token: string } | null {
   if (typeof window === 'undefined') return null;
@@ -195,6 +190,7 @@ export default function App() {
     isSuperAdmin: usuarioLogado?.perfil === 'SUPER_ADMIN',
     modoSuperAdminHub,
     initialUrlTab,
+    isPublicRoute: Boolean(publicRoute),
     onLimitReached: () =>
       toast.aviso('Limite de 6 guias abertas atingido. Feche uma guia antes de abrir outra.'),
   });
@@ -202,8 +198,11 @@ export default function App() {
   useEffect(() => {
     if (typeof window === 'undefined') return;
     const handlePopState = () => {
-      setPublicRoute(parsePublicRoute());
-      syncFromUrlTab(parseTabFromUrl());
+      const nextPublic = parsePublicRoute();
+      setPublicRoute(nextPublic);
+      if (!nextPublic) {
+        syncFromUrlTab(parseTabFromUrl());
+      }
     };
     window.addEventListener('popstate', handlePopState);
     return () => window.removeEventListener('popstate', handlePopState);
@@ -307,7 +306,9 @@ export default function App() {
   const resetBrowserUrlToRoot = () => {
     if (typeof window === 'undefined') return;
     const { pathname } = window.location;
-    if (pathname.startsWith('/rastreio/') || pathname.startsWith('/loja/')) return;
+    if (isPublicAppUrl() || pathname.startsWith('/rastreio/') || pathname.startsWith('/loja/')) {
+      return;
+    }
     if (pathname !== '/' || window.location.search) {
       window.history.replaceState({}, '', '/');
     }
@@ -542,19 +543,23 @@ export default function App() {
   useEffect(() => {
     registerServiceWorker();
 
-    if (localStorage.getItem('delivery_auth_token')) {
+    if (parsePublicRoute()) {
+      setCarregando(false);
+    } else if (localStorage.getItem('delivery_auth_token')) {
       carregarDadosRef.current();
     } else {
       setCarregando(false);
     }
 
     const handleSyncComplete = () => {
-      if (localStorage.getItem('delivery_auth_token')) {
+      if (!parsePublicRoute() && localStorage.getItem('delivery_auth_token')) {
         carregarDadosRef.current();
       }
     };
     const handleAuthUnauthorized = () => {
-      encerrarSessaoLocal();
+      if (!parsePublicRoute()) {
+        encerrarSessaoLocal();
+      }
     };
     window.addEventListener('sync-completed', handleSyncComplete);
     window.addEventListener('auth-unauthorized', handleAuthUnauthorized);
@@ -565,6 +570,7 @@ export default function App() {
         typeof document !== 'undefined' &&
         document.visibilityState === 'visible' &&
         navigator.onLine &&
+        !parsePublicRoute() &&
         localStorage.getItem('delivery_auth_token')
       ) {
         carregarDadosRef.current();
@@ -634,9 +640,26 @@ export default function App() {
 
   // Super Admin volta para o painel de empresas
   const handleVoltarSuperAdmin = () => {
+    resetPersistedTabs();
     setModoSuperAdminHub(true);
     setEmpresaAtual(null);
     localStorage.removeItem('delivery_auth_empresa');
+    resetBrowserUrlToRoot();
+  };
+
+  // Limpa guias persistidas e URL antes da recarga por troca rápida de operador (PIN)
+  const handleBeforeOperatorSwitch = (nextUsuarioId?: string, nextEmpresaId?: string | null) => {
+    resetPersistedTabs();
+    if (nextUsuarioId && typeof window !== 'undefined') {
+      try {
+        clearPersistedTabsState(
+          window.localStorage,
+          buildOpenTabsStorageKey(nextEmpresaId ?? empresaAtual?.id, nextUsuarioId)
+        );
+      } catch {
+        // Ignore storage access errors
+      }
+    }
     resetBrowserUrlToRoot();
   };
 
@@ -1496,6 +1519,7 @@ export default function App() {
           empresaNome={empresaNome}
           isSuperAdmin={isSuperAdminAtivo}
           onVoltarSuperAdmin={isSuperAdminAtivo ? handleVoltarSuperAdmin : undefined}
+          onBeforeOperatorSwitch={handleBeforeOperatorSwitch}
           onLogout={handleLogout}
           onRefreshAll={() => carregarDadosServidor(true)}
           offlineMode={offlineMode}

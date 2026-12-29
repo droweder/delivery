@@ -3,6 +3,7 @@ import type { Empresa, MainTab, Usuario } from '../types';
 import {
   MODULE_TABS_BY_ID,
   getFirstAllowedTab,
+  isPublicAppUrl,
   isTabAllowed,
 } from '../config/moduleRegistry';
 import {
@@ -27,11 +28,13 @@ export interface UseOpenTabsParams {
   isSuperAdmin: boolean;
   modoSuperAdminHub: boolean;
   initialUrlTab: MainTab | null;
+  isPublicRoute?: boolean;
   onLimitReached: () => void;
 }
 
 export interface OpenOrFocusTabOptions {
   replaceHistory?: boolean;
+  preserveEquipeSubTab?: boolean;
 }
 
 function isKnownModuleTab(tab: string): tab is MainTab {
@@ -50,7 +53,13 @@ function getLocalStorage(): Storage | null {
 function syncBrowserHistory(displayTab: MainTab, replaceHistory = false): void {
   if (typeof window === 'undefined') return;
   const { pathname } = window.location;
-  if (pathname.startsWith('/rastreio/') || pathname.startsWith('/loja/')) return;
+  if (
+    isPublicAppUrl() ||
+    pathname.startsWith('/rastreio/') ||
+    pathname.startsWith('/loja/')
+  ) {
+    return;
+  }
   const targetPath = `/${displayTab}`;
   if (pathname === targetPath) return;
 
@@ -77,6 +86,7 @@ export function useOpenTabs({
   isSuperAdmin,
   modoSuperAdminHub,
   initialUrlTab,
+  isPublicRoute = false,
   onLimitReached,
 }: UseOpenTabsParams) {
   const effectiveSuperAdmin = Boolean(usuarioLogado && (isSuperAdmin || usuarioLogado.perfil === 'SUPER_ADMIN'));
@@ -122,15 +132,18 @@ export function useOpenTabs({
   const stateRef = useRef<OpenTabsState>(state);
   const hydratedScopeRef = useRef<string>(scopeKey);
   const hasConsumedInitialUrlRef = useRef<boolean>(canPersist);
+  const hasNormalizedInitialUrlRef = useRef<boolean>(false);
   const onLimitReachedRef = useRef(onLimitReached);
   const storageKeyRef = useRef(storageKey);
   const canPersistRef = useRef(canPersist);
   const fallbackTabRef = useRef(fallbackTab);
+  const isPublicRouteRef = useRef(isPublicRoute);
 
   onLimitReachedRef.current = onLimitReached;
   storageKeyRef.current = storageKey;
   canPersistRef.current = canPersist;
   fallbackTabRef.current = fallbackTab;
+  isPublicRouteRef.current = isPublicRoute;
 
   const applyState = useCallback(
     (
@@ -145,7 +158,7 @@ export function useOpenTabs({
         writePersistedTabsState(getLocalStorage(), storageKeyRef.current, nextState);
       }
 
-      if (options?.syncHistory) {
+      if (options?.syncHistory && !isPublicRouteRef.current) {
         const prevDisplayTab = resolveDisplayTab(prev.activeTab, prev.equipeSubTab);
         const nextDisplayTab = resolveDisplayTab(nextState.activeTab, nextState.equipeSubTab);
         if (prevDisplayTab !== nextDisplayTab || options.replaceHistory) {
@@ -158,11 +171,23 @@ export function useOpenTabs({
 
   // Reidrata ao trocar usuario, empresa ou modoSuperAdminHub (exigindo isTabAllowed estrito)
   useEffect(() => {
-    if (hydratedScopeRef.current === scopeKey) return;
+    if (hydratedScopeRef.current === scopeKey) {
+      if (!hasNormalizedInitialUrlRef.current && canPersist && !isPublicRoute) {
+        hasNormalizedInitialUrlRef.current = true;
+        syncBrowserHistory(
+          resolveDisplayTab(stateRef.current.activeTab, stateRef.current.equipeSubTab),
+          true
+        );
+      }
+      return;
+    }
 
     const preferredUrlTab = !hasConsumedInitialUrlRef.current && canPersist ? initialUrlTab : null;
     if (canPersist) {
       hasConsumedInitialUrlRef.current = true;
+      if (!isPublicRoute) {
+        hasNormalizedInitialUrlRef.current = true;
+      }
     }
     hydratedScopeRef.current = scopeKey;
 
@@ -174,10 +199,19 @@ export function useOpenTabs({
     );
     applyState(nextState, {
       persist: canPersist,
-      syncHistory: canPersist,
-      replaceHistory: canPersist,
+      syncHistory: canPersist && !isPublicRoute,
+      replaceHistory: canPersist && !isPublicRoute,
     });
-  }, [scopeKey, canPersist, storageKey, isStrictAllowed, fallbackTab, initialUrlTab, applyState]);
+  }, [
+    scopeKey,
+    canPersist,
+    isPublicRoute,
+    storageKey,
+    isStrictAllowed,
+    fallbackTab,
+    initialUrlTab,
+    applyState,
+  ]);
 
   // Se permissoes RBAC do usuario ativo mudarem, remove guias sem acesso
   // (mantendo modulos bloqueados quando o usuario ainda tem RBAC, para exibir ModuleLockedCard)
@@ -213,7 +247,9 @@ export function useOpenTabs({
       if (!isKnownModuleTab(tab)) return false;
 
       const targetTab = canUserAccessTab(tab) ? tab : fallbackTabRef.current;
-      const outcome = openOrFocusTabState(stateRef.current, targetTab, MAX_OPEN_TABS);
+      const outcome = openOrFocusTabState(stateRef.current, targetTab, MAX_OPEN_TABS, {
+        preserveEquipeSubTab: opts?.preserveEquipeSubTab,
+      });
 
       if (outcome.limitReached) {
         onLimitReachedRef.current();
@@ -221,7 +257,7 @@ export function useOpenTabs({
       }
 
       if (outcome.state === stateRef.current) {
-        if (opts?.replaceHistory) {
+        if (opts?.replaceHistory && !isPublicRouteRef.current) {
           syncBrowserHistory(
             resolveDisplayTab(outcome.state.activeTab, outcome.state.equipeSubTab),
             true
@@ -257,7 +293,13 @@ export function useOpenTabs({
   const syncFromUrlTab = useCallback(
     (tab: MainTab | null) => {
       if (!tab) return;
-      openOrFocusTab(tab, { replaceHistory: true });
+      const opened = openOrFocusTab(tab, { replaceHistory: true });
+      if (!opened && !isPublicRouteRef.current) {
+        syncBrowserHistory(
+          resolveDisplayTab(stateRef.current.activeTab, stateRef.current.equipeSubTab),
+          true
+        );
+      }
     },
     [openOrFocusTab]
   );

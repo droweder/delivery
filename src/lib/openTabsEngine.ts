@@ -12,6 +12,10 @@ export interface OpenTabsState {
   equipeSubTab: EquipeSubTab;
 }
 
+export interface OpenOrFocusTabStateOptions {
+  preserveEquipeSubTab?: boolean;
+}
+
 export interface OpenTabOutcome {
   state: OpenTabsState;
   limitReached: boolean;
@@ -48,10 +52,17 @@ export function resolveDisplayTab(activeTab: MainTab, equipeSubTab: EquipeSubTab
 export function openOrFocusTabState(
   state: OpenTabsState,
   targetTab: MainTab,
-  maxTabs = MAX_OPEN_TABS
+  maxTabs = MAX_OPEN_TABS,
+  options?: OpenOrFocusTabStateOptions
 ): OpenTabOutcome {
   const normalized = normalizeTabId(targetTab);
-  const nextEquipeSubTab = resolveEquipeSubTab(targetTab, state.equipeSubTab);
+  const preserveSubTab =
+    Boolean(options?.preserveEquipeSubTab) &&
+    normalized === 'cad_colaboradores' &&
+    state.openTabs.includes('cad_colaboradores');
+  const nextEquipeSubTab = preserveSubTab
+    ? state.equipeSubTab
+    : resolveEquipeSubTab(targetTab, state.equipeSubTab);
 
   if (state.openTabs.includes(normalized)) {
     if (state.activeTab === normalized && state.equipeSubTab === nextEquipeSubTab) {
