@@ -124,7 +124,7 @@ export const GestaoColaboradores: React.FC<Props> = ({
     setIsModalOpen(true);
   };
 
-  const handleProcessarDocumento = async (e: React.ChangeEvent<HTMLInputElement>) => {
+  const handleProcessarDocumento = (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
     if (!file) return;
 
@@ -132,9 +132,9 @@ export const GestaoColaboradores: React.FC<Props> = ({
     setOcrErrorMsg('');
     setOcrSuccessMsg('');
 
-    try {
-      const reader = new FileReader();
-      reader.onload = async (evt) => {
+    const reader = new FileReader();
+    reader.onload = async (evt) => {
+      try {
         const base64Data = evt.target?.result as string;
         if (!base64Data) {
           throw new Error('Falha ao ler arquivo do documento');
@@ -167,19 +167,25 @@ export const GestaoColaboradores: React.FC<Props> = ({
         if (d.cargoSugerido) setCargo(d.cargoSugerido);
 
         setOcrSuccessMsg('Documento pessoal (CNH/RG) lido com sucesso pela IA! Verifique os dados abaixo.');
-      };
-
-      reader.readAsDataURL(file);
-    } catch (err: any) {
-      console.error('Erro no OCR do colaborador:', err);
-      setOcrErrorMsg('Não foi possível extrair os dados do documento: ' + (err.message || 'Erro desconhecido'));
-    } finally {
+      } catch (err: any) {
+        console.error('Erro no OCR do colaborador:', err);
+        setOcrErrorMsg('Não foi possível extrair os dados do documento: ' + (err.message || 'Erro desconhecido'));
+      } finally {
+        setOcrLoading(false);
+        if (fileInputRef.current) fileInputRef.current.value = '';
+      }
+    };
+    reader.onerror = () => {
+      setOcrErrorMsg('Não foi possível ler o arquivo selecionado.');
       setOcrLoading(false);
       if (fileInputRef.current) fileInputRef.current.value = '';
-    }
+    };
+    reader.readAsDataURL(file);
   };
 
   const abrirModalEdicao = (c: Colaborador) => {
+    setOcrErrorMsg('');
+    setOcrSuccessMsg('');
     setColabEditando(c);
     setNome(c.nome);
     setCpf(c.cpf || '');

@@ -89,6 +89,8 @@ export const OrdensProducaoModulo: React.FC<Props> = ({
   const [estruturaProduto, setEstruturaProduto] = useState<ItemEstruturaProduto[]>([]);
   const [carregandoEstrutura, setCarregandoEstrutura] = useState(false);
   const [salvandoOp, setSalvandoOp] = useState(false);
+  const [processandoOpId, setProcessandoOpId] = useState<string | null>(null);
+  const [erroModalOp, setErroModalOp] = useState<string | null>(null);
 
   // Carregar Ordens
   const carregarOrdens = async () => {
@@ -154,6 +156,8 @@ export const OrdensProducaoModulo: React.FC<Props> = ({
 
   // Transições de Status
   const handleAvancarStatus = async (op: OrdemProducao, novoStatus: StatusOrdemProducao) => {
+    if (processandoOpId === op.id) return;
+    setProcessandoOpId(op.id);
     try {
       const res = await fetch(`/api/producao/ordens/${op.id}/status`, {
         method: 'PUT',
@@ -181,10 +185,13 @@ export const OrdensProducaoModulo: React.FC<Props> = ({
     } catch (err: any) {
       setErro(err.message || 'Erro ao atualizar status');
       setTimeout(() => setErro(null), 5000);
+    } finally {
+      setProcessandoOpId(null);
     }
   };
 
   const handleExcluirOp = async (opId: string) => {
+    if (processandoOpId === opId) return;
     const confirmado = await confirmDialog({
       titulo: 'Cancelar Ordem de Produção?',
       mensagem: 'Deseja realmente cancelar/excluir esta Ordem de Produção?',
@@ -192,6 +199,7 @@ export const OrdensProducaoModulo: React.FC<Props> = ({
       variante: 'perigo',
     });
     if (!confirmado) return;
+    setProcessandoOpId(opId);
     try {
       const res = await fetch(`/api/producao/ordens/${opId}`, {
         method: 'DELETE',
@@ -211,6 +219,8 @@ export const OrdensProducaoModulo: React.FC<Props> = ({
     } catch (err: any) {
       setErro(err.message || 'Erro ao excluir OP');
       setTimeout(() => setErro(null), 5000);
+    } finally {
+      setProcessandoOpId(null);
     }
   };
 
@@ -220,13 +230,17 @@ export const OrdensProducaoModulo: React.FC<Props> = ({
       toast.aviso('Selecione um produto para produzir.');
       return;
     }
+    if (tipoOrigem === 'SOB_ENCOMENDA' && !clienteSelecionadoId) {
+      setErroModalOp('Selecione o cliente para ordens sob encomenda.');
+      return;
+    }
     if (quantidadePlanejada <= 0) {
       toast.aviso('Informe uma quantidade válida.');
       return;
     }
 
     setSalvandoOp(true);
-    setErro(null);
+    setErroModalOp(null);
     try {
       let dataPrevisaoFormatada: string | undefined = undefined;
       if (dataPrevisao) {
@@ -264,6 +278,9 @@ export const OrdensProducaoModulo: React.FC<Props> = ({
       setModalNovaOpAberto(false);
       setProdutoSelecionadoId('');
       setQuantidadePlanejada(100);
+      setUnidadeMedida('CENTO');
+      setTipoOrigem('SOB_ENCOMENDA');
+      setRoleSelecionadoId('');
       setClienteSelecionadoId('');
       setDataPrevisao('');
       setHoraPrevisao('');
@@ -272,7 +289,7 @@ export const OrdensProducaoModulo: React.FC<Props> = ({
       await carregarOrdens();
       if (onProducaoAtualizada) onProducaoAtualizada();
     } catch (err: any) {
-      setErro(err.message || 'Erro ao criar ordem de produção');
+      setErroModalOp(err.message || 'Erro ao criar ordem de produção');
     } finally {
       setSalvandoOp(false);
     }
@@ -603,8 +620,9 @@ export const OrdensProducaoModulo: React.FC<Props> = ({
                 <div className="p-3 bg-white flex items-center justify-between gap-2">
                   {!isConcluida && !isCancelada && (
                     <button
+                      disabled={processandoOpId === op.id}
                       onClick={() => handleExcluirOp(op.id)}
-                      className="p-1.5 text-slate-400 hover:text-rose-600 hover:bg-rose-50 rounded-lg transition-colors"
+                      className="p-1.5 text-slate-400 hover:text-rose-600 hover:bg-rose-50 rounded-lg transition-colors disabled:opacity-40"
                       title="Cancelar Ordem de Produção"
                     >
                       <Trash2 className="w-4 h-4" />
@@ -614,8 +632,9 @@ export const OrdensProducaoModulo: React.FC<Props> = ({
                   <div className="flex-1 flex justify-end gap-1.5">
                     {isPlanejada && (
                       <button
+                        disabled={processandoOpId === op.id}
                         onClick={() => handleAvancarStatus(op, 'EM_PREPARO')}
-                        className="flex items-center gap-1.5 px-3 py-1.5 bg-sky-500 hover:bg-sky-600 text-white font-bold rounded-xl text-xs transition-all shadow-xs active:scale-95"
+                        className="flex items-center gap-1.5 px-3 py-1.5 bg-sky-500 hover:bg-sky-600 text-white font-bold rounded-xl text-xs transition-all shadow-xs active:scale-95 disabled:opacity-50"
                       >
                         <ChefHat className="w-3.5 h-3.5" />
                         <span>Iniciar Preparo</span>
@@ -624,8 +643,9 @@ export const OrdensProducaoModulo: React.FC<Props> = ({
 
                     {isPreparo && (
                       <button
+                        disabled={processandoOpId === op.id}
                         onClick={() => handleAvancarStatus(op, 'FRITURA')}
-                        className="flex items-center gap-1.5 px-3 py-1.5 bg-orange-500 hover:bg-orange-600 text-white font-bold rounded-xl text-xs transition-all shadow-xs active:scale-95"
+                        className="flex items-center gap-1.5 px-3 py-1.5 bg-orange-500 hover:bg-orange-600 text-white font-bold rounded-xl text-xs transition-all shadow-xs active:scale-95 disabled:opacity-50"
                       >
                         <Flame className="w-3.5 h-3.5" />
                         <span>Iniciar Finalização</span>
@@ -634,8 +654,9 @@ export const OrdensProducaoModulo: React.FC<Props> = ({
 
                     {isFritura && (
                       <button
+                        disabled={processandoOpId === op.id}
                         onClick={() => handleAvancarStatus(op, 'CONCLUIDA')}
-                        className="flex items-center gap-1.5 px-3.5 py-1.5 bg-emerald-600 hover:bg-emerald-700 text-white font-bold rounded-xl text-xs transition-all shadow-sm active:scale-95"
+                        className="flex items-center gap-1.5 px-3.5 py-1.5 bg-emerald-600 hover:bg-emerald-700 text-white font-bold rounded-xl text-xs transition-all shadow-sm active:scale-95 disabled:opacity-50"
                       >
                         <CheckCircle2 className="w-3.5 h-3.5" />
                         <span>Concluir & Baixar Insumos</span>
@@ -679,6 +700,12 @@ export const OrdensProducaoModulo: React.FC<Props> = ({
             </div>
 
             <form onSubmit={handleCriarOp} className="p-4 space-y-4 overflow-y-auto flex-1">
+              {erroModalOp && (
+                <div className="p-2.5 bg-rose-50 border border-rose-200 text-rose-800 rounded-xl flex items-center gap-2 text-xs">
+                  <AlertCircle className="w-4 h-4 shrink-0 text-rose-600" />
+                  <span>{erroModalOp}</span>
+                </div>
+              )}
               {/* Seleção do Produto */}
               <div>
                 <label className="block text-xs font-bold text-slate-700 mb-1">
@@ -691,11 +718,13 @@ export const OrdensProducaoModulo: React.FC<Props> = ({
                   className="w-full text-xs bg-slate-50 border border-slate-300 rounded-xl px-3 py-2 text-slate-800 font-medium focus:outline-none focus:ring-2 focus:ring-amber-500"
                 >
                   <option value="">Selecione o produto final...</option>
-                  {produtos.map((p) => (
-                    <option key={p.id} value={p.id}>
-                      {p.nome} {p.tipoItem === 'PRODUTO_FINAL' ? '⭐ (Produto Final)' : ''}
-                    </option>
-                  ))}
+                  {produtos
+                    .filter((p) => p.tipoItem !== 'INSUMO_MATERIA_PRIMA')
+                    .map((p) => (
+                      <option key={p.id} value={p.id}>
+                        {p.nome} {p.tipoItem === 'PRODUTO_FINAL' ? '⭐ (Produto Final)' : ''}
+                      </option>
+                    ))}
                 </select>
                 <p className="text-[10px] text-slate-500 mt-1">
                   Selecione o produto final que possui receita/ficha técnica cadastrada.

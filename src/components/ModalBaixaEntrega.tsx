@@ -152,15 +152,14 @@ export const ModalBaixaEntrega: React.FC<Props> = ({
   coordsGpsAtual = null,
 }) => {
   const { toast, priorityAlert } = useFeedback();
-  if (!isOpen || !pedido) return null;
 
   // Estados de Pagamento
   const [modoMultiploBaixa, setModoMultiploBaixa] = useState(false);
   const [formaPagtoRealizada, setFormaPagtoRealizada] = useState<FormaPagamento>(
-    pedido.formaPagamentoPrevista || 'DINHEIRO'
+    pedido?.formaPagamentoPrevista || 'DINHEIRO'
   );
   const [pagamentosBaixa, setPagamentosBaixa] = useState<PagamentoItem[]>([]);
-  const [valorRecebido, setValorRecebido] = useState<number>(pedido.trocoPara || pedido.total);
+  const [valorRecebido, setValorRecebido] = useState<number>(pedido?.trocoPara || pedido?.total || 0);
   const [obsEntrega, setObsEntrega] = useState('');
   const [salvando, setSalvando] = useState(false);
   const [enviarWhatsApp, setEnviarWhatsApp] = useState(false);
@@ -205,6 +204,8 @@ export const ModalBaixaEntrega: React.FC<Props> = ({
     setCascosLista(cascosExtraidos);
     setObsEntrega('');
   }, [pedido]);
+
+  if (!isOpen || !pedido) return null;
 
   // Totais considerando entrega parcial na porta + cobrança avulsa de casco
   const valorTotalCascosCobrados = cascosLista.reduce(
@@ -410,6 +411,14 @@ export const ModalBaixaEntrega: React.FC<Props> = ({
         const validos = pagamentosBaixa.filter((p) => Number(p.valor) > 0);
         if (validos.length === 0) {
           toast.aviso('Informe ao menos uma forma de pagamento com valor!');
+          setSalvando(false);
+          return;
+        }
+        const somaPagamentos = validos.reduce((acc, p) => acc + (Number(p.valor) || 0), 0);
+        if (Math.abs(somaPagamentos - totalFinalPedido) > 0.05) {
+          toast.aviso(
+            `A soma dos pagamentos (${formatarMoeda(somaPagamentos)}) precisa fechar com o total da entrega (${formatarMoeda(totalFinalPedido)}).`
+          );
           setSalvando(false);
           return;
         }

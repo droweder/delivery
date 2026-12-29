@@ -147,11 +147,25 @@ export const FeedbackProvider: React.FC<{ children: React.ReactNode }> = ({ chil
   const [promptError, setPromptError] = useState<string | null>(null);
   const promptInputRef = useRef<HTMLTextAreaElement | null>(null);
   const confirmBtnRef = useRef<HTMLButtonElement | null>(null);
+  const cancelBtnRef = useRef<HTMLButtonElement | null>(null);
+  const toastTimersRef = useRef<Map<string, number>>(new Map());
 
   const activeModal = modalQueue[0] || null;
 
   const dismissToast = useCallback((id: string) => {
+    const timer = toastTimersRef.current.get(id);
+    if (timer) {
+      window.clearTimeout(timer);
+      toastTimersRef.current.delete(id);
+    }
     setToasts((prev) => prev.filter((t) => t.id !== id));
+  }, []);
+
+  useEffect(() => {
+    return () => {
+      toastTimersRef.current.forEach((t) => window.clearTimeout(t));
+      toastTimersRef.current.clear();
+    };
   }, []);
 
   const pushToast = useCallback(
@@ -170,9 +184,11 @@ export const FeedbackProvider: React.FC<{ children: React.ReactNode }> = ({ chil
       setToasts((prev) => [...prev.slice(-(MAX_VISIBLE_TOASTS - 1)), item]);
 
       if (duracao > 0) {
-        window.setTimeout(() => {
+        const timer = window.setTimeout(() => {
+          toastTimersRef.current.delete(id);
           dismissToast(id);
         }, duracao);
+        toastTimersRef.current.set(id, timer);
       }
     },
     [dismissToast]
@@ -274,6 +290,12 @@ export const FeedbackProvider: React.FC<{ children: React.ReactNode }> = ({ chil
         if (activeModal.kind === 'confirm') handleConfirmClose(false);
         if (activeModal.kind === 'prompt') handlePromptCancel();
       } else if (e.key === 'Enter' && !e.shiftKey) {
+        if (document.activeElement === cancelBtnRef.current) {
+          e.preventDefault();
+          if (activeModal.kind === 'confirm') handleConfirmClose(false);
+          if (activeModal.kind === 'prompt') handlePromptCancel();
+          return;
+        }
         if (activeModal.kind === 'confirm') {
           e.preventDefault();
           handleConfirmClose(true);
@@ -450,6 +472,7 @@ export const FeedbackProvider: React.FC<{ children: React.ReactNode }> = ({ chil
 
                   <div className="px-5 py-3.5 bg-slate-50 dark:bg-slate-950/70 border-t border-slate-200/80 dark:border-white/10 flex items-center justify-end gap-2">
                     <button
+                      ref={cancelBtnRef}
                       type="button"
                       onClick={() => (isPrompt ? handlePromptCancel() : handleConfirmClose(false))}
                       className="px-4 py-2 rounded-xl text-xs font-bold text-slate-600 dark:text-slate-300 hover:bg-slate-200/70 dark:hover:bg-slate-800 transition-colors cursor-pointer"

@@ -25,7 +25,9 @@ import { MainTab } from './Navbar';
 import { TopBarActions, TopBarTabs } from './TopBarPortal';
 import { SegmentedTabs, TabItem } from './SegmentedTabs';
 import { AberturaTurnoModal } from './AberturaTurnoModal';
+import { CaixaBalcaoPanel } from './CaixaBalcaoPanel';
 import { useFeedback } from './FeedbackSystem';
+import { useModules } from '../contexts/TenantContext';
 
 interface Props {
   pedidos: Pedido[];
@@ -65,13 +67,17 @@ export const AcertoCaixa: React.FC<Props> = ({
   onTurnoFechado = (_turno?: TurnoEntregador) => {},
 }) => {
   const { toast, confirmDialog, priorityAlert } = useFeedback();
+  const { hasModule } = useModules();
+  const temFrota = hasModule('frota_jornadas');
   const entregadoresAbertos = useMemo(
     () =>
       entregadores.filter((entregador) => {
+        if (!temFrota) return true;
         if (entregador.turnoAtivoId) return true;
-        return turnos.some((turno) => turno.entregadorId === entregador.id && turno.status === 'EM_ANDAMENTO');
+        if (turnos.some((turno) => turno.entregadorId === entregador.id && turno.status === 'EM_ANDAMENTO')) return true;
+        return pedidos.some((p) => p.entregadorId === entregador.id && p.status === 'ENTREGUE');
       }),
-    [entregadores, turnos]
+    [entregadores, turnos, pedidos, temFrota]
   );
   const [entregadorId, setEntregadorId] = useState<string>(entregadoresAbertos[0]?.id || '');
 
@@ -91,7 +97,7 @@ export const AcertoCaixa: React.FC<Props> = ({
   const [pedidosSelecionadosIds, setPedidosSelecionadosIds] = useState<string[]>([]);
   const [ultimoFechamento, setUltimoFechamento] = useState<FechamentoCaixaEntregador | null>(null);
   const [historicoFechamentos, setHistoricoFechamentos] = useState<FechamentoCaixaEntregador[]>([]);
-  const [visualizarHistorico, setVisualizarHistorico] = useState(false);
+  const [abaAcerto, setAbaAcerto] = useState<'fechamento' | 'balcao' | 'historico'>('fechamento');
   const [modalAberturaTurno, setModalAberturaTurno] = useState(false);
   const [modalTransferenciaAberto, setModalTransferenciaAberto] = useState(false);
   const [entregadorDestinoTransferencia, setEntregadorDestinoTransferencia] = useState('');
@@ -277,7 +283,7 @@ export const AcertoCaixa: React.FC<Props> = ({
       }
 
       // 2. Se houver turno ativo e usuário optou por encerrar, fecha turno e devolve veículo com kmFinal
-      if (turnoAtivo && encerrarTurnoNoAcerto) {
+      if (temFrota && turnoAtivo && encerrarTurnoNoAcerto) {
         const kmFinalNum = kmFinalInput ? Number(kmFinalInput) : turnoAtivo.kmInicial;
         const resTurno = await fetch('/api/turnos/fechar', {
           method: 'POST',
@@ -358,8 +364,9 @@ export const AcertoCaixa: React.FC<Props> = ({
     }
   };
 
-  const tabsAcerto: TabItem<'fechamento' | 'historico'>[] = [
-    { id: 'fechamento', label: 'Fechamento de Caixa', badge: pedidosParaAcerto.length, icon: DollarSign },
+  const tabsAcerto: TabItem<'fechamento' | 'balcao' | 'historico'>[] = [
+    { id: 'fechamento', label: 'Entregadores', badge: pedidosParaAcerto.length, icon: DollarSign },
+    { id: 'balcao', label: 'Caixa do Balcão', icon: Layers },
     { id: 'historico', label: 'Histórico de Turnos', badge: turnos.length, icon: History },
   ];
 
@@ -388,7 +395,7 @@ export const AcertoCaixa: React.FC<Props> = ({
         </div>
 
         {/* Botão Transferir Caixa sem Conferência */}
-        {(turnoAtivo || pedidosParaAcerto.length > 0 || pedidosEmRotaEntregador.length > 0) &&
+        {temFrota && (turnoAtivo || pedidosParaAcerto.length > 0 || pedidosEmRotaEntregador.length > 0) &&
           entregadoresAbertos.filter((e) => e.id !== entregadorId).length > 0 && (
             <button
               type="button"
@@ -406,28 +413,60 @@ export const AcertoCaixa: React.FC<Props> = ({
           )}
 
         {/* Botão Iniciar Turno */}
-        <button
-          onClick={() => setModalAberturaTurno(true)}
-          className="flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-blue-600 hover:bg-blue-500 text-white text-xs font-bold transition-all shadow-xs active:scale-95 shrink-0"
-        >
-          <PlayCircle className="w-3.5 h-3.5" />
-          <span>Iniciar Turno</span>
-        </button>
+        {temFrota && (
+          <button
+            onClick={() => setModalAberturaTurno(true)}
+            className="flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-blue-600 hover:bg-blue-500 text-white text-xs font-bold transition-all shadow-xs active:scale-95 shrink-0"
+          >
+            <PlayCircle className="w-3.5 h-3.5" />
+            <span>Iniciar Turno</span>
+          </button>
+        )}
       </TopBarActions>
 
       {/* Sub-Navegação Oficial em Pílulas na Barra Superior */}
       <TopBarTabs>
         <SegmentedTabs
           tabs={tabsAcerto}
-          activeTab={visualizarHistorico ? 'historico' : 'fechamento'}
-          onChange={(tab) => setVisualizarHistorico(tab === 'historico')}
+          activeTab={abaAcerto}
+          onChange={(tab) => setAbaAcerto(tab)}
           variant="topbar"
           size="sm"
         />
       </TopBarTabs>
 
-      {/* Histórico View */}
-      {visualizarHistorico ? (
+      {/* Alerta de Turno Antigo Aberto (> 12h ou de dia anterior) */}
+      {temFrota && turnoAtivo && (() => {
+        const horasAberto = (Date.now() - new Date(turnoAtivo.dataHoraAbertura).getTime()) / 3600000;
+        const dataAberturaLocal = new Date(turnoAtivo.dataHoraAbertura).toLocaleDateString('pt-BR');
+        const hojeLocal = new Date().toLocaleDateString('pt-BR');
+        if (horasAberto < 12 && dataAberturaLocal === hojeLocal) return null;
+        return (
+          <div className="p-3 rounded-xl bg-amber-50 border border-amber-300 text-amber-950 text-xs flex flex-wrap items-center justify-between gap-2">
+            <div className="flex items-center gap-2">
+              <AlertTriangle className="w-4 h-4 text-amber-600 shrink-0" />
+              <span>
+                <strong>Turno aberto há {Math.floor(horasAberto)}h</strong> (desde {formatarDataHora(turnoAtivo.dataHoraAbertura)}) para{' '}
+                <strong>{turnoAtivo.entregadorNome}</strong>. Encerre este turno antes do próximo expediente para não misturar entregas entre dias.
+              </span>
+            </div>
+            {abaAcerto !== 'fechamento' && (
+              <button
+                type="button"
+                onClick={() => setAbaAcerto('fechamento')}
+                className="px-2.5 py-1 rounded-lg bg-amber-600 text-white font-black text-[11px] cursor-pointer"
+              >
+                Ir para Fechamento
+              </button>
+            )}
+          </div>
+        );
+      })()}
+
+      {/* Sub-aba Caixa do Balcão */}
+      {abaAcerto === 'balcao' ? (
+        <CaixaBalcaoPanel onAtualizado={onAcertoConcluido} />
+      ) : abaAcerto === 'historico' ? (
         <div className="bg-[#eaecf0] p-4 rounded-xl border border-slate-200 shadow-xs space-y-3">
           <div className="flex items-center justify-between pb-2 border-b border-slate-100">
             <div>
@@ -511,7 +550,9 @@ export const AcertoCaixa: React.FC<Props> = ({
         </div>
       ) : !entregadorSelecionado ? (
         <div className="py-16 text-center text-sm text-slate-600 bg-[#eaecf0] rounded-xl border border-slate-200">
-          Nenhum entregador com turno aberto para fechar.
+          {temFrota
+            ? 'Nenhum entregador com turno aberto ou entregas pendentes de acerto.'
+            : 'Nenhum entregador cadastrado para acerto de caixa.'}
         </div>
       ) : (
 

@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import {
   X,
   UploadCloud,
@@ -65,6 +65,27 @@ export const ModalImportarProdutosErp: React.FC<Props> = ({
   const [mensagemStatus, setMensagemStatus] = useState<string | null>(null);
   const [marcarTodosComoMaisUtilizados, setMarcarTodosComoMaisUtilizados] = useState(false);
   const [modoAba, setModoAba] = useState<'colar' | 'arquivo'>('colar');
+  const closeTimerRef = useRef<number | null>(null);
+
+  useEffect(() => {
+    if (!visivel) {
+      setTextoColado('');
+      setItensPrevia([]);
+      setMensagemStatus(null);
+      setMarcarTodosComoMaisUtilizados(false);
+      setModoAba('colar');
+      if (closeTimerRef.current) {
+        window.clearTimeout(closeTimerRef.current);
+        closeTimerRef.current = null;
+      }
+    }
+    return () => {
+      if (closeTimerRef.current) {
+        window.clearTimeout(closeTimerRef.current);
+        closeTimerRef.current = null;
+      }
+    };
+  }, [visivel]);
 
   if (!visivel) return null;
 
@@ -155,8 +176,13 @@ export const ModalImportarProdutosErp: React.FC<Props> = ({
       const marca = indices.marca >= 0 && colunas[indices.marca] ? colunas[indices.marca] : 'Conveniência';
       const unidadeMedida = indices.unidadeMedida >= 0 && colunas[indices.unidadeMedida] ? colunas[indices.unidadeMedida] : 'UN';
 
-      const precoRaw = indices.preco >= 0 && colunas[indices.preco] ? colunas[indices.preco] : colunas[1] || '0';
-      const precoLimpo = parseFloat(precoRaw.replace('R$', '').replace(/\s/g, '').replace(',', '.')) || 0;
+      const precoRaw = (indices.preco >= 0 && colunas[indices.preco] ? colunas[indices.preco] : colunas[1] || '0')
+        .replace('R$', '')
+        .replace(/\s/g, '');
+      const precoNormalizado = precoRaw.includes(',')
+        ? precoRaw.replace(/\./g, '').replace(',', '.')
+        : precoRaw;
+      const precoLimpo = parseFloat(precoNormalizado) || 0;
 
       const catRaw = (indices.categoria >= 0 && colunas[indices.categoria] ? colunas[indices.categoria] : '').toUpperCase();
       let categoria: CategoriaProduto = 'CONVENIENCIA';
@@ -189,8 +215,9 @@ export const ModalImportarProdutosErp: React.FC<Props> = ({
         tipoVasilhame = 'P20L';
       }
 
-      const estRaw = indices.estoque >= 0 && colunas[indices.estoque] ? colunas[indices.estoque] : '20';
-      const estoqueCheio = parseInt(estRaw, 10) || 20;
+      const estRaw = indices.estoque >= 0 && colunas[indices.estoque] ? colunas[indices.estoque].trim() : '';
+      const estParsed = parseInt(estRaw, 10);
+      const estoqueCheio = Number.isFinite(estParsed) && estParsed >= 0 ? estParsed : 20;
 
       const maisUtilizadoRaw = indices.maisUtilizado >= 0 && colunas[indices.maisUtilizado] ? colunas[indices.maisUtilizado].toUpperCase() : '';
       const maisUtilizado = maisUtilizadoRaw === 'SIM' || maisUtilizadoRaw === 'TRUE' || maisUtilizadoRaw === '1' || maisUtilizadoRaw === 'S';
@@ -236,7 +263,11 @@ export const ModalImportarProdutosErp: React.FC<Props> = ({
         setModoAba('colar');
       }
     };
+    reader.onerror = () => {
+      toast.erro('Não foi possível ler o arquivo selecionado.');
+    };
     reader.readAsText(file);
+    e.target.value = '';
   };
 
   const handleDownloadTemplate = () => {
@@ -248,6 +279,7 @@ export const ModalImportarProdutosErp: React.FC<Props> = ({
     document.body.appendChild(link);
     link.click();
     document.body.removeChild(link);
+    URL.revokeObjectURL(url);
   };
 
   const handleConfirmarImportacao = async () => {
@@ -268,7 +300,7 @@ export const ModalImportarProdutosErp: React.FC<Props> = ({
         unidadeMedida: it.unidadeMedida || 'UN',
         categoria: it.categoria || 'CONVENIENCIA',
         tipoVasilhame: it.tipoVasilhame || 'NENHUM',
-        estoqueCheio: it.estoqueCheio || 20,
+        estoqueCheio: it.estoqueCheio ?? 20,
         maisUtilizado: marcarTodosComoMaisUtilizados ? true : Boolean(it.maisUtilizado),
       }));
 
@@ -295,7 +327,7 @@ export const ModalImportarProdutosErp: React.FC<Props> = ({
         onProdutosImportados();
       }
 
-      setTimeout(() => {
+      closeTimerRef.current = window.setTimeout(() => {
         fechar();
       }, 1200);
     } catch (err: any) {

@@ -241,7 +241,7 @@ export const INITIAL_TURNOS: TurnoEntregador[] = [
 export const INITIAL_PEDIDOS: Pedido[] = [];
 export const INITIAL_USUARIOS: Usuario[] = [
   {
-    id: 'super_admin_master',
+    id: 'u0',
     nome: 'Super Admin',
     login: 'admin@droweder.com.br',
     email: 'admin@droweder.com.br',

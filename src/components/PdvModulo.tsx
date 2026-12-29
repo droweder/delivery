@@ -18,8 +18,10 @@ import {
 import {
   formatarMoeda,
   formatarDataHora,
+  imprimirComanda,
   imprimirReciboQuitacaoFiado,
 } from '../lib/thermalPrinter';
+import { PixQrModal } from './PixQrModal';
 import {
   Search,
   UserPlus,
@@ -65,8 +67,10 @@ import {
   Store,
   RefreshCw,
   Ban,
+  QrCode,
+  Link2,
 } from 'lucide-react';
-import { abrirWhatsApp, gerarMensagemWhatsApp } from '../utils/whatsapp';
+import { abrirWhatsApp, gerarMensagemWhatsApp, montarUrlRastreio } from '../utils/whatsapp';
 import { MainTab } from './Navbar';
 import { SegmentedTabs, TabItem } from './SegmentedTabs';
 import { useFeedback } from './FeedbackSystem';
@@ -258,6 +262,11 @@ export const PdvModulo: React.FC<Props> = ({
   const [salvando, setSalvando] = useState(false);
   const [sucessoFeedback, setSucessoFeedback] = useState<string | null>(null);
   const [ultimoPedidoCriado, setUltimoPedidoCriado] = useState<Pedido | null>(null);
+  const [pedidoParaPix, setPedidoParaPix] = useState<Pedido | null>(null);
+  const [modalCascoPdv, setModalCascoPdv] = useState(false);
+  const [tipoCascoPdv, setTipoCascoPdv] = useState<'P13' | 'P20L' | 'P45'>('P13');
+  const [qtdCascoPdv, setQtdCascoPdv] = useState<string>('1');
+  const [baixandoCascoPdv, setBaixandoCascoPdv] = useState(false);
   const [imprimirAoGravar, setImprimirAoGravar] = useState(() => {
     try {
       return localStorage.getItem('pdv-imprimir') === '1';
@@ -300,14 +309,15 @@ export const PdvModulo: React.FC<Props> = ({
     };
   }, [tipoEntrega, dataEntregaAgendada]);
 
-  // Regra: O atendente de caixa só pode escolher entregador que estiver com turno aberto!
+  // Quando frota_jornadas está ativo, exige turno aberto; caso contrário permite escolher qualquer entregador.
   const entregadoresComTurnoAberto = useMemo(() => {
+    if (!temFrota) return entregadores;
     return entregadores.filter((e) => {
       if (e.turnoAtivoId) return true;
       if (turnos && turnos.some((t) => t.entregadorId === e.id && t.status === 'EM_ANDAMENTO')) return true;
       return false;
     });
-  }, [entregadores, turnos]);
+  }, [entregadores, turnos, temFrota]);
 
   // Sincronizar entregador destino padrão com entregadores de turno aberto
   useEffect(() => {
@@ -621,6 +631,39 @@ export const PdvModulo: React.FC<Props> = ({
       });
     } finally {
       setRecebendoFiadoPdv(false);
+    }
+  };
+
+  const handleConfirmarCascoPdv = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!clienteSelecionado) return;
+    const qtd = Math.max(1, parseInt(qtdCascoPdv, 10) || 0);
+    setBaixandoCascoPdv(true);
+    try {
+      const res = await fetch('/api/vasilhames/liquidar-pendencia-cliente', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          clienteId: clienteSelecionado.id,
+          tipoVasilhame: tipoCascoPdv,
+          quantidadeDevolvida: qtd,
+          observacao: 'Recebido no PDV',
+          usuarioResponsavel: usuarioLogado?.nome || 'Atendente Balcão',
+        }),
+      });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error || 'Erro ao baixar vale-casco.');
+      if (data.cliente) {
+        setClienteSelecionado(data.cliente);
+      }
+      setModalCascoPdv(false);
+      toast.sucesso(`${qtd}x casco ${tipoCascoPdv} recebido na loja!`);
+      onPedidoAtualizado?.();
+      onProdutosAtualizados?.();
+    } catch (err: any) {
+      toast.erro(err.message || 'Erro ao baixar vale-casco.');
+    } finally {
+      setBaixandoCascoPdv(false);
     }
   };
 
@@ -1469,15 +1512,85 @@ export const PdvModulo: React.FC<Props> = ({
             <CheckCircle2 className="w-4 h-4 text-emerald-600 dark:text-emerald-400 shrink-0" />
             <span>{sucessoFeedback}</span>
           </div>
-          <div className="flex flex-wrap items-center gap-2">
+          <div className="flex flex-wrap items-center gap-1.5">
+            {ultimoPedidoCriado && (
+              <>
+                <button
+                  type="button"
+                  onClick={() => imprimirComanda(ultimoPedidoCriado, empresa?.nomeFantasia)}
+                  className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-white/90 hover:bg-white text-slate-800 border border-emerald-300 font-bold text-[11px] cursor-pointer"
+                  title="Imprimir comanda térmica"
+                >
+                  <Printer className="w-3.5 h-3.5" />
+                  <span>Imprimir</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setPedidoParaPix(ultimoPedidoCriado)}
+                  className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-teal-600 hover:bg-teal-700 text-white font-bold text-[11px] cursor-pointer"
+                  title="Abrir QR Code PIX / Copia e Cola"
+                >
+                  <QrCode className="w-3.5 h-3.5" />
+                  <span>PIX QR</span>
+                </button>
+                {ultimoPedidoCriado.rastreioToken && (
+                  <button
+                    type="button"
+                    onClick={async () => {
+                      const url = montarUrlRastreio(ultimoPedidoCriado.rastreioToken);
+                      try {
+                        await navigator.clipboard.writeText(url);
+                        toast.sucesso('Link de rastreio copiado!');
+                      } catch {
+                        toast.info(url);
+                      }
+                    }}
+                    className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-white/90 hover:bg-white text-blue-700 border border-blue-200 font-bold text-[11px] cursor-pointer"
+                    title="Copiar link público de rastreio para o cliente"
+                  >
+                    <Link2 className="w-3.5 h-3.5" />
+                    <span>Rastreio</span>
+                  </button>
+                )}
+                {temDelivery && onDespacharPedidos && ultimoPedidoCriado.status === 'PENDENTE' && entregadorDestinoKanban && (
+                  <button
+                    type="button"
+                    disabled={despachandoKanban}
+                    onClick={async () => {
+                      try {
+                        setDespachandoKanban(true);
+                        await onDespacharPedidos([ultimoPedidoCriado.id], entregadorDestinoKanban, false);
+                        setUltimoPedidoCriado((prev) => (prev ? { ...prev, status: 'EM_ROTA' } : null));
+                        onProdutosAtualizados?.();
+                      } catch (err: any) {
+                        toast.erro(err?.message || 'Erro ao despachar pedido.');
+                      } finally {
+                        setDespachandoKanban(false);
+                      }
+                    }}
+                    className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-blue-600 hover:bg-blue-700 text-white font-bold text-[11px] cursor-pointer disabled:opacity-50"
+                    title="Despachar imediatamente para o entregador selecionado no Kanban"
+                  >
+                    <Send className="w-3.5 h-3.5" />
+                    <span>Despachar agora</span>
+                  </button>
+                )}
+              </>
+            )}
             {ultimoPedidoCriado && ultimoPedidoCriado.cliente?.telefone && (
               <button
                 type="button"
-                onClick={() => abrirWhatsApp(ultimoPedidoCriado.cliente.telefone, gerarMensagemWhatsApp(ultimoPedidoCriado, 'CONFIRMACAO'))}
-                className="inline-flex items-center justify-center w-8 h-8 rounded-lg text-emerald-800 hover:bg-emerald-100 cursor-pointer"
-                title="WhatsApp do pedido"
+                onClick={() =>
+                  abrirWhatsApp(
+                    ultimoPedidoCriado.cliente.telefone,
+                    gerarMensagemWhatsApp(ultimoPedidoCriado, 'CONFIRMACAO', empresa?.nomeFantasia)
+                  )
+                }
+                className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white font-bold text-[11px] cursor-pointer"
+                title="Enviar confirmação no WhatsApp"
               >
-                <MessageCircle className="w-4 h-4" />
+                <MessageCircle className="w-3.5 h-3.5" />
+                <span>WhatsApp</span>
               </button>
             )}
           </div>
@@ -1691,7 +1804,9 @@ export const PdvModulo: React.FC<Props> = ({
                     setBuscaCliente(e.target.value);
                     if (!e.target.value) setClienteSelecionado(null);
                   }}
-                  onBlur={async () => {
+                  onBlur={async (e) => {
+                    const nextTarget = e.relatedTarget as HTMLElement | null;
+                    if (nextTarget && nextTarget.closest('button')) return;
                     if (buscaCliente.trim() && !clienteSelecionado && clientesFiltrados.length === 0) {
                       const ok = await confirmDialog({
                         titulo: 'Cliente Não Encontrado',
@@ -1805,6 +1920,26 @@ export const PdvModulo: React.FC<Props> = ({
 
                 <p className="text-[12px] text-slate-700 pt-1 border-t border-slate-200 leading-snug">
                   Cascos {textoSaldoCasco(unificarSaldoCasco(clienteSelecionado.vasilhamesComCliente, clienteSelecionado.vasilhamesPendentes))}
+                  {(() => {
+                    const saldoCasco = unificarSaldoCasco(clienteSelecionado.vasilhamesComCliente, clienteSelecionado.vasilhamesPendentes);
+                    const temCascoPendente = (saldoCasco.P13 || 0) + (saldoCasco.P20L || 0) + (saldoCasco.P45 || 0) > 0;
+                    if (!temCascoPendente) return null;
+                    return (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          const tipoPadrao: 'P13' | 'P20L' | 'P45' =
+                            (saldoCasco.P13 || 0) > 0 ? 'P13' : (saldoCasco.P20L || 0) > 0 ? 'P20L' : 'P45';
+                          setTipoCascoPdv(tipoPadrao);
+                          setQtdCascoPdv(String(saldoCasco[tipoPadrao] || 1));
+                          setModalCascoPdv(true);
+                        }}
+                        className="ml-1 underline text-amber-800 hover:text-amber-950 font-semibold cursor-pointer"
+                      >
+                        receber casco
+                      </button>
+                    );
+                  })()}
                   {(clienteSelecionado.saldoDevedor || 0) > 0 && (
                     <>
                       {' · '}
@@ -2472,12 +2607,17 @@ export const PdvModulo: React.FC<Props> = ({
                         </div>
 
                         {/* Stock details */}
-                        <div className="text-[10px] text-slate-600 mt-1 flex items-center justify-between">
-                          <span>
+                        <div className="text-[10px] text-slate-600 mt-1 flex items-center justify-between gap-1">
+                          <span className="flex items-center gap-1">
                             Cheio:{' '}
                             <strong className={`font-bold ${prod.estoqueCheio <= (prod.estoqueMinimo || 5) ? 'text-rose-600' : 'text-emerald-700'}`}>
                               {prod.estoqueCheio}
                             </strong>
+                            {prod.estoqueCheio <= 0 ? (
+                              <span className="px-1 py-0.2 rounded bg-rose-100 text-rose-700 font-black text-[9px]">Zerado</span>
+                            ) : prod.estoqueCheio <= (prod.estoqueMinimo || 5) ? (
+                              <span className="px-1 py-0.2 rounded bg-amber-100 text-amber-800 font-bold text-[9px]">Baixo</span>
+                            ) : null}
                           </span>
                           {temCasco && (
                             <span>
@@ -2640,8 +2780,8 @@ export const PdvModulo: React.FC<Props> = ({
                         </select>
                       ) : (
                         <div className="flex-1 text-[9px] text-amber-800 bg-amber-50 border border-amber-200 px-2 py-1 rounded font-semibold flex items-center justify-between gap-1">
-                          <span>Nenhum entregador c/ turno aberto</span>
-                          {onAbrirTurnoModal && (
+                          <span>{temFrota ? 'Nenhum entregador c/ turno aberto' : 'Nenhum entregador cadastrado'}</span>
+                          {temFrota && onAbrirTurnoModal && (
                             <button
                               type="button"
                               onClick={onAbrirTurnoModal}
@@ -2720,7 +2860,12 @@ export const PdvModulo: React.FC<Props> = ({
                               {pedido.cliente?.telefone && (
                                 <button
                                   type="button"
-                                  onClick={() => abrirWhatsApp(pedido.cliente.telefone, gerarMensagemWhatsApp(pedido, 'CONFIRMACAO'))}
+                                  onClick={() =>
+                                    abrirWhatsApp(
+                                      pedido.cliente.telefone,
+                                      gerarMensagemWhatsApp(pedido, 'CONFIRMACAO', empresa?.nomeFantasia)
+                                    )
+                                  }
                                   className="text-emerald-700 hover:text-emerald-900 font-bold"
                                   title="WhatsApp"
                                 >
@@ -2792,7 +2937,7 @@ export const PdvModulo: React.FC<Props> = ({
                             {pedido.cliente?.telefone && (
                               <button
                                 type="button"
-                                onClick={() => abrirWhatsApp(pedido.cliente.telefone, gerarMensagemWhatsApp(pedido, 'DESPACHADO'))}
+                                onClick={() => abrirWhatsApp(pedido.cliente.telefone, gerarMensagemWhatsApp(pedido, 'ROTA', empresa?.nomeFantasia))}
                                 className="text-emerald-700 hover:text-emerald-900 font-bold"
                                 title="Avisar cliente no WhatsApp"
                               >
@@ -3106,7 +3251,7 @@ export const PdvModulo: React.FC<Props> = ({
                       <LocationPickerMap
                         lat={novoLat}
                         lng={novoLng}
-                        enderecoCompleto={`${novoEndereco}, ${novoNumero}, ${bairros.find(b => b.id === novoBairroId)?.nome || ''}, ${novoCidade} - ${novoEstado}`}
+                        enderecoCompleto={`${novoEndereco}, ${novoNumero}, ${[...bairros, ...bairrosExtras].find(b => b.id === novoBairroId)?.nome || ''}, ${novoCidade} - ${novoEstado}`}
                         onChangeLocation={(lat, lng) => {
                           setNovoLat(lat);
                           setNovoLng(lng);
@@ -3238,6 +3383,71 @@ export const PdvModulo: React.FC<Props> = ({
           </div>
         </div>
       )}
+
+      {modalCascoPdv && clienteSelecionado && (
+        <div className="fixed inset-0 z-50 bg-slate-950/70 backdrop-blur-xs flex items-center justify-center p-4">
+          <div className="bg-white rounded-2xl border border-slate-200 max-w-sm w-full p-4 shadow-2xl space-y-3 text-slate-900">
+            <div className="flex items-center justify-between">
+              <h4 className="font-black text-sm">Receber Vale-Casco no PDV</h4>
+              <button type="button" onClick={() => setModalCascoPdv(false)} className="p-1 text-slate-500 cursor-pointer">
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+            <p className="text-xs text-slate-600">
+              Cliente: <strong>{clienteSelecionado.nome}</strong>
+            </p>
+            <form onSubmit={handleConfirmarCascoPdv} className="space-y-2.5 text-xs">
+              <div className="grid grid-cols-2 gap-2">
+                <label className="font-bold text-slate-700">
+                  Tipo de Vasilhame
+                  <select
+                    value={tipoCascoPdv}
+                    onChange={(e) => setTipoCascoPdv(e.target.value as 'P13' | 'P20L' | 'P45')}
+                    className="mt-1 w-full p-2 rounded-xl border border-slate-300 bg-slate-50 font-bold"
+                  >
+                    <option value="P13">Gás P13</option>
+                    <option value="P20L">Galão 20L</option>
+                    <option value="P45">Cilindro P45</option>
+                  </select>
+                </label>
+                <label className="font-bold text-slate-700">
+                  Qtd. Devolvida
+                  <input
+                    type="number"
+                    min="1"
+                    required
+                    value={qtdCascoPdv}
+                    onChange={(e) => setQtdCascoPdv(e.target.value)}
+                    className="mt-1 w-full p-2 rounded-xl border border-slate-300 bg-slate-50 font-black"
+                  />
+                </label>
+              </div>
+              <div className="flex justify-end gap-2 pt-2 border-t border-slate-100">
+                <button type="button" onClick={() => setModalCascoPdv(false)} className="px-3 py-1.5 rounded-xl bg-slate-100 font-bold">
+                  Cancelar
+                </button>
+                <button
+                  type="submit"
+                  disabled={baixandoCascoPdv}
+                  className="px-4 py-1.5 rounded-xl bg-amber-600 hover:bg-amber-700 text-white font-black cursor-pointer disabled:opacity-50"
+                >
+                  {baixandoCascoPdv ? 'Baixando...' : 'Confirmar Devolução'}
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
+
+      <PixQrModal
+        pedido={pedidoParaPix}
+        nomeEmpresa={empresa?.nomeFantasia}
+        onClose={() => setPedidoParaPix(null)}
+        onPedidoAtualizado={(pedAtualizado) => {
+          setUltimoPedidoCriado(pedAtualizado);
+          onPedidoAtualizado?.();
+        }}
+      />
     </div>
   );
 };

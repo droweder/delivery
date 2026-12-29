@@ -103,7 +103,7 @@ interface Props {
 }
 
 type AbaCadastro = 'PRODUTOS' | 'CLIENTES' | 'EQUIPE' | 'VEICULOS' | 'BAIRROS';
-type SubAbaEquipe = 'COLABORADORES' | 'USUARIOS' | 'CARGOS';
+type SubAbaEquipe = 'ENTREGADORES' | 'COLABORADORES' | 'USUARIOS' | 'CARGOS';
 
 export const CadastrosHub: React.FC<Props> = ({
   produtos,
@@ -152,6 +152,9 @@ export const CadastrosHub: React.FC<Props> = ({
     diasBloqueioFiado: empresa?.configuracoes?.diasBloqueioFiado ?? 30,
     minutosAntecedenciaAgenda: empresa?.configuracoes?.minutosAntecedenciaAgenda ?? 40,
     bloquearDespachoAcimaCapacidade: Boolean(empresa?.configuracoes?.bloquearDespachoAcimaCapacidade),
+    chavePix: empresa?.configuracoes?.chavePix || '',
+    nomeRecebedorPix: empresa?.configuracoes?.nomeRecebedorPix || '',
+    cidadePix: empresa?.configuracoes?.cidadePix || '',
   });
   const [salvandoRegras, setSalvandoRegras] = useState(false);
   const [abaAtiva, setAbaAtiva] = useState<AbaCadastro>('PRODUTOS');
@@ -627,6 +630,9 @@ export const CadastrosHub: React.FC<Props> = ({
 
   const subTabsEquipe = useMemo<TabItem<SubAbaEquipe>[]>(() => {
     const subs: TabItem<SubAbaEquipe>[] = [];
+    if (temDelivery) {
+      subs.push({ id: 'ENTREGADORES', label: 'Entregadores', badge: entregadores.length, icon: Truck });
+    }
     if (temFrota) {
       subs.push({ id: 'COLABORADORES', label: 'Colaboradores (RH)', badge: colaboradores.length, icon: UserCheck });
     }
@@ -635,7 +641,7 @@ export const CadastrosHub: React.FC<Props> = ({
       subs.push({ id: 'CARGOS', label: 'Cargos & Ocupação', icon: Briefcase });
     }
     return subs;
-  }, [temFrota, podeGerenciarUsuarios, colaboradores.length, usuarios.length]);
+  }, [temDelivery, temFrota, podeGerenciarUsuarios, entregadores.length, colaboradores.length, usuarios.length]);
 
   const tabsCadastros = useMemo<TabItem<AbaCadastro>[]>(() => {
     const tabs: TabItem<AbaCadastro>[] = [
@@ -695,6 +701,9 @@ export const CadastrosHub: React.FC<Props> = ({
       diasBloqueioFiado: empresa?.configuracoes?.diasBloqueioFiado ?? 30,
       minutosAntecedenciaAgenda: empresa?.configuracoes?.minutosAntecedenciaAgenda ?? 40,
       bloquearDespachoAcimaCapacidade: Boolean(empresa?.configuracoes?.bloquearDespachoAcimaCapacidade),
+      chavePix: empresa?.configuracoes?.chavePix || '',
+      nomeRecebedorPix: empresa?.configuracoes?.nomeRecebedorPix || '',
+      cidadePix: empresa?.configuracoes?.cidadePix || '',
     });
   }, [empresa?.id, empresa?.configuracoes]);
 
@@ -725,7 +734,7 @@ export const CadastrosHub: React.FC<Props> = ({
   return (
     <div className="space-y-4 animate-fade-in">
       {podeEditarRegras && empresa && (
-        <div className="p-3 rounded-2xl border border-slate-300 dark:border-slate-800 bg-[#eaecf0] dark:bg-slate-900/90 grid grid-cols-2 lg:grid-cols-5 gap-2 items-end text-xs">
+        <div className="p-3 rounded-2xl border border-slate-300 dark:border-slate-800 bg-[#eaecf0] dark:bg-slate-900/90 grid grid-cols-2 lg:grid-cols-4 gap-2.5 items-end text-xs">
           <label className="font-bold text-slate-600 dark:text-slate-300">
             Cashback (%)
             <input
@@ -765,11 +774,43 @@ export const CadastrosHub: React.FC<Props> = ({
             />
             Bloquear carga acima da capacidade
           </label>
+          <label className="font-bold text-slate-600 dark:text-slate-300">
+            Chave PIX (QR Code / Copia e Cola)
+            <input
+              type="text"
+              placeholder="CNPJ, telefone, e-mail ou chave aleatória"
+              value={regrasOperacao.chavePix}
+              onChange={(e) => setRegrasOperacao({ ...regrasOperacao, chavePix: e.target.value })}
+              className="mt-1 w-full p-2 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800"
+            />
+          </label>
+          <label className="font-bold text-slate-600 dark:text-slate-300">
+            Nome Recebedor PIX (máx. 25)
+            <input
+              type="text"
+              maxLength={25}
+              placeholder={empresa.nomeFantasia.slice(0, 25)}
+              value={regrasOperacao.nomeRecebedorPix}
+              onChange={(e) => setRegrasOperacao({ ...regrasOperacao, nomeRecebedorPix: e.target.value })}
+              className="mt-1 w-full p-2 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800"
+            />
+          </label>
+          <label className="font-bold text-slate-600 dark:text-slate-300">
+            Cidade PIX (máx. 15)
+            <input
+              type="text"
+              maxLength={15}
+              placeholder={(empresa.cidade || 'Sao Paulo').slice(0, 15)}
+              value={regrasOperacao.cidadePix}
+              onChange={(e) => setRegrasOperacao({ ...regrasOperacao, cidadePix: e.target.value })}
+              className="mt-1 w-full p-2 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800"
+            />
+          </label>
           <button
             type="button"
             onClick={salvarRegrasOperacao}
             disabled={salvandoRegras}
-            className="px-3 py-2 rounded-xl bg-blue-600 text-white font-black"
+            className="px-3 py-2 rounded-xl bg-blue-600 hover:bg-blue-700 text-white font-black cursor-pointer"
           >
             {salvandoRegras ? 'Salvando...' : 'Salvar regras'}
           </button>
@@ -1295,6 +1336,114 @@ export const CadastrosHub: React.FC<Props> = ({
                 }}
                 size="sm"
               />
+            </div>
+          )}
+
+          {subAbaEquipe === 'ENTREGADORES' && (
+            <div className="space-y-3">
+              {entregadoresFiltrados.length === 0 ? (
+                <div className="text-center py-12 bg-[#eaecf0] dark:bg-slate-900/90 rounded-2xl border border-slate-300 dark:border-slate-800 p-8 shadow-xs">
+                  <Truck className="w-12 h-12 text-slate-300 dark:text-slate-600 mx-auto mb-3" />
+                  <p className="text-base font-bold text-slate-700 dark:text-slate-200">Nenhum entregador encontrado</p>
+                  <p className="text-xs text-slate-500 dark:text-slate-400 mt-1">
+                    Cadastre entregadores para despachar rotas e controlar entregas.
+                  </p>
+                  <button
+                    type="button"
+                    onClick={() =>
+                      setEntregadorModal({
+                        nome: '',
+                        telefone: '',
+                        veiculo: 'Moto (Padrão)',
+                        placa: '',
+                        status: 'DISPONIVEL',
+                        bateriaNivel: 100,
+                      })
+                    }
+                    className="mt-4 inline-flex items-center gap-1.5 px-4 py-2 rounded-xl bg-blue-600 hover:bg-blue-500 text-white font-bold text-xs shadow-xs transition-all"
+                  >
+                    <Plus className="w-4 h-4" />
+                    <span>Novo Entregador</span>
+                  </button>
+                </div>
+              ) : (
+                <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-3">
+                  {entregadoresFiltrados.map((ent) => (
+                    <div
+                      key={ent.id}
+                      className="bg-[#eaecf0] dark:bg-slate-900/90 border border-slate-300 dark:border-slate-800 rounded-2xl p-4 shadow-xs flex flex-col justify-between gap-3"
+                    >
+                      <div className="flex items-start justify-between gap-2">
+                        <div className="flex items-center gap-2.5">
+                          <div className="w-9 h-9 rounded-xl bg-blue-100 dark:bg-blue-900/40 text-blue-700 dark:text-blue-300 flex items-center justify-center shrink-0">
+                            <Truck className="w-4 h-4" />
+                          </div>
+                          <div>
+                            <h4 className="font-black text-slate-900 dark:text-white text-sm">{ent.nome}</h4>
+                            <p className="text-[11px] text-slate-500 dark:text-slate-400">
+                              {ent.veiculo || 'Veículo padrão'}{ent.placa ? ` • ${ent.placa}` : ''}
+                            </p>
+                          </div>
+                        </div>
+                        <span
+                          className={`px-2 py-0.5 rounded-full text-[10px] font-black ${
+                            ent.status === 'EM_ROTA'
+                              ? 'bg-sky-100 text-sky-800'
+                              : ent.status === 'DISPONIVEL'
+                              ? 'bg-emerald-100 text-emerald-800'
+                              : 'bg-slate-200 text-slate-600'
+                          }`}
+                        >
+                          {ent.status}
+                        </span>
+                      </div>
+
+                      <div className="flex items-center justify-between text-[11px] text-slate-600 dark:text-slate-400 border-t border-slate-200 dark:border-slate-800 pt-2">
+                        <span className="flex items-center gap-1">
+                          <Phone className="w-3 h-3" />
+                          {ent.telefone || 'Sem telefone'}
+                        </span>
+                        <span className="font-bold">
+                          {ent.pedidosAtivosCount || 0} em rota
+                        </span>
+                      </div>
+
+                      <div className="flex items-center justify-end gap-2">
+                        <button
+                          type="button"
+                          onClick={() => setEntregadorModal({ ...ent })}
+                          className="px-2.5 py-1 rounded-lg bg-slate-200 hover:bg-slate-300 dark:bg-slate-800 dark:hover:bg-slate-700 text-slate-800 dark:text-slate-200 font-bold text-[11px] flex items-center gap-1 transition-colors"
+                        >
+                          <Edit className="w-3 h-3" />
+                          Editar
+                        </button>
+                        <button
+                          type="button"
+                          onClick={async () => {
+                            const ok = await confirmDialog({
+                              titulo: 'Excluir Entregador',
+                              mensagem: `Deseja excluir o entregador "${ent.nome}"?`,
+                              textoConfirmar: 'Excluir',
+                              variante: 'perigo',
+                            });
+                            if (!ok) return;
+                            try {
+                              await onExcluirEntregador(ent.id);
+                              exibirNotificacao('sucesso', 'Entregador removido com sucesso!');
+                            } catch (err: any) {
+                              exibirNotificacao('erro', err?.message || 'Erro ao remover entregador');
+                            }
+                          }}
+                          className="px-2.5 py-1 rounded-lg bg-rose-100 hover:bg-rose-200 text-rose-700 font-bold text-[11px] flex items-center gap-1 transition-colors"
+                        >
+                          <Trash2 className="w-3 h-3" />
+                          Excluir
+                        </button>
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              )}
             </div>
           )}
 

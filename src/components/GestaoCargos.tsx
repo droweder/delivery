@@ -270,6 +270,11 @@ export const GestaoCargos: React.FC<Props> = ({ usuarios, usuarioLogado, buscaEx
       toast.aviso('Selecione o novo colaborador.');
       return;
     }
+    const parsedTransition = new Date(transitionDate);
+    if (!transitionDate || !Number.isFinite(parsedTransition.getTime())) {
+      toast.aviso('Informe uma data/hora válida para a movimentação.');
+      return;
+    }
     setSalvandoHandover(true);
     try {
       const res = await fetch(`/api/roles/${roleTimeline.id}/transferir`, {
@@ -277,7 +282,7 @@ export const GestaoCargos: React.FC<Props> = ({ usuarios, usuarioLogado, buscaEx
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           newUserId,
-          transitionDate: new Date(transitionDate).toISOString(),
+          transitionDate: parsedTransition.toISOString(),
           mode: transitionMode,
           transitionEndDate: transitionEndDate ? new Date(transitionEndDate).toISOString() : undefined,
           assignmentType: transitionMode === 'transicao' ? 'transicao' : assignmentType,
@@ -294,7 +299,10 @@ export const GestaoCargos: React.FC<Props> = ({ usuarios, usuarioLogado, buscaEx
       );
       setHandoverNotes('');
       setNewUserId('');
-      await Promise.all([abrirTimeline(roleTimeline), carregarRoles()]);
+      await carregarRoles();
+      const roleAtualizada = data.role || roleTimeline;
+      await abrirTimeline(roleAtualizada);
+      if (onRolesChanged) await onRolesChanged();
     } catch (err: any) {
       toast.erro(err.message || 'Erro na transferência.');
     } finally {
@@ -321,7 +329,9 @@ export const GestaoCargos: React.FC<Props> = ({ usuarios, usuarioLogado, buscaEx
       const data = await res.json();
       if (!res.ok) throw new Error(data.error || 'Falha ao encerrar vínculo');
       toast.sucesso('O cargo foi atualizado.', 'Vínculo encerrado');
-      await Promise.all([abrirTimeline(roleTimeline), carregarRoles()]);
+      await carregarRoles();
+      await abrirTimeline(data.role || roleTimeline);
+      if (onRolesChanged) await onRolesChanged();
     } catch (err: any) {
       toast.erro(err.message || 'Erro ao encerrar vínculo.');
     }
@@ -342,6 +352,7 @@ export const GestaoCargos: React.FC<Props> = ({ usuarios, usuarioLogado, buscaEx
       if (!res.ok) throw new Error(data.error || 'Falha ao excluir cargo');
       toast.sucesso(`Cargo "${role.name}" excluído.`);
       await carregarRoles();
+      if (onRolesChanged) await onRolesChanged();
     } catch (err: any) {
       toast.erro(err.message || 'Erro ao excluir cargo.');
     }

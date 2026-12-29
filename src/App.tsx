@@ -1,4 +1,4 @@
-import React, { Suspense, lazy, useEffect, useState } from 'react';
+import React, { Suspense, lazy, useEffect, useRef, useState } from 'react';
 import {
   BairroTaxa,
   Cliente,
@@ -20,7 +20,7 @@ import { INITIAL_EMPRESAS, INITIAL_USUARIOS } from './data/initialData';
 import { TopBar } from './components/TopBar';
 import { Sidebar } from './components/Sidebar';
 import { ModuleLockedCard } from './components/ModuleLockedCard';
-import { isDeviceOffline, setSimulatedOffline, limparCacheOffline } from './lib/offlineDb';
+import { isDeviceOffline, setSimulatedOffline, limparCacheOffline, obterFilaSyncOffline } from './lib/offlineDb';
 import { AberturaTurnoModal } from './components/AberturaTurnoModal';
 import { ThermalReceiptModal } from './components/ThermalReceiptModal';
 import { LoginScreen } from './components/LoginScreen';
@@ -70,6 +70,9 @@ const MeuPlanoModulo = lazy(() =>
 const SuperAdminHub = lazy(() =>
   import('./components/SuperAdminHub').then((m) => ({ default: m.SuperAdminHub }))
 );
+const RastreioPublicoView = lazy(() =>
+  import('./components/RastreioPublicoView').then((m) => ({ default: m.RastreioPublicoView }))
+);
 
 const ModuleLoadingFallback = () => (
   <div className="flex flex-col items-center justify-center py-20 space-y-3">
@@ -79,12 +82,14 @@ const ModuleLoadingFallback = () => (
 );
 
 export default function App() {
-  const { toast, priorityAlert } = useFeedback();
+  const { toast, confirmDialog, priorityAlert } = useFeedback();
+  const loadingInFlightRef = useRef<Promise<void> | null>(null);
+  const pedidoRefreshPendingRef = useRef<string | null>(null);
   const [activeTab, setActiveTab] = useState<MainTab>(() => parseTabFromUrl() || 'pdv');
 
   const navigateTab = (tab: MainTab) => {
     setActiveTab(tab);
-    if (typeof window !== 'undefined') {
+    if (typeof window !== 'undefined' && !window.location.pathname.startsWith('/rastreio/')) {
       const targetPath = `/${tab}`;
       if (window.location.pathname !== targetPath) {
         window.history.pushState({ tab }, '', targetPath);
@@ -209,8 +214,12 @@ export default function App() {
     return fetch(input, { ...init, headers });
   };
 
-  // Carrega todos os dados do backend
+  // Carrega todos os dados do backend (single-flight para evitar rajada duplicada no mount)
   const carregarDadosServidor = async (forceSupabaseSync = false) => {
+    if (loadingInFlightRef.current && !forceSupabaseSync) {
+      return loadingInFlightRef.current;
+    }
+
     const token = localStorage.getItem('delivery_auth_token');
     const userSalvo = localStorage.getItem('delivery_auth_user');
 
@@ -221,7 +230,8 @@ export default function App() {
       return;
     }
 
-    try {
+    const exec = (async () => {
+      try {
       if (forceSupabaseSync) {
         setSincronizandoAgora(true);
         try {
@@ -389,11 +399,16 @@ export default function App() {
           setUsuarioLogado((prev) => (prev ? dataUsuarios.find((u: Usuario) => u.id === prev.id) || prev : null));
         }
       }
-    } catch (err) {
-      console.error('Erro ao buscar dados do servidor:', err);
-    } finally {
-      setCarregando(false);
-    }
+      } catch (err) {
+        console.error('Erro ao buscar dados do servidor:', err);
+      } finally {
+        setCarregando(false);
+        loadingInFlightRef.current = null;
+      }
+    })();
+
+    loadingInFlightRef.current = exec;
+    return exec;
   };
 
   useEffect(() => {
@@ -413,8 +428,37 @@ export default function App() {
         carregarDadosServidor();
       }
     };
+    const handleSwNavigate = (event: MessageEvent) => {
+      if (event.data?.type === 'NAVIGATE_TO_PEDIDO') {
+        pedidoRefreshPendingRef.current = event.data.pedidoId || null;
+        navigateTab('entregador');
+      }
+    };
+
     window.addEventListener('sync-completed', handleSyncComplete);
-    return () => window.removeEventListener('sync-completed', handleSyncComplete);
+    if ('serviceWorker' in navigator) {
+      navigator.serviceWorker.addEventListener('message', handleSwNavigate);
+    }
+
+    // Atualização automática em tempo real no Hub Desktop (a cada 20s quando visível e online)
+    const pollInterval = window.setInterval(() => {
+      if (
+        typeof document !== 'undefined' &&
+        document.visibilityState === 'visible' &&
+        navigator.onLine &&
+        localStorage.getItem('delivery_auth_token')
+      ) {
+        carregarDadosServidor();
+      }
+    }, 20000);
+
+    return () => {
+      window.removeEventListener('sync-completed', handleSyncComplete);
+      if ('serviceWorker' in navigator) {
+        navigator.serviceWorker.removeEventListener('message', handleSwNavigate);
+      }
+      window.clearInterval(pollInterval);
+    };
   }, [empresaAtual?.id, usuarioLogado?.id]);
 
   // Handler de Login Sucesso
@@ -484,8 +528,21 @@ export default function App() {
     localStorage.removeItem('delivery_auth_empresa');
   };
 
-  // Logout
-  const handleLogout = () => {
+  // Logout seguro (protege fila offline pendente contra descarte acidental)
+  const handleLogout = async () => {
+    try {
+      const filaPendente = await obterFilaSyncOffline();
+      if (filaPendente.length > 0) {
+        const confirmarPerda = await confirmDialog({
+          titulo: 'Pendências Offline Não Sincronizadas',
+          mensagem: `Existem ${filaPendente.length} baixa(s)/devolução(ões) salvas apenas neste aparelho aguardando conexão.\n\nSair agora apagará esses registros locais permanentemente. Deseja sair mesmo assim?`,
+          textoConfirmar: 'Sair e Descartar Fila',
+          variante: 'perigo',
+        });
+        if (!confirmarPerda) return;
+      }
+    } catch {}
+
     setUsuarioLogado(null);
     setEmpresaAtual(null);
     setModoSuperAdminHub(false);
@@ -842,6 +899,19 @@ export default function App() {
       setIniciandoTrialModulo(false);
     }
   };
+
+  const rastreioTokenPublico =
+    typeof window !== 'undefined' && window.location.pathname.startsWith('/rastreio/')
+      ? window.location.pathname.replace(/^\/rastreio\//, '').split('/')[0].trim()
+      : '';
+
+  if (rastreioTokenPublico) {
+    return (
+      <Suspense fallback={<ModuleLoadingFallback />}>
+        <RastreioPublicoView token={rastreioTokenPublico} />
+      </Suspense>
+    );
+  }
 
   // Se o usuário não está autenticado, renderiza a tela de login
   if (!usuarioLogado) {

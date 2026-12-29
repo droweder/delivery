@@ -86,9 +86,11 @@ export const ThermalReceiptModal: React.FC<Props> = ({ pedido, onClose }) => {
               {pedido.cliente.complemento && <div><strong>Compl:</strong> {pedido.cliente.complemento}</div>}
               <div><strong>Bairro:</strong> {pedido.cliente.bairroNome}</div>
               {pedido.cliente.referencia && <div className="text-amber-900 bg-amber-50 p-0.5 rounded"><strong>Ref:</strong> {pedido.cliente.referencia}</div>}
-              <div className="text-[9px] text-slate-400">
-                GPS: {pedido.cliente.lat.toFixed(5)}, {pedido.cliente.lng.toFixed(5)}
-              </div>
+              {typeof pedido.cliente.lat === 'number' && typeof pedido.cliente.lng === 'number' && (
+                <div className="text-[9px] text-slate-400">
+                  GPS: {pedido.cliente.lat.toFixed(5)}, {pedido.cliente.lng.toFixed(5)}
+                </div>
+              )}
             </div>
 
             {/* Items */}

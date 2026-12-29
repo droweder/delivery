@@ -67,6 +67,8 @@ export function gerarTextoComandaTermica(pedido: Pedido, empresa?: Empresa | nul
 
   if (pedido.tipoEntrega === 'AGENDADA' && pedido.dataHoraEntregaAgendada) {
     txt += `[!] ENTREGA AGENDADA: ${formatarDataHora(pedido.dataHoraEntregaAgendada)}\n`;
+  } else if (pedido.tipoEntrega === 'RETIRADA_BALCAO') {
+    txt += `TIPO: RETIRADA NO BALCAO (PRESENCIAL)\n`;
   } else {
     txt += `TIPO: ENTREGA IMEDIATA\n`;
   }
@@ -119,14 +121,14 @@ export function gerarTextoComandaTermica(pedido: Pedido, empresa?: Empresa | nul
     pedido.pagamentosPrevistos.forEach((pg, i) => {
       txt += `  ${i + 1}. ${pg.forma}: ${formatarMoeda(pg.valor)}`;
       if (pg.forma === 'DINHEIRO' && pg.trocoPara) {
-        txt += ` (Troco p/ ${formatarMoeda(pg.trocoPara)} -> Devolver ${formatarMoeda(pg.trocoPara - pg.valor)})`;
+        txt += ` (Troco p/ ${formatarMoeda(pg.trocoPara)} -> Devolver ${formatarMoeda(Math.max(0, pg.trocoPara - pg.valor))})`;
       }
       txt += `\n`;
     });
   } else {
     txt += `FORMA PAGTO: ${pedido.formaPagamentoPrevista}\n`;
     if (pedido.trocoPara && pedido.formaPagamentoPrevista === 'DINHEIRO') {
-      const troco = pedido.trocoPara - pedido.total;
+      const troco = Math.max(0, pedido.trocoPara - pedido.total);
       txt += `PAGTO EM DINHEIRO: LEVAR TROCO P/ ${formatarMoeda(pedido.trocoPara)}\n`;
       txt += `VALOR DO TROCO A DEVOLVER: ${formatarMoeda(troco)}\n`;
     }
@@ -253,7 +255,7 @@ export function imprimirComanda(pedido: Pedido, empresa?: Empresa | null) {
             </div>
             ${
               p.forma === 'DINHEIRO' && p.trocoPara
-                ? `<div style="font-size: 10px; padding-left: 8px;">Troco p/ ${escapeHtml(formatarMoeda(p.trocoPara))} (Devolver: ${escapeHtml(formatarMoeda(p.trocoPara - p.valor))})</div>`
+                ? `<div style="font-size: 10px; padding-left: 8px;">Troco p/ ${escapeHtml(formatarMoeda(p.trocoPara))} (Devolver: ${escapeHtml(formatarMoeda(Math.max(0, p.trocoPara - p.valor)))})</div>`
                 : ''
             }
           `
@@ -264,7 +266,7 @@ export function imprimirComanda(pedido: Pedido, empresa?: Empresa | null) {
           <div class="bold">FORMA DE PAGAMENTO: ${escapeHtml(pedido.formaPagamentoPrevista)}</div>
           ${
             pedido.trocoPara && pedido.formaPagamentoPrevista === 'DINHEIRO'
-              ? `<div class="box-aviso">LEVAR TROCO P/ ${escapeHtml(formatarMoeda(pedido.trocoPara))} (TROCO: ${escapeHtml(formatarMoeda(pedido.trocoPara - pedido.total))})</div>`
+              ? `<div class="box-aviso">LEVAR TROCO P/ ${escapeHtml(formatarMoeda(pedido.trocoPara))} (TROCO: ${escapeHtml(formatarMoeda(Math.max(0, pedido.trocoPara - pedido.total)))})</div>`
               : ''
           }
         `

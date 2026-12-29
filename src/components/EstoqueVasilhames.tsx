@@ -30,6 +30,7 @@ import { ModuloHeader } from './ModuloHeader';
 import { MainTab } from './Navbar';
 import { TopBarActions, TopBarTabs } from './TopBarPortal';
 import { SegmentedTabs, TabItem } from './SegmentedTabs';
+import { useFeedback } from './FeedbackSystem';
 
 interface Props {
   produtos: Produto[];
@@ -54,10 +55,10 @@ export const EstoqueVasilhames: React.FC<Props> = ({
   pedidosEntreguesCount = 0,
   onEstoqueAtualizado,
 }) => {
+  const { toast } = useFeedback();
   const [balanco, setBalanco] = useState<any>(null);
   const [carregando, setCarregando] = useState(false);
   const [ajustandoId, setAjustandoId] = useState<string | null>(null);
-  const [modalImportar, setModalImportar] = useState(false);
   const [modalAjusteAberto, setModalAjusteAberto] = useState(false);
   const [subTab, setSubTab] = useState<'catalogo' | 'historico' | 'pendencias'>('catalogo');
   const [buscaEstoque, setBuscaEstoque] = useState('');
@@ -94,9 +95,12 @@ export const EstoqueVasilhames: React.FC<Props> = ({
       if (res.ok) {
         const data = await res.json();
         setBalanco(data);
+      } else {
+        const err = await res.json().catch(() => ({}));
+        toast.erro(err.error || 'Falha ao carregar balanço de vasilhames.');
       }
-    } catch (e) {
-      console.error(e);
+    } catch (e: any) {
+      toast.erro(e?.message || 'Erro de conexão ao carregar balanço de vasilhames.');
     } finally {
       setCarregando(false);
     }
@@ -109,9 +113,12 @@ export const EstoqueVasilhames: React.FC<Props> = ({
       if (res.ok) {
         const data = await res.json();
         setMovimentacoes(data);
+      } else {
+        const err = await res.json().catch(() => ({}));
+        toast.erro(err.error || 'Falha ao carregar histórico de movimentações.');
       }
-    } catch (e) {
-      console.error(e);
+    } catch (e: any) {
+      toast.erro(e?.message || 'Erro de conexão ao carregar movimentações.');
     } finally {
       setCarregandoMovs(false);
     }
@@ -124,9 +131,12 @@ export const EstoqueVasilhames: React.FC<Props> = ({
       if (res.ok) {
         const data = await res.json();
         setPendenciasClientes(data);
+      } else {
+        const err = await res.json().catch(() => ({}));
+        toast.erro(err.error || 'Falha ao carregar pendências de vasilhames.');
       }
-    } catch (e) {
-      console.error(e);
+    } catch (e: any) {
+      toast.erro(e?.message || 'Erro de conexão ao carregar pendências.');
     } finally {
       setCarregandoPendencias(false);
     }
@@ -156,30 +166,35 @@ export const EstoqueVasilhames: React.FC<Props> = ({
         }),
       });
 
-      if (res.ok) {
-        const snapshot = {
-          clienteNome: pendenciaSelecionada.clienteNome,
-          telefone: pendenciaSelecionada.telefone,
-          tipoVasilhame: pendenciaSelecionada.tipoVasilhame,
-          quantidadeDevolvida: qtdLiquidar,
-          pendenteAnterior: Number(pendenciaSelecionada.quantidadePendente || 0),
-          pendenteAtual: Math.max(0, Number(pendenciaSelecionada.quantidadePendente || 0) - qtdLiquidar),
-          motivo: motivoLiquidar || 'Devolução física de casco na base / portaria',
-          operador: usuarioLogado?.nome || 'Operador de Base',
-        };
-        setModalLiquidarAberto(false);
-        setPendenciaSelecionada(null);
-        setMotivoLiquidar('');
-        onEstoqueAtualizado();
-        await carregarBalanco();
-        await carregarMovimentacoes();
-        await carregarPendencias();
-        if (imprimirReciboCasco) {
-          imprimirReciboDevolucaoCasco(snapshot);
-        }
+      if (!res.ok) {
+        const err = await res.json().catch(() => ({}));
+        toast.erro(err.error || 'Não foi possível registrar a devolução do vasilhame.');
+        return;
       }
-    } catch (err) {
-      console.error('Erro ao liquidar pendência:', err);
+
+      const snapshot = {
+        clienteNome: pendenciaSelecionada.clienteNome,
+        telefone: pendenciaSelecionada.telefone,
+        tipoVasilhame: pendenciaSelecionada.tipoVasilhame,
+        quantidadeDevolvida: qtdLiquidar,
+        pendenteAnterior: Number(pendenciaSelecionada.quantidadePendente || 0),
+        pendenteAtual: Math.max(0, Number(pendenciaSelecionada.quantidadePendente || 0) - qtdLiquidar),
+        motivo: motivoLiquidar || 'Devolução física de casco na base / portaria',
+        operador: usuarioLogado?.nome || 'Operador de Base',
+      };
+      setModalLiquidarAberto(false);
+      setPendenciaSelecionada(null);
+      setMotivoLiquidar('');
+      toast.sucesso('Devolução de vale-casco registrada com sucesso!');
+      onEstoqueAtualizado();
+      await carregarBalanco();
+      await carregarMovimentacoes();
+      await carregarPendencias();
+      if (imprimirReciboCasco) {
+        imprimirReciboDevolucaoCasco(snapshot);
+      }
+    } catch (err: any) {
+      toast.erro(err?.message || 'Erro de conexão ao liquidar pendência.');
     } finally {
       setSalvandoLiquidacao(false);
     }
@@ -204,21 +219,27 @@ export const EstoqueVasilhames: React.FC<Props> = ({
         }),
       });
 
-      if (res.ok) {
-        setModalAjusteAberto(false);
-        setFormMotivo('');
-        onEstoqueAtualizado();
-        await carregarBalanco();
-        await carregarMovimentacoes();
+      if (!res.ok) {
+        const err = await res.json().catch(() => ({}));
+        toast.erro(err.error || 'Não foi possível salvar o ajuste de estoque.');
+        return;
       }
-    } catch (err) {
-      console.error('Erro ao salvar ajuste de estoque:', err);
+
+      setModalAjusteAberto(false);
+      setFormMotivo('');
+      toast.sucesso('Ajuste de estoque registrado!');
+      onEstoqueAtualizado();
+      await carregarBalanco();
+      await carregarMovimentacoes();
+    } catch (err: any) {
+      toast.erro(err?.message || 'Erro de conexão ao salvar ajuste de estoque.');
     } finally {
       setSalvandoAjuste(false);
     }
   };
 
   const alterarEstoque = async (produto: Produto, campo: 'cheio' | 'vazio', delta: number) => {
+    if (ajustandoId === produto.id) return;
     setAjustandoId(produto.id);
     try {
       const novoCheio = campo === 'cheio' ? Math.max(0, produto.estoqueCheio + delta) : produto.estoqueCheio;
@@ -236,9 +257,12 @@ export const EstoqueVasilhames: React.FC<Props> = ({
       if (res.ok) {
         onEstoqueAtualizado();
         await carregarBalanco();
+      } else {
+        const err = await res.json().catch(() => ({}));
+        toast.erro(err.error || 'Não foi possível ajustar o estoque deste item.');
       }
-    } catch (e) {
-      console.error(e);
+    } catch (e: any) {
+      toast.erro(e?.message || 'Erro de conexão ao ajustar estoque.');
     } finally {
       setAjustandoId(null);
     }
@@ -251,9 +275,12 @@ export const EstoqueVasilhames: React.FC<Props> = ({
       });
       if (res.ok) {
         onEstoqueAtualizado();
+      } else {
+        const err = await res.json().catch(() => ({}));
+        toast.erro(err.error || 'Falha ao atualizar favorito.');
       }
-    } catch (e) {
-      console.error(e);
+    } catch (e: any) {
+      toast.erro(e?.message || 'Erro de conexão ao atualizar favorito.');
     }
   };
 
@@ -583,8 +610,9 @@ export const EstoqueVasilhames: React.FC<Props> = ({
                     <td className="py-1.5 px-3 text-center">
                       <div className="inline-flex items-center gap-1 bg-emerald-50 border border-emerald-200 px-1.5 py-0.5 rounded-lg">
                         <button
+                          disabled={ajustandoId === prod.id}
                           onClick={() => alterarEstoque(prod, 'cheio', -1)}
-                          className="p-0.5 text-emerald-800 hover:bg-emerald-200 rounded"
+                          className="p-0.5 text-emerald-800 hover:bg-emerald-200 rounded disabled:opacity-40"
                         >
                           <Minus className="w-3 h-3" />
                         </button>
@@ -592,8 +620,9 @@ export const EstoqueVasilhames: React.FC<Props> = ({
                           {prod.estoqueCheio}
                         </span>
                         <button
+                          disabled={ajustandoId === prod.id}
                           onClick={() => alterarEstoque(prod, 'cheio', 1)}
-                          className="p-0.5 text-emerald-800 hover:bg-emerald-200 rounded"
+                          className="p-0.5 text-emerald-800 hover:bg-emerald-200 rounded disabled:opacity-40"
                         >
                           <Plus className="w-3 h-3" />
                         </button>
@@ -604,8 +633,9 @@ export const EstoqueVasilhames: React.FC<Props> = ({
                       {prod.tipoVasilhame !== 'NENHUM' ? (
                         <div className="inline-flex items-center gap-1 bg-amber-50 border border-amber-200 px-1.5 py-0.5 rounded-lg">
                           <button
+                            disabled={ajustandoId === prod.id}
                             onClick={() => alterarEstoque(prod, 'vazio', -1)}
-                            className="p-0.5 text-amber-800 hover:bg-amber-200 rounded"
+                            className="p-0.5 text-amber-800 hover:bg-amber-200 rounded disabled:opacity-40"
                           >
                             <Minus className="w-3 h-3" />
                           </button>
@@ -613,8 +643,9 @@ export const EstoqueVasilhames: React.FC<Props> = ({
                             {prod.estoqueVazio}
                           </span>
                           <button
+                            disabled={ajustandoId === prod.id}
                             onClick={() => alterarEstoque(prod, 'vazio', 1)}
-                            className="p-0.5 text-amber-800 hover:bg-amber-200 rounded"
+                            className="p-0.5 text-amber-800 hover:bg-amber-200 rounded disabled:opacity-40"
                           >
                             <Plus className="w-3 h-3" />
                           </button>

@@ -160,6 +160,11 @@ export const DashboardGerente: React.FC<Props> = ({
     }>
   >([]);
 
+  const pedidosChaveSync = useMemo(
+    () => pedidos.map((p) => `${p.id}:${p.status}:${p.total}`).join('|'),
+    [pedidos]
+  );
+
   useEffect(() => {
     let ativo = true;
     fetch('/api/financeiro/recebimentos-fiado')
@@ -171,7 +176,7 @@ export const DashboardGerente: React.FC<Props> = ({
     return () => {
       ativo = false;
     };
-  }, [pedidos.length]);
+  }, [pedidosChaveSync]);
 
   const recebimentosFiadoPeriodo = useMemo(() => {
     const agora = new Date();
@@ -576,23 +581,31 @@ export const DashboardGerente: React.FC<Props> = ({
       'Itens_Descricao',
     ];
 
-    const linhas = pedidosFiltradosPeriodo.map((p) => {
+    const escaparCsv = (v: unknown) => `"${String(v ?? '').replace(/"/g, '""')}"`;
+
+    const linhas = pedidosTabela.map((p) => {
       const itensStr = p.itens.map((it) => `${it.quantidade}x ${it.nomeProduto}`).join(' | ');
+      const formaStr =
+        p.pagamentosRealizados && p.pagamentosRealizados.length > 0
+          ? p.pagamentosRealizados.map((pg) => `${pg.forma}:${pg.valor.toFixed(2)}`).join(' + ')
+          : p.pagamentosPrevistos && p.pagamentosPrevistos.length > 0
+          ? p.pagamentosPrevistos.map((pg) => `${pg.forma}:${pg.valor.toFixed(2)}`).join(' + ')
+          : p.formaPagamentoRealizada || p.formaPagamentoPrevista;
       return [
         p.codigo,
         new Date(p.criadoEm).toLocaleString('pt-BR'),
-        `"${p.cliente?.nome || ''}"`,
-        `"${p.cliente?.telefone || ''}"`,
-        `"${p.cliente?.endereco || ''}, ${p.cliente?.numero || ''}"`,
-        `"${p.cliente?.bairroNome || ''}"`,
+        escaparCsv(p.cliente?.nome || ''),
+        escaparCsv(p.cliente?.telefone || ''),
+        escaparCsv(`${p.cliente?.endereco || ''}, ${p.cliente?.numero || ''}`),
+        escaparCsv(p.cliente?.bairroNome || ''),
         p.status,
-        `"${p.entregadorNome || 'Nenhum'}"`,
-        p.formaPagamentoRealizada || p.formaPagamentoPrevista,
+        escaparCsv(p.entregadorNome || 'Nenhum'),
+        escaparCsv(formaStr),
         p.subtotal.toFixed(2),
         p.taxaEntrega.toFixed(2),
         p.desconto.toFixed(2),
         p.total.toFixed(2),
-        `"${itensStr}"`,
+        escaparCsv(itensStr),
       ].join(';');
     });
 
@@ -605,6 +618,7 @@ export const DashboardGerente: React.FC<Props> = ({
     document.body.appendChild(link);
     link.click();
     document.body.removeChild(link);
+    URL.revokeObjectURL(url);
   };
 
   const tabsGerente = useMemo<TabItem<TabGerente>[]>(() => {
@@ -1332,7 +1346,16 @@ export const DashboardGerente: React.FC<Props> = ({
                 </div>
                 <div className="flex justify-between pt-2 border-t border-slate-300 text-sm font-black text-slate-950">
                   <span>TOTAL CONCILIADO</span>
-                  <span>R$ {kpis.totalVendas.toFixed(2)}</span>
+                  <span>
+                    R${' '}
+                    {(
+                      kpis.porFormaPagamento.DINHEIRO.total +
+                      kpis.porFormaPagamento.PIX.total +
+                      kpis.porFormaPagamento.CARTAO_DEBITO.total +
+                      kpis.porFormaPagamento.CARTAO_CREDITO.total +
+                      kpis.porFormaPagamento.A_PRAZO_FIADO.total
+                    ).toFixed(2)}
+                  </span>
                 </div>
               </div>
             </div>

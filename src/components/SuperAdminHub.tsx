@@ -1,4 +1,4 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useRef } from 'react';
 import {
   AlertTriangle,
   ArrowRight,
@@ -353,10 +353,17 @@ export const SuperAdminHub: React.FC<SuperAdminHubProps> = ({
 
     setModalAberto(true);
 
+    if (adminFetchAbortRef.current) {
+      adminFetchAbortRef.current.abort();
+    }
+    const controller = new AbortController();
+    adminFetchAbortRef.current = controller;
+
     try {
       setCarregandoAdminEdicao(true);
       const token = localStorage.getItem('delivery_auth_token');
       const res = await fetch(`/api/empresas/${emp.id}/admin`, {
+        signal: controller.signal,
         headers: {
           'Content-Type': 'application/json',
           ...(token ? { Authorization: `Bearer ${token}` } : {}),
@@ -484,7 +491,17 @@ export const SuperAdminHub: React.FC<SuperAdminHubProps> = ({
       `admin@${cleanFantasia || 'empresa'}.com.br`
     ).toLowerCase();
 
-    if (!empresaEditando && (!emailAdminFinal || !emailAdminFinal.includes('@') || !emailAdminFinal.includes('.'))) {
+    if (formAdminSenha.trim() && formAdminSenha.trim().length < 6) {
+      await priorityAlert({
+        titulo: 'Senha Muito Curta',
+        mensagem: 'A senha do administrador deve ter pelo menos 6 caracteres.',
+        nivel: 'alerta',
+      });
+      setAbaAtivaModal('admin');
+      return;
+    }
+
+    if ((!emailAdminFinal || !emailAdminFinal.includes('@') || !emailAdminFinal.includes('.'))) {
       await priorityAlert({
         titulo: 'E-mail de Acesso Obrigatório',
         mensagem:
@@ -589,10 +606,16 @@ Olá *${cred.nome}*, seu acesso de Administrador Master para a empresa *${cred.e
 Em caso de dúvidas, estamos à disposição!`;
   };
 
-  const handleCopiarCredenciais = (cred: any) => {
+  const adminFetchAbortRef = useRef<AbortController | null>(null);
+
+  const handleCopiarCredenciais = async (cred: any) => {
     const texto = gerarTextoCredenciais(cred);
-    navigator.clipboard.writeText(texto);
-    setCopiadoFeedback(true);
+    try {
+      await navigator.clipboard.writeText(texto);
+      setCopiadoFeedback(true);
+    } catch {
+      toast.aviso('Não foi possível copiar automaticamente neste navegador.');
+    }
     setTimeout(() => setCopiadoFeedback(false), 3000);
   };
 
@@ -1695,7 +1718,19 @@ Em caso de dúvidas, estamos à disposição!`;
                       </div>
                       <select
                         value={formPlano}
-                        onChange={(e) => setFormPlano(e.target.value as PlanoEmpresa)}
+                        onChange={(e) => {
+                          const novoPlano = e.target.value as PlanoEmpresa;
+                          setFormPlano(novoPlano);
+                          if (!empresaEditando) {
+                            const preset = PLANOS_PRESETS[novoPlano];
+                            if (preset) {
+                              setFormValorMensalidade(preset.valorMensalidade);
+                              setFormLimiteUsuarios(preset.limiteUsuarios);
+                              setFormLimitePedidosMes(preset.limitePedidosMes);
+                              setFormModulosAtivos([...preset.modulos]);
+                            }
+                          }
+                        }}
                         className="w-full px-3 py-2 bg-slate-950 border border-slate-700 rounded-xl text-white text-xs focus:outline-none focus:ring-2 focus:ring-amber-500"
                       >
                         <option value="BASICO">Básico (Até 5 usuários / R$ 99/mês)</option>

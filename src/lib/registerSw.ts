@@ -1,6 +1,6 @@
 export function registerServiceWorker() {
   if (typeof window !== 'undefined' && 'serviceWorker' in navigator) {
-    window.addEventListener('load', () => {
+    const registrar = () => {
       navigator.serviceWorker
         .register('/sw.js')
         .then((registration) => {
@@ -9,6 +9,12 @@ export function registerServiceWorker() {
         .catch((err) => {
           console.warn('[PWA] Aviso ao registrar ServiceWorker:', err);
         });
-    });
+    };
+
+    if (document.readyState === 'complete') {
+      registrar();
+    } else {
+      window.addEventListener('load', registrar, { once: true });
+    }
   }
 }

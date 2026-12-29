@@ -64,12 +64,14 @@ export const EstoqueGeralModulo: React.FC<Props> = ({
   const [quantidadeMovimento, setQuantidadeMovimento] = useState<number>(1);
   const [motivoMovimento, setMotivoMovimento] = useState('');
   const [salvandoMovimento, setSalvandoMovimento] = useState(false);
+  const [erroModalMovimento, setErroModalMovimento] = useState<string | null>(null);
 
   // Histórico de movimentações
   const [historicoMovimentos, setHistoricoMovimentos] = useState<MovimentacaoEstoque[]>([]);
   const [abaHistorico, setAbaHistorico] = useState(false);
 
   const carregarHistorico = async () => {
+    setCarregando(true);
     try {
       const res = await fetch('/api/estoque/movimentacoes?limit=50', {
         headers: {
@@ -82,6 +84,8 @@ export const EstoqueGeralModulo: React.FC<Props> = ({
       }
     } catch (err) {
       console.error('Erro ao carregar movimentações:', err);
+    } finally {
+      setCarregando(false);
     }
   };
 
@@ -94,6 +98,7 @@ export const EstoqueGeralModulo: React.FC<Props> = ({
     setTipoMovimento(tipo);
     setQuantidadeMovimento(1);
     setMotivoMovimento('');
+    setErroModalMovimento(null);
     setModalAberto(true);
   };
 
@@ -106,7 +111,7 @@ export const EstoqueGeralModulo: React.FC<Props> = ({
     }
 
     setSalvandoMovimento(true);
-    setErro(null);
+    setErroModalMovimento(null);
 
     try {
       const res = await fetch('/api/estoque/movimentar', {
@@ -138,7 +143,7 @@ export const EstoqueGeralModulo: React.FC<Props> = ({
       if (onEstoqueAtualizado) onEstoqueAtualizado();
       await carregarHistorico();
     } catch (err: any) {
-      setErro(err.message || 'Erro ao movimentar estoque');
+      setErroModalMovimento(err.message || 'Erro ao movimentar estoque');
     } finally {
       setSalvandoMovimento(false);
     }
@@ -171,7 +176,7 @@ export const EstoqueGeralModulo: React.FC<Props> = ({
     { id: 'TODOS', label: 'Todos os Itens', badge: totalItens },
     { id: 'INSUMO', label: '🌾 Insumos & Matérias-Primas', badge: totalInsumos },
     { id: 'PRODUTO_FINAL', label: '🥟 Produtos Finais / Salgados', badge: totalProdutosFinais },
-    { id: 'REVENDA', label: '🛒 Revenda & Outros' },
+    { id: 'REVENDA', label: '🛒 Revenda & Outros', badge: produtos.filter((p) => p.tipoItem === 'REVENDA' || p.tipoItem === undefined).length },
     { id: 'BAIXO', label: '⚠️ Estoque Baixo / Zerado', badge: totalBaixoEstoque },
   ];
 
@@ -361,9 +366,20 @@ export const EstoqueGeralModulo: React.FC<Props> = ({
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-slate-100">
-                  {historicoMovimentos.map((mov) => {
-                    const isEntrada = mov.tipoMovimentacao === 'ENTRADA' || mov.tipoMovimentacao === 'CANCELAMENTO_ESTORNO';
-                    const isSaida = mov.tipoMovimentacao === 'SAIDA_VENDA' || mov.tipoMovimentacao === 'DEVOLUCAO_AVARIA';
+                  {historicoMovimentos
+                    .filter((mov) => !busca.trim() || mov.produtoNome.toLowerCase().includes(busca.toLowerCase()) || (mov.motivo || '').toLowerCase().includes(busca.toLowerCase()))
+                    .map((mov) => {
+                    const isEntrada =
+                      mov.tipoMovimentacao === 'ENTRADA' ||
+                      mov.tipoMovimentacao === 'CANCELAMENTO_ESTORNO' ||
+                      mov.tipoMovimentacao === 'RETORNO_ROTA' ||
+                      mov.estoqueCheioAtual > mov.estoqueCheioAnterior;
+                    const isSaida =
+                      mov.tipoMovimentacao === 'SAIDA_VENDA' ||
+                      mov.tipoMovimentacao === 'DEVOLUCAO_AVARIA' ||
+                      mov.tipoMovimentacao === 'CONSUMO_PRODUCAO' ||
+                      mov.tipoMovimentacao === 'DESPACHO_ROTA' ||
+                      mov.estoqueCheioAtual < mov.estoqueCheioAnterior;
 
                     return (
                       <tr key={mov.id} className="hover:bg-slate-50/80 transition-colors">
@@ -551,6 +567,32 @@ export const EstoqueGeralModulo: React.FC<Props> = ({
             </div>
 
             <form onSubmit={handleSalvarMovimentacao} className="p-4 space-y-4">
+              {erroModalMovimento && (
+                <div className="p-2.5 bg-rose-50 border border-rose-200 text-rose-800 rounded-xl flex items-center gap-2 text-xs">
+                  <AlertCircle className="w-4 h-4 shrink-0 text-rose-600" />
+                  <span>{erroModalMovimento}</span>
+                </div>
+              )}
+
+              {/* Seleção de Produto */}
+              <div>
+                <label className="block text-xs font-bold text-slate-700 mb-1">Produto *</label>
+                <select
+                  value={produtoMovimento.id}
+                  onChange={(e) => {
+                    const encontrado = produtos.find((p) => p.id === e.target.value);
+                    if (encontrado) setProdutoMovimento(encontrado);
+                  }}
+                  className="w-full text-xs bg-slate-50 border border-slate-300 rounded-xl px-3 py-2 text-slate-800 font-semibold focus:outline-none focus:ring-2 focus:ring-amber-500"
+                >
+                  {produtos.map((p) => (
+                    <option key={p.id} value={p.id}>
+                      {p.nome} (Saldo: {p.estoqueCheio ?? 0} {p.unidadeMedida || 'UN'})
+                    </option>
+                  ))}
+                </select>
+              </div>
+
               {/* Produto Info */}
               <div className="p-3 bg-slate-50 rounded-xl border border-slate-200 text-xs space-y-1">
                 <div className="flex items-center justify-between">

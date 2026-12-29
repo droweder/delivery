@@ -80,34 +80,41 @@ export const AberturaTurnoModal: React.FC<Props> = ({
 
   // Veículos disponíveis
   const veiculosDisponiveis = useMemo(() => {
-    return veiculos.filter(
-      (v) => v.status === 'DISPONIVEL' || v.id === veiculoId
-    );
-  }, [veiculos, veiculoId]);
+    return veiculos.filter((v) => v.status === 'DISPONIVEL');
+  }, [veiculos]);
 
   useEffect(() => {
     if (isOpen) {
       setErrorMsg('');
-      if (entregadoresSemTurno.length > 0 && !entregadorId) {
+      setTrocoInicial('100');
+      setObservacoes('');
+      setMotivoAssumir('');
+      setObsAssumir('');
+      setModo('abrir');
+      if (entregadoresSemTurno.length > 0) {
         setEntregadorId(entregadoresSemTurno[0].id);
-      } else if (entregadores.length > 0 && !entregadorId) {
-        setEntregadorId(entregadores[0].id);
+        setEntregadorAssumindoId(entregadoresSemTurno[0].id);
+      } else {
+        setEntregadorId('');
+        setEntregadorAssumindoId('');
       }
 
-      if (veiculosDisponiveis.length > 0 && !veiculoId) {
+      if (veiculosDisponiveis.length > 0) {
         const v = veiculosDisponiveis[0];
         setVeiculoId(v.id);
         setKmInicial(v.kmAtual.toString());
+      } else {
+        setVeiculoId('');
+        setKmInicial('');
       }
 
-      if (turnosAtivos.length > 0 && !turnoAssumirId) {
+      if (turnosAtivos.length > 0) {
         setTurnoAssumirId(turnosAtivos[0].id);
-      }
-      if (entregadoresSemTurno.length > 0 && !entregadorAssumindoId) {
-        setEntregadorAssumindoId(entregadoresSemTurno[0].id);
+      } else {
+        setTurnoAssumirId('');
       }
     }
-  }, [isOpen, entregadores, veiculos, entregadoresSemTurno, turnosAtivos]);
+  }, [isOpen]);
 
   // Atualiza KM inicial ao mudar veículo
   const handleVeiculoChange = (id: string) => {
@@ -154,9 +161,12 @@ export const AberturaTurnoModal: React.FC<Props> = ({
         motivo: `O colaborador "${colabSel.nome}" está com status "${colabSel.status}". Somente colaboradores ATIVOS podem abrir turno.`,
       };
     }
+    const hojeLocal = (() => {
+      const d = new Date();
+      return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
+    })();
     if (colabSel.dataDemissao) {
-      const hoje = new Date().toISOString().slice(0, 10);
-      if (colabSel.dataDemissao <= hoje) {
+      if (colabSel.dataDemissao <= hojeLocal) {
         return {
           apto: false,
           motivo: `Colaborador desligado/demitido em ${colabSel.dataDemissao}.`,
@@ -179,8 +189,7 @@ export const AberturaTurnoModal: React.FC<Props> = ({
         motivo: `Colaborador "${colabSel.nome}" não possui data de validade da CNH informada.`,
       };
     }
-    const hojeStr = new Date().toISOString().slice(0, 10);
-    if (validade < hojeStr) {
+    if (validade < hojeLocal) {
       return {
         apto: false,
         motivo: `CNH do colaborador "${colabSel.nome}" está vencida desde ${validade}.`,
@@ -236,13 +245,48 @@ export const AberturaTurnoModal: React.FC<Props> = ({
         motivo: `O colaborador "${colabAssumindoSel.nome}" está com status "${colabAssumindoSel.status}". Somente colaboradores ATIVOS podem assumir turno.`,
       };
     }
+    const hojeLocal = (() => {
+      const d = new Date();
+      return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
+    })();
+    if (colabAssumindoSel.dataDemissao && colabAssumindoSel.dataDemissao <= hojeLocal) {
+      return {
+        apto: false,
+        motivo: `Colaborador "${colabAssumindoSel.nome}" desligado/demitido em ${colabAssumindoSel.dataDemissao}.`,
+      };
+    }
+    const cnhNum = (colabAssumindoSel.cnh || entregadorAssumindoSel.cnh || '').trim();
+    if (!cnhNum) {
+      return {
+        apto: false,
+        motivo: `Colaborador "${colabAssumindoSel.nome}" não possui número de CNH cadastrado.`,
+      };
+    }
     const validade = colabAssumindoSel.validadeCnh || entregadorAssumindoSel.validadeCnh || '';
-    const hojeStr = new Date().toISOString().slice(0, 10);
-    if (!validade || validade < hojeStr) {
+    if (!validade || validade < hojeLocal) {
       return {
         apto: false,
         motivo: `A CNH do colaborador "${colabAssumindoSel.nome}" está vencida ou não cadastrada.`,
       };
+    }
+    const vecTurno = veiculos.find((v) => v.id === turnoSelAssumir.veiculoId);
+    if (vecTurno) {
+      const modelo = (vecTurno.modelo || '').toLowerCase();
+      const tipo = (vecTurno.tipo || '').toUpperCase();
+      const isMoto = tipo === 'MOTO' || modelo.includes('moto') || modelo.includes('fan') || modelo.includes('titan') || modelo.includes('cg') || modelo.includes('fazer') || modelo.includes('bros') || modelo.includes('factor') || modelo.includes('pcx') || modelo.includes('biz');
+      const cat = (colabAssumindoSel.categoriaCnh || entregadorAssumindoSel.categoriaCnh || '').toUpperCase();
+      if (isMoto && !cat.includes('A')) {
+        return {
+          apto: false,
+          motivo: `A CNH do colaborador (Cat. ${cat || 'N/A'}) não possui Categoria A exigida para moto.`,
+        };
+      }
+      if (!isMoto && !['B', 'C', 'D', 'E'].some((c) => cat.includes(c))) {
+        return {
+          apto: false,
+          motivo: `A CNH do colaborador (Cat. ${cat || 'N/A'}) não possui Categoria B para veículo de 4 rodas.`,
+        };
+      }
     }
 
     return { apto: true };

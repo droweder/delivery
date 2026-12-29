@@ -53,10 +53,37 @@ export const AbaHistoricoJornadas: React.FC<Props> = ({ turnos, buscaExterno, on
   const kmTotal = turnosFiltrados.reduce((acc, t) => acc + (t.kmRodados || 0), 0);
   const entregasTotal = turnosFiltrados.reduce((acc, t) => acc + (t.totalEntregasRealizadas || 0), 0);
   const trocoTotal = turnosFiltrados.reduce((acc, t) => acc + (t.trocoInicial || 0), 0);
-  const turnosAtivosCount = turnos.filter((t) => t.status === 'EM_ANDAMENTO').length;
+  const turnosAtivos = turnos.filter((t) => t.status === 'EM_ANDAMENTO');
+  const turnosAtivosCount = turnosAtivos.length;
+  const hojeLocal = new Date().toLocaleDateString('pt-BR');
+  const turnosEsquecidos = turnosAtivos.filter((t) => {
+    const horas = (Date.now() - new Date(t.dataHoraAbertura).getTime()) / 3600000;
+    const diaAbertura = new Date(t.dataHoraAbertura).toLocaleDateString('pt-BR');
+    return horas >= 12 || diaAbertura !== hojeLocal;
+  });
 
   return (
     <div className="space-y-4 animate-fade-in">
+      {turnosEsquecidos.length > 0 && (
+        <div className="p-3 rounded-2xl bg-amber-50 dark:bg-amber-950/60 border border-amber-300 dark:border-amber-800 text-amber-950 dark:text-amber-200 text-xs flex flex-wrap items-center justify-between gap-2">
+          <div className="flex items-center gap-2">
+            <AlertTriangle className="w-4 h-4 text-amber-600 shrink-0" />
+            <span>
+              <strong>{turnosEsquecidos.length} turno(s) aberto(s) há mais de 12h ou de dias anteriores:</strong>{' '}
+              {turnosEsquecidos.map((t) => `${t.entregadorNome} (${formatarDataHora(t.dataHoraAbertura)})`).join(', ')}.
+            </span>
+          </div>
+          {onIrParaAcerto && (
+            <button
+              type="button"
+              onClick={onIrParaAcerto}
+              className="px-3 py-1.5 rounded-xl bg-amber-600 hover:bg-amber-700 text-white font-black text-xs cursor-pointer"
+            >
+              Encerrar no Acerto
+            </button>
+          )}
+        </div>
+      )}
       {/* Ações no TopBar */}
       <TopBarActions>
         {buscaExterno === undefined && (

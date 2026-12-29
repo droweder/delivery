@@ -74,17 +74,20 @@ export const DespachoKanban: React.FC<Props> = ({
   onAbrirTurnoModal,
 }) => {
   const { toast, confirmDialog, promptDialog, priorityAlert } = useFeedback();
-  const { empresa } = useModules();
+  const { empresa, hasModule } = useModules();
+  const temFrota = hasModule('frota_jornadas');
+  const temGps = hasModule('app_entregador_gps');
   const [selecionados, setSelecionados] = useState<string[]>([]);
 
-  // Regra: O atendente de caixa só pode escolher entregador que estiver com turno aberto!
+  // Quando frota_jornadas está ativo, restringe a entregadores com turno aberto; caso contrário libera todos os entregadores da loja.
   const entregadoresComTurnoAberto = React.useMemo(() => {
+    if (!temFrota) return entregadores;
     return entregadores.filter((e) => {
       if (e.turnoAtivoId) return true;
       if (turnos && turnos.some((t) => t.entregadorId === e.id && t.status === 'EM_ANDAMENTO')) return true;
       return false;
     });
-  }, [entregadores, turnos]);
+  }, [entregadores, turnos, temFrota]);
 
   const [entregadorDestino, setEntregadorDestino] = useState<string>(entregadoresComTurnoAberto[0]?.id || '');
   const [imprimirComanda, setImprimirComanda] = useState(() => {
@@ -207,7 +210,7 @@ export const DespachoKanban: React.FC<Props> = ({
       });
       if (!res.ok) {
         const err = await res.json().catch(() => ({}));
-        throw new Error(err.erro || 'Falha ao estornar baixa do pedido');
+        throw new Error(err.error || err.erro || 'Falha ao estornar baixa do pedido');
       }
       toast.sucesso(`Entrega do pedido ${pedido.codigo} estornada.`);
       onPedidoAtualizado();
@@ -259,7 +262,11 @@ export const DespachoKanban: React.FC<Props> = ({
       return;
     }
     if (!entregadorDestino || entregadoresComTurnoAberto.length === 0) {
-      toast.aviso('O operador só pode escolher e despachar pedidos para entregadores com turno aberto no momento.');
+      toast.aviso(
+        temFrota
+          ? 'O operador só pode escolher e despachar pedidos para entregadores com turno aberto no momento.'
+          : 'Cadastre pelo menos um entregador para despachar pedidos.'
+      );
       return;
     }
     const escolhidos = pedidos.filter((p) => selecionados.includes(p.id));
@@ -324,7 +331,7 @@ export const DespachoKanban: React.FC<Props> = ({
         </div>
 
         {/* Botão Abertura e Assunção de Turnos */}
-        {onAbrirTurnoModal && (
+        {temFrota && onAbrirTurnoModal && (
           <button
             type="button"
             onClick={onAbrirTurnoModal}
@@ -337,17 +344,19 @@ export const DespachoKanban: React.FC<Props> = ({
         )}
 
         {/* Botão Rastreamento GPS */}
-        <button
-          id="btn-rastreamento-gps"
-          onClick={() => {
-            setEntregadorRastrearId(undefined);
-            setModalRastreamentoAberto(true);
-          }}
-          className="flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-sky-600 hover:bg-sky-500 text-white text-xs font-bold shadow-xs transition-all cursor-pointer active:scale-95 shrink-0"
-        >
-          <Navigation className="w-3.5 h-3.5 animate-pulse" />
-          <span>Rastreamento GPS</span>
-        </button>
+        {temGps && (
+          <button
+            id="btn-rastreamento-gps"
+            onClick={() => {
+              setEntregadorRastrearId(undefined);
+              setModalRastreamentoAberto(true);
+            }}
+            className="flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-sky-600 hover:bg-sky-500 text-white text-xs font-bold shadow-xs transition-all cursor-pointer active:scale-95 shrink-0"
+          >
+            <Navigation className="w-3.5 h-3.5 animate-pulse" />
+            <span>Rastreamento GPS</span>
+          </button>
+        )}
 
         {/* Filtro de Entregador */}
         <div className="flex items-center gap-1 shrink-0">
@@ -416,8 +425,8 @@ export const DespachoKanban: React.FC<Props> = ({
                 </>
               ) : (
                 <div className="flex items-center gap-1.5 px-3 py-1 rounded-lg bg-amber-100 border border-amber-300 text-amber-900 text-xs font-semibold">
-                  <span>⚠️ Nenhum entregador com turno aberto</span>
-                  {onAbrirTurnoModal && (
+                  <span>{temFrota ? '⚠️ Nenhum entregador com turno aberto' : '⚠️ Nenhum entregador cadastrado'}</span>
+                  {temFrota && onAbrirTurnoModal && (
                     <button
                       type="button"
                       onClick={onAbrirTurnoModal}
@@ -651,7 +660,7 @@ export const DespachoKanban: React.FC<Props> = ({
                         {formatarDataHora(pedido.despachadoEm)}
                       </span>
                       <div className="flex items-center gap-1.5 flex-wrap">
-                        {pedido.entregadorId && (
+                        {temGps && pedido.entregadorId && (
                           <button
                             onClick={() => {
                               setEntregadorRastrearId(pedido.entregadorId);

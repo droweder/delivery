@@ -63,41 +63,43 @@ export const ModalEditarPedido: React.FC<Props> = ({
   onImprimirComanda,
 }) => {
   const { toast, confirmDialog, priorityAlert } = useFeedback();
-  if (!isOpen || !pedido) return null;
 
   // Form State
-  const [status, setStatus] = useState<StatusPedido>(pedido.status);
-  const [entregadorId, setEntregadorId] = useState<string>(pedido.entregadorId || '');
+  const [status, setStatus] = useState<StatusPedido>(pedido?.status || 'PENDENTE');
+  const [entregadorId, setEntregadorId] = useState<string>(pedido?.entregadorId || '');
   
   // Cliente & Endereço
-  const [nomeCliente, setNomeCliente] = useState(pedido.cliente?.nome || '');
-  const [telefoneCliente, setTelefoneCliente] = useState(pedido.cliente?.telefone || '');
-  const [endereco, setEndereco] = useState(pedido.cliente?.endereco || '');
-  const [numero, setNumero] = useState(pedido.cliente?.numero || '');
-  const [complemento, setComplemento] = useState(pedido.cliente?.complemento || '');
-  const [bairroId, setBairroId] = useState(pedido.cliente?.bairroId || bairros[0]?.id || '');
-  const [referencia, setReferencia] = useState(pedido.cliente?.referencia || '');
+  const [nomeCliente, setNomeCliente] = useState(pedido?.cliente?.nome || '');
+  const [telefoneCliente, setTelefoneCliente] = useState(pedido?.cliente?.telefone || '');
+  const [endereco, setEndereco] = useState(pedido?.cliente?.endereco || '');
+  const [numero, setNumero] = useState(pedido?.cliente?.numero || '');
+  const [complemento, setComplemento] = useState(pedido?.cliente?.complemento || '');
+  const [bairroId, setBairroId] = useState(pedido?.cliente?.bairroId || bairros[0]?.id || '');
+  const [referencia, setReferencia] = useState(pedido?.cliente?.referencia || '');
 
   // Valores & Pagamento
-  const [taxaEntrega, setTaxaEntrega] = useState<number>(pedido.taxaEntrega || 0);
-  const [desconto, setDesconto] = useState<number>(pedido.desconto || 0);
-  const [formaPagamentoPrevista, setFormaPagamentoPrevista] = useState<FormaPagamento>(pedido.formaPagamentoPrevista);
-  const [formaPagamentoRealizada, setFormaPagamentoRealizada] = useState<FormaPagamento | undefined>(pedido.formaPagamentoRealizada);
-  const [trocoPara, setTrocoPara] = useState<string>(pedido.trocoPara ? String(pedido.trocoPara) : '');
-  const [valorRecebido, setValorRecebido] = useState<string>(pedido.valorRecebido ? String(pedido.valorRecebido) : '');
-  const [observacoes, setObservacoes] = useState<string>(pedido.observacoes || '');
+  const [taxaEntrega, setTaxaEntrega] = useState<number>(pedido?.taxaEntrega || 0);
+  const [desconto, setDesconto] = useState<number>(pedido?.desconto || 0);
+  const [formaPagamentoPrevista, setFormaPagamentoPrevista] = useState<FormaPagamento>(pedido?.formaPagamentoPrevista || 'DINHEIRO');
+  const [formaPagamentoRealizada, setFormaPagamentoRealizada] = useState<FormaPagamento | undefined>(pedido?.formaPagamentoRealizada);
+  const [trocoPara, setTrocoPara] = useState<string>(pedido?.trocoPara ? String(pedido.trocoPara) : '');
+  const [valorRecebido, setValorRecebido] = useState<string>(pedido?.valorRecebido ? String(pedido.valorRecebido) : '');
+  const [observacoes, setObservacoes] = useState<string>(pedido?.observacoes || '');
   const [motivoAjuste, setMotivoAjuste] = useState<string>('');
 
+  const formatLocalDate = (d: Date) =>
+    `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
+
   // Agendamento & Multi-Pagamento
-  const [tipoEntrega, setTipoEntrega] = useState<TipoEntrega>(pedido.tipoEntrega || 'IMEDIATA');
+  const [tipoEntrega, setTipoEntrega] = useState<TipoEntrega>(pedido?.tipoEntrega || 'IMEDIATA');
   const [dataEntregaAgendada, setDataEntregaAgendada] = useState<string>(() => {
-    if (pedido.dataHoraEntregaAgendada) {
-      return pedido.dataHoraEntregaAgendada.split('T')[0] || new Date().toISOString().split('T')[0];
+    if (pedido?.dataHoraEntregaAgendada) {
+      return pedido.dataHoraEntregaAgendada.split('T')[0] || formatLocalDate(new Date());
     }
-    return new Date().toISOString().split('T')[0];
+    return formatLocalDate(new Date());
   });
   const [horaEntregaAgendada, setHoraEntregaAgendada] = useState<string>(() => {
-    if (pedido.dataHoraEntregaAgendada) {
+    if (pedido?.dataHoraEntregaAgendada) {
       const parts = pedido.dataHoraEntregaAgendada.split('T');
       if (parts[1]) return parts[1].substring(0, 5);
     }
@@ -107,24 +109,24 @@ export const ModalEditarPedido: React.FC<Props> = ({
   });
 
   const [modoMultiploPagamento, setModoMultiploPagamento] = useState<boolean>(
-    Boolean(pedido.pagamentosPrevistos && pedido.pagamentosPrevistos.length > 1)
+    Boolean(pedido?.pagamentosPrevistos && pedido.pagamentosPrevistos.length > 1)
   );
   const [pagamentosMultiplos, setPagamentosMultiplos] = useState<PagamentoItem[]>(() => {
-    if (pedido.pagamentosPrevistos && pedido.pagamentosPrevistos.length > 0) {
+    if (pedido?.pagamentosPrevistos && pedido.pagamentosPrevistos.length > 0) {
       return pedido.pagamentosPrevistos.map((p) => ({ ...p }));
     }
     return [
       {
         id: 'pg_1',
-        forma: pedido.formaPagamentoPrevista,
-        valor: pedido.total,
-        trocoPara: pedido.trocoPara,
+        forma: pedido?.formaPagamentoPrevista || 'DINHEIRO',
+        valor: pedido?.total || 0,
+        trocoPara: pedido?.trocoPara,
       },
     ];
   });
 
   // Itens
-  const [itens, setItens] = useState<ItemPedido[]>(JSON.parse(JSON.stringify(pedido.itens || [])));
+  const [itens, setItens] = useState<ItemPedido[]>(JSON.parse(JSON.stringify(pedido?.itens || [])));
 
   // Adição rápida de item
   const [novoProdutoId, setNovoProdutoId] = useState<string>(produtos[0]?.id || '');
@@ -138,7 +140,7 @@ export const ModalEditarPedido: React.FC<Props> = ({
 
   // Despacho manual: só entregadores com turno aberto. O condutor já vinculado ao pedido permanece na lista.
   const entregadoresSelecionaveis = entregadores.filter(
-    (ent) => Boolean(ent.turnoAtivoId) || ent.id === pedido.entregadorId
+    (ent) => Boolean(ent.turnoAtivoId) || ent.id === pedido?.entregadorId
   );
 
   // Atualiza estados quando muda o pedido aberto
@@ -169,13 +171,17 @@ export const ModalEditarPedido: React.FC<Props> = ({
       setTipoEntrega(pedido.tipoEntrega || 'IMEDIATA');
       if (pedido.dataHoraEntregaAgendada) {
         const parts = pedido.dataHoraEntregaAgendada.split('T');
-        setDataEntregaAgendada(parts[0] || new Date().toISOString().split('T')[0]);
+        setDataEntregaAgendada(parts[0] || formatLocalDate(new Date()));
         if (parts[1]) setHoraEntregaAgendada(parts[1].substring(0, 5));
       } else {
-        setDataEntregaAgendada(new Date().toISOString().split('T')[0]);
+        setDataEntregaAgendada(formatLocalDate(new Date()));
         const d = new Date();
         d.setHours(d.getHours() + 1);
         setHoraEntregaAgendada(`${String(d.getHours()).padStart(2, '0')}:00`);
+      }
+
+      if (!novoProdutoId && produtos.length > 0) {
+        setNovoProdutoId(produtos[0].id);
       }
 
       // Multi-pagamento
@@ -195,6 +201,8 @@ export const ModalEditarPedido: React.FC<Props> = ({
       }
     }
   }, [pedido, bairros]);
+
+  if (!isOpen || !pedido) return null;
 
   // Recalcula subtotal e total
   const subtotalCalculado = itens.reduce((acc, item) => acc + item.precoUnitario * item.quantidade, 0);
@@ -388,13 +396,13 @@ export const ModalEditarPedido: React.FC<Props> = ({
           referencia,
         },
         itens,
-        taxaEntrega: Number(taxaEntrega) || 0,
-        desconto: Number(desconto) || 0,
+        taxaEntrega: tipoEntrega === 'RETIRADA_BALCAO' ? 0 : Math.max(0, Number(taxaEntrega) || 0),
+        desconto: Math.max(0, Number(desconto) || 0),
         total: totalCalculado,
         formaPagamentoPrevista: formaPrevistaFinal,
         pagamentosPrevistos: pagamentosPrevistosFinal,
         formaPagamentoRealizada: formaPagamentoRealizada || undefined,
-        trocoPara: trocoPara ? Number(trocoPara) : undefined,
+        trocoPara: formaPrevistaFinal === 'DINHEIRO' && trocoPara ? Number(trocoPara) : undefined,
         valorRecebido: valorRecebido ? Number(valorRecebido) : undefined,
         observacoes,
         motivoAjuste: motivoAjuste.trim() || undefined,
@@ -536,9 +544,9 @@ export const ModalEditarPedido: React.FC<Props> = ({
               >
                 <option value="PENDENTE">🟡 PENDENTE (Na Base / Aguardando)</option>
                 <option value="EM_ROTA">🔵 EM ROTA (Com Entregador)</option>
-                <option value="ENTREGUE">🟢 ENTREGUE (Aguardando Acerto no Caixa)</option>
-                <option value="CONCLUIDO">🏁 CONCLUÍDO (Acerto Finalizado)</option>
-                <option value="CANCELADO">🔴 CANCELADO (Estornado)</option>
+                {(status === 'ENTREGUE' || status === 'CONCLUIDO' || status === 'CANCELADO') && (
+                  <option value={status}>{status}</option>
+                )}
               </select>
             </div>
 
@@ -634,8 +642,10 @@ export const ModalEditarPedido: React.FC<Props> = ({
                   value={bairroId}
                   onChange={(e) => {
                     setBairroId(e.target.value);
-                    const b = bairros.find((bx) => bx.id === e.target.value);
-                    if (b) setTaxaEntrega(b.taxaEntrega);
+                    if (tipoEntrega !== 'RETIRADA_BALCAO') {
+                      const b = bairros.find((bx) => bx.id === e.target.value);
+                      if (b) setTaxaEntrega(b.taxaEntrega);
+                    }
                   }}
                   className="w-full border border-slate-300 rounded px-2 py-1 text-slate-900 font-semibold focus:ring-1 focus:ring-blue-500"
                 >
@@ -738,8 +748,8 @@ export const ModalEditarPedido: React.FC<Props> = ({
                       type="button"
                       onClick={() => {
                         const d = new Date();
-                        setDataEntregaAgendada(d.toISOString().split('T')[0]);
                         d.setHours(d.getHours() + 1);
+                        setDataEntregaAgendada(formatLocalDate(d));
                         setHoraEntregaAgendada(`${String(d.getHours()).padStart(2, '0')}:00`);
                       }}
                       className="px-2 py-1 bg-[#eaecf0] hover:bg-amber-100 text-amber-900 border border-amber-300 rounded text-[10px] font-bold"
@@ -751,7 +761,7 @@ export const ModalEditarPedido: React.FC<Props> = ({
                       onClick={() => {
                         const amanha = new Date();
                         amanha.setDate(amanha.getDate() + 1);
-                        setDataEntregaAgendada(amanha.toISOString().split('T')[0]);
+                        setDataEntregaAgendada(formatLocalDate(amanha));
                         setHoraEntregaAgendada('09:00');
                       }}
                       className="px-2 py-1 bg-[#eaecf0] hover:bg-amber-100 text-amber-900 border border-amber-300 rounded text-[10px] font-bold"

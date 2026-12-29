@@ -226,7 +226,7 @@ export const PERMISSOES_PADRAO_PERFIL: Record<PerfilUsuario, Partial<Record<keyo
   },
   ENTREGADOR: {
     emitirPedidos: false,
-    despacharPedidos: true,
+    despacharPedidos: false,
     cancelarPedidos: false,
     editarPedidos: false,
     devolverPedidos: true,
@@ -967,14 +967,18 @@ export const GestaoUsuarios: React.FC<Props> = ({
                       <span className="text-[10px] text-blue-500 font-normal">Identificador único</span>
                     </label>
                     <input
-                      type="email"
+                      type="text"
                       required
                       value={usuarioModal.email || usuarioModal.login || ''}
                       onChange={(e) => {
                         const val = e.target.value.toLowerCase().trim();
-                        setUsuarioModal({ ...usuarioModal, email: val, login: val });
+                        setUsuarioModal({
+                          ...usuarioModal,
+                          login: val,
+                          email: val.includes('@') ? val : usuarioModal.email || '',
+                        });
                       }}
-                      placeholder="Ex: joao@empresa.com.br"
+                      placeholder="Ex: joao@empresa.com.br ou joao.pdv"
                       className="w-full p-2.5 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 text-slate-900 dark:text-white focus:outline-hidden focus:border-blue-500 font-mono text-xs"
                     />
                   </div>
@@ -1031,6 +1035,7 @@ export const GestaoUsuarios: React.FC<Props> = ({
                     </label>
                     <input
                       type="text"
+                      minLength={4}
                       maxLength={6}
                       value={usuarioModal.pinAcesso || ''}
                       onChange={(e) =>

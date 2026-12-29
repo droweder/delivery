@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import {
   CheckCircle2,
   Eye,
@@ -31,10 +31,27 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({ onLoginSucesso }) => {
   const [enviandoRecuperacao, setEnviandoRecuperacao] = useState(false);
   const [msgSucessoRecuperacao, setMsgSucessoRecuperacao] = useState<string | null>(null);
 
+  // Fecha modal de recuperação com Escape e limpa estado ao fechar
+  useEffect(() => {
+    if (!modalEsqueciAberto) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        setModalEsqueciAberto(false);
+        setMsgSucessoRecuperacao(null);
+      }
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [modalEsqueciAberto]);
+
   const handleSubmeterLogin = async (e?: React.FormEvent) => {
     if (e) e.preventDefault();
     if (!login.trim()) {
       setErroMsg('Por favor, informe seu login ou e-mail.');
+      return;
+    }
+    if (!senha.trim()) {
+      setErroMsg('Por favor, informe sua senha de acesso.');
       return;
     }
 
@@ -78,7 +95,7 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({ onLoginSucesso }) => {
       const data = await res.json();
       if (!res.ok) throw new Error(data.error || 'Erro ao solicitar recuperação.');
 
-      setMsgSucessoRecuperacao(data.mensagem);
+      setMsgSucessoRecuperacao(data.mensagem || 'Solicitação de recuperação processada. Verifique seu e-mail.');
     } catch (err: any) {
       toast.erro(err.message || 'Erro ao enviar e-mail de recuperação.');
     } finally {
@@ -173,6 +190,7 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({ onLoginSucesso }) => {
                 </div>
                 <input
                   type={mostrarSenha ? 'text' : 'password'}
+                  required
                   value={senha}
                   onChange={(e) => setSenha(e.target.value)}
                   placeholder="Digite sua senha"
@@ -269,7 +287,11 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({ onLoginSucesso }) => {
                 <div className="flex items-center justify-end gap-2 pt-2">
                   <button
                     type="button"
-                    onClick={() => setModalEsqueciAberto(false)}
+                    onClick={() => {
+                      setModalEsqueciAberto(false);
+                      setEmailRecuperacao('');
+                      setMsgSucessoRecuperacao(null);
+                    }}
                     className="px-4 py-2 bg-slate-800 hover:bg-slate-700 text-slate-300 font-bold text-xs rounded-xl transition-all"
                   >
                     Cancelar

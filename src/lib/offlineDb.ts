@@ -79,12 +79,25 @@ export async function salvarCargaOffline(entregadorId: string, pedidos: Pedido[]
       const idsComPendenciaOffline = new Set(
         filaAtual.filter((item) => item.entregadorId === entregadorId).map((item) => item.pedidoId)
       );
+      const idsCargaAtual = new Set(pedidos.map((p) => p.id));
 
-      pedidos.forEach((pedido) => {
-        if (!idsComPendenciaOffline.has(pedido.id)) {
-          pedidosStore.put(pedido);
-        }
-      });
+      // Remove pedidos obsoletos deste entregador que não estão mais na carga nem na fila offline
+      const indexEntregador = pedidosStore.index('by_entregador');
+      const existentesReq = indexEntregador.getAll(IDBKeyRange.only(entregadorId));
+      existentesReq.onsuccess = () => {
+        const existentes = (existentesReq.result || []) as Pedido[];
+        existentes.forEach((p) => {
+          if (!idsCargaAtual.has(p.id) && !idsComPendenciaOffline.has(p.id)) {
+            pedidosStore.delete(p.id);
+          }
+        });
+
+        pedidos.forEach((pedido) => {
+          if (!idsComPendenciaOffline.has(pedido.id)) {
+            pedidosStore.put(pedido);
+          }
+        });
+      };
 
       metaStore.put({
         key: `ultima_carga_${entregadorId}`,
@@ -385,7 +398,7 @@ export async function sincronizarFilaComServidor(entregadorId: string): Promise<
         const syncStore = tx.objectStore('fila_sincronizacao');
         const pedidosStore = tx.objectStore('pedidos_entregador');
 
-        resultado.processados.forEach((itemProcessado: { id: string; pedidoId: string; status: string }) => {
+        resultado.processados.forEach((itemProcessado: { id: string; pedidoId: string; status: string; erro?: string }) => {
           if (itemProcessado.status === 'OK') {
             syncStore.delete(itemProcessado.id);
             sincronizados++;
@@ -402,7 +415,17 @@ export async function sincronizarFilaComServidor(entregadorId: string): Promise<
             };
           } else {
             erros++;
-            detalhes.push(`Erro ao sincronizar pedido #${itemProcessado.pedidoId}`);
+            const itemReq = syncStore.get(itemProcessado.id);
+            itemReq.onsuccess = () => {
+              const existing = itemReq.result as SyncQueueItem | undefined;
+              if (existing) {
+                existing.tentativas = (existing.tentativas || 0) + 1;
+                syncStore.put(existing);
+              }
+            };
+            detalhes.push(
+              `Erro ao sincronizar pedido #${itemProcessado.pedidoId}: ${itemProcessado.erro || 'Falha no servidor'}`
+            );
           }
         });
 

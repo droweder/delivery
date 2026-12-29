@@ -40,6 +40,7 @@ import {
   Navigation,
   Phone,
   MessageSquare,
+  MessageCircle,
   CheckCircle2,
   AlertTriangle,
   DollarSign,
@@ -64,8 +65,13 @@ import {
   Trash2,
   Coins,
   Compass,
+  QrCode,
+  ArrowUp,
+  ArrowDown,
 } from 'lucide-react';
 import { ModalDevolverPedido } from './ModalDevolverPedido';
+import { PixQrModal } from './PixQrModal';
+import { abrirWhatsApp, gerarMensagemChegueiNoLocal } from '../utils/whatsapp';
 import { ModuloHeader } from './ModuloHeader';
 import { MainTab } from './Navbar';
 import { SegmentedTabs, TabItem } from './SegmentedTabs';
@@ -386,10 +392,17 @@ export const AppEntregador: React.FC<Props> = ({
       await carregarDadosDoIndexedDB();
       if (onPedidoAtualizadoNoServidor) onPedidoAtualizadoNoServidor();
 
-      setNotificacao({
-        tipo: 'sucesso',
-        texto: `Sincronização concluída: ${resultado.sincronizados} baixas registradas no servidor.`,
-      });
+      if (resultado.erros > 0) {
+        setNotificacao({
+          tipo: 'erro',
+          texto: `Sincronização parcial: ${resultado.sincronizados} concluída(s), ${resultado.erros} com erro (${resultado.detalhes[resultado.detalhes.length - 1] || 'verifique os pedidos'}).`,
+        });
+      } else {
+        setNotificacao({
+          tipo: 'sucesso',
+          texto: `Sincronização concluída: ${resultado.sincronizados} baixas registradas no servidor.`,
+        });
+      }
     } catch (err: any) {
       setNotificacao({ tipo: 'erro', texto: 'Falha na sincronização: ' + err.message });
     } finally {
@@ -443,6 +456,11 @@ export const AppEntregador: React.FC<Props> = ({
         processarNovaNotificacaoRecebida(event.data.payload);
       } else if (event.data?.type === 'TRIGGER_OFFLINE_SYNC') {
         sincronizarFila();
+      } else if (event.data?.type === 'NAVIGATE_TO_PEDIDO' && event.data?.pedidoId) {
+        const alvo = pedidosLocaisRef.current.find((p) => p.id === event.data.pedidoId);
+        if (alvo && alvo.status === 'EM_ROTA') {
+          setPedidoParaBaixa(alvo);
+        }
       }
     };
 
@@ -599,9 +617,64 @@ export const AppEntregador: React.FC<Props> = ({
   };
 
   const [abaMobile, setAbaMobile] = useState<'ROTA' | 'CONCLUIDAS'>('ROTA');
+  const [pedidoParaPix, setPedidoParaPix] = useState<Pedido | null>(null);
+  const [etapaProcessandoId, setEtapaProcessandoId] = useState<string | null>(null);
 
-  // Filtros de Pedidos Ativos vs Entregues
-  const pedidosPendentesNaRota = pedidosLocais.filter((p) => p.status === 'EM_ROTA');
+  // Filtros de Pedidos Ativos vs Entregues (ordenados por sequência de rota)
+  const pedidosPendentesNaRota = [...pedidosLocais.filter((p) => p.status === 'EM_ROTA')].sort(
+    (a, b) => (a.ordemRota ?? 9999) - (b.ordemRota ?? 9999)
+  );
+
+  const handleAtualizarEtapaRota = async (pedido: Pedido, etapa: 'A_CAMINHO' | 'NO_LOCAL') => {
+    if (isOffline) {
+      setNotificacao({ tipo: 'erro', texto: 'Conecte-se à internet para atualizar o rastreio ao vivo.' });
+      return;
+    }
+    setEtapaProcessandoId(pedido.id);
+    try {
+      const res = await fetch('/api/entregador/etapa-rota', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ pedidoId: pedido.id, etapaRota: etapa }),
+      });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error || 'Erro ao atualizar etapa.');
+      setPedidosLocais((prev) => prev.map((p) => (p.id === pedido.id ? data.pedido : p)));
+      onPedidoAtualizadoNoServidor?.();
+      setNotificacao({
+        tipo: 'sucesso',
+        texto: etapa === 'NO_LOCAL' ? `${pedido.codigo}: marcado como "Cheguei no local".` : `${pedido.codigo}: marcado como "A caminho".`,
+      });
+    } catch (err: any) {
+      setNotificacao({ tipo: 'erro', texto: err.message || 'Falha ao atualizar etapa.' });
+    } finally {
+      setEtapaProcessandoId(null);
+    }
+  };
+
+  const handleMoverOrdemRota = async (idxAtual: number, direcao: -1 | 1) => {
+    const novoIdx = idxAtual + direcao;
+    if (novoIdx < 0 || novoIdx >= pedidosPendentesNaRota.length) return;
+    const novaOrdem = [...pedidosPendentesNaRota];
+    const [item] = novaOrdem.splice(idxAtual, 1);
+    novaOrdem.splice(novoIdx, 0, item);
+    const ordemMap = new Map(novaOrdem.map((p, i) => [p.id, i + 1]));
+    setPedidosLocais((prev) =>
+      prev.map((p) => (ordemMap.has(p.id) ? { ...p, ordemRota: ordemMap.get(p.id) } : p))
+    );
+    if (!isOffline) {
+      try {
+        await fetch('/api/entregador/reordenar-rota', {
+          method: 'PUT',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            entregadorId: entregadorAtualId,
+            ordemIds: novaOrdem.map((p) => p.id),
+          }),
+        });
+      } catch {}
+    }
+  };
   const pedidosEntreguesNaRota = pedidosLocais.filter((p) => p.status === 'ENTREGUE');
   const pedidosConcluidosNaRota = pedidosLocais.filter((p) => p.status === 'CONCLUIDO');
   const pedidosHistoricoEntregues = pedidosLocais.filter((p) => p.status === 'ENTREGUE' || p.status === 'CONCLUIDO');
@@ -901,6 +974,28 @@ export const AppEntregador: React.FC<Props> = ({
                           <span className="w-5 h-5 rounded-full bg-emerald-500/20 text-emerald-400 font-black text-[10px] flex items-center justify-center">
                             {idx + 1}
                           </span>
+                          {pedidosPendentesNaRota.length > 1 && (
+                            <span className="inline-flex items-center gap-0.5">
+                              <button
+                                type="button"
+                                disabled={idx === 0}
+                                onClick={() => handleMoverOrdemRota(idx, -1)}
+                                className="p-0.5 rounded bg-slate-700 hover:bg-slate-600 text-slate-200 disabled:opacity-30 cursor-pointer"
+                                title="Subir prioridade na rota"
+                              >
+                                <ArrowUp className="w-3 h-3" />
+                              </button>
+                              <button
+                                type="button"
+                                disabled={idx === pedidosPendentesNaRota.length - 1}
+                                onClick={() => handleMoverOrdemRota(idx, 1)}
+                                className="p-0.5 rounded bg-slate-700 hover:bg-slate-600 text-slate-200 disabled:opacity-30 cursor-pointer"
+                                title="Descer prioridade na rota"
+                              >
+                                <ArrowDown className="w-3 h-3" />
+                              </button>
+                            </span>
+                          )}
                           <span className="font-black text-sm text-white">{pedido.codigo}</span>
                           <span className="px-1.5 py-0.2 rounded bg-blue-900/60 text-blue-300 font-bold text-[9px]">
                             {pedido.cliente.bairroNome}
@@ -1009,8 +1104,41 @@ export const AppEntregador: React.FC<Props> = ({
                             </div>
                           )}
 
-                          <div className="flex items-center justify-between gap-2 pt-1 border-t border-slate-800 text-xs flex-wrap">
-                            <span className="text-slate-400">Tel: {pedido.cliente.telefone}</span>
+                          <div className="flex items-center justify-between gap-2 pt-1.5 border-t border-slate-800 text-xs flex-wrap">
+                            <div className="flex items-center gap-1.5 flex-wrap">
+                              {pedido.cliente.telefone ? (
+                                <>
+                                  <a
+                                    href={`tel:${String(pedido.cliente.telefone).replace(/\D/g, '')}`}
+                                    className="inline-flex items-center gap-1 px-2 py-1 rounded-lg bg-slate-700 hover:bg-slate-600 text-white font-bold"
+                                    title={`Ligar para ${pedido.cliente.telefone}`}
+                                  >
+                                    <Phone className="w-3.5 h-3.5 text-emerald-400" />
+                                    <span>Ligar</span>
+                                  </a>
+                                  <button
+                                    type="button"
+                                    onClick={() => abrirWhatsApp(pedido.cliente.telefone, gerarMensagemChegueiNoLocal(pedido))}
+                                    className="inline-flex items-center gap-1 px-2 py-1 rounded-lg bg-emerald-700 hover:bg-emerald-600 text-white font-bold cursor-pointer"
+                                    title="Avisar cliente no WhatsApp que chegou"
+                                  >
+                                    <MessageCircle className="w-3.5 h-3.5" />
+                                    <span>WhatsApp</span>
+                                  </button>
+                                </>
+                              ) : (
+                                <span className="text-slate-400">Sem telefone</span>
+                              )}
+                              <button
+                                type="button"
+                                onClick={() => setPedidoParaPix(pedido)}
+                                className="inline-flex items-center gap-1 px-2 py-1 rounded-lg bg-teal-700 hover:bg-teal-600 text-white font-bold cursor-pointer"
+                                title="Mostrar QR Code PIX na hora da entrega"
+                              >
+                                <QrCode className="w-3.5 h-3.5" />
+                                <span>{pedido.pixStatus === 'PAGO' ? 'PIX Pago' : 'PIX QR'}</span>
+                              </button>
+                            </div>
                             <div className="flex items-center gap-2">
                               <a
                                 href={navegadorPreferido === 'waze' ? wazeUrl : mapsUrl}
@@ -1038,6 +1166,33 @@ export const AppEntregador: React.FC<Props> = ({
                                 trocar
                               </button>
                             </div>
+                          </div>
+
+                          <div className="flex items-center gap-1.5 pt-1">
+                            <button
+                              type="button"
+                              disabled={etapaProcessandoId === pedido.id}
+                              onClick={() => handleAtualizarEtapaRota(pedido, 'A_CAMINHO')}
+                              className={`flex-1 py-1.5 px-2 rounded-lg text-[11px] font-bold border transition-all cursor-pointer ${
+                                pedido.etapaRota === 'A_CAMINHO'
+                                  ? 'bg-blue-600/30 border-blue-400 text-blue-200'
+                                  : 'bg-slate-900/60 border-slate-700 text-slate-300 hover:bg-slate-700'
+                              }`}
+                            >
+                              🛵 A caminho
+                            </button>
+                            <button
+                              type="button"
+                              disabled={etapaProcessandoId === pedido.id}
+                              onClick={() => handleAtualizarEtapaRota(pedido, 'NO_LOCAL')}
+                              className={`flex-1 py-1.5 px-2 rounded-lg text-[11px] font-bold border transition-all cursor-pointer ${
+                                pedido.etapaRota === 'NO_LOCAL'
+                                  ? 'bg-emerald-600/30 border-emerald-400 text-emerald-200'
+                                  : 'bg-slate-900/60 border-slate-700 text-slate-300 hover:bg-slate-700'
+                              }`}
+                            >
+                              📍 Cheguei no local
+                            </button>
                           </div>
                         </div>
                       );
@@ -1270,6 +1425,15 @@ export const AppEntregador: React.FC<Props> = ({
         onClose={() => setPedidoParaDevolucao(null)}
         onConfirmarDevolucao={handleConfirmarDevolucao}
         nomeEntregador={entregadorAtual?.nome || 'Entregador'}
+      />
+
+      <PixQrModal
+        pedido={pedidoParaPix}
+        onClose={() => setPedidoParaPix(null)}
+        onPedidoAtualizado={(pedAtualizado) => {
+          setPedidosLocais((prev) => prev.map((p) => (p.id === pedAtualizado.id ? pedAtualizado : p)));
+          onPedidoAtualizadoNoServidor?.();
+        }}
       />
     </div>
   );

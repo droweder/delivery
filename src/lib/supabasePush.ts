@@ -114,8 +114,8 @@ export async function showNativePushNotification(notificacao: NotificacaoPush) {
       if (reg && reg.showNotification) {
         await (reg.showNotification as any)(notificacao.titulo, {
           body: notificacao.corpo,
-          icon: '/favicon.ico',
-          badge: '/favicon.ico',
+          icon: '/favicon.svg',
+          badge: '/favicon.svg',
           tag: `pedido-${notificacao.pedidoId || Date.now()}`,
           renotify: true,
           requireInteraction: notificacao.prioridade === 'URGENTE',
@@ -139,7 +139,7 @@ export async function showNativePushNotification(notificacao: NotificacaoPush) {
   if ('Notification' in window && Notification.permission === 'granted') {
     new Notification(notificacao.titulo, {
       body: notificacao.corpo,
-      icon: '/favicon.ico',
+      icon: '/favicon.svg',
       tag: `pedido-${notificacao.pedidoId || Date.now()}`,
     });
   }
@@ -164,7 +164,7 @@ function urlBase64ToUint8Array(base64String: string): Uint8Array {
 // ----------------------------------------------------------------------------
 export async function registerPushDeviceOnServer(entregadorId: string) {
   try {
-    let endpoint = `https://supabase.push.gateway/${entregadorId}-${Date.now()}`;
+    let endpoint = '';
     let p256dh = '';
     let authKey = '';
 
@@ -212,7 +212,11 @@ export async function registerPushDeviceOnServer(entregadorId: string) {
       }
     }
 
-    // 3. Envia os dados da subscrição para o backend e persiste no Supabase
+    // 3. Só envia inscrição se houver subscription real (evita gravar endpoints fake no banco)
+    if (!endpoint) {
+      return null;
+    }
+
     const res = await fetch('/api/push/inscrever', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },

@@ -252,10 +252,11 @@ export const ModalRastreamentoEntregadores: React.FC<Props> = ({
 
   // History / Replay State
   const [entregadorHistoricoId, setEntregadorHistoricoId] = useState<string>(
-    entregadorInicialId || entregadores[0]?.id || 'e1'
+    entregadorInicialId || entregadores[0]?.id || ''
   );
   const [dataSelecionada, setDataSelecionada] = useState<string>(() => {
-    return new Date().toISOString().split('T')[0];
+    const d = new Date();
+    return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
   });
   const [historicoPontos, setHistoricoPontos] = useState<PontoLocalizacaoHistorico[]>([]);
   const [carregandoHistorico, setCarregandoHistorico] = useState(false);
@@ -264,6 +265,7 @@ export const ModalRastreamentoEntregadores: React.FC<Props> = ({
   const [replayVelocidade, setReplayVelocidade] = useState<number>(1); // 1x, 2x, 5x
 
   const replayTimerRef = useRef<any>(null);
+  const hasAutoCenteredRef = useRef<boolean>(false);
 
   // Fetch Live Fleet Data
   const carregarDadosFrota = async () => {
@@ -275,16 +277,20 @@ export const ModalRastreamentoEntregadores: React.FC<Props> = ({
         setFrota(data.frota || []);
         setUltimoSyncGps(new Date().toLocaleTimeString());
 
-        // Se houver entregador selecionado para foco, centraliza nele
-        if (entregadorFocoId) {
-          const alvo = data.frota?.find((f: EntregadorFrota) => f.id === entregadorFocoId);
-          if (alvo && alvo.latAtual && alvo.lngAtual) {
-            setMapCenter([alvo.latAtual, alvo.lngAtual]);
-          }
-        } else if (data.frota && data.frota.length > 0) {
-          const primeiro = data.frota[0];
-          if (primeiro.latAtual && primeiro.lngAtual) {
-            setMapCenter([primeiro.latAtual, primeiro.lngAtual]);
+        // Só centraliza automaticamente na carga inicial ou quando não houve interação manual recente
+        if (!hasAutoCenteredRef.current) {
+          if (entregadorFocoId) {
+            const alvo = data.frota?.find((f: EntregadorFrota) => f.id === entregadorFocoId);
+            if (alvo && alvo.latAtual && alvo.lngAtual) {
+              setMapCenter([alvo.latAtual, alvo.lngAtual]);
+              hasAutoCenteredRef.current = true;
+            }
+          } else if (data.frota && data.frota.length > 0) {
+            const primeiro = data.frota[0];
+            if (primeiro.latAtual && primeiro.lngAtual) {
+              setMapCenter([primeiro.latAtual, primeiro.lngAtual]);
+              hasAutoCenteredRef.current = true;
+            }
           }
         }
       }
@@ -297,6 +303,10 @@ export const ModalRastreamentoEntregadores: React.FC<Props> = ({
 
   // Fetch Courier Route History
   const carregarHistoricoEntregador = async (entId: string, data: string) => {
+    if (!entId) {
+      setHistoricoPontos([]);
+      return;
+    }
     try {
       setCarregandoHistorico(true);
       setReplayTocando(false);
@@ -320,14 +330,33 @@ export const ModalRastreamentoEntregadores: React.FC<Props> = ({
 
   // Auto-refresh for live fleet every 8 seconds
   useEffect(() => {
-    if (!aberto) return;
+    if (!aberto) {
+      hasAutoCenteredRef.current = false;
+      setReplayTocando(false);
+      return;
+    }
 
     if (modo === 'tempo_real') {
       carregarDadosFrota();
       const interval = setInterval(carregarDadosFrota, 8000);
       return () => clearInterval(interval);
     }
-  }, [aberto, modo, entregadorFocoId]);
+  }, [aberto, modo]);
+
+  useEffect(() => {
+    if (!entregadorHistoricoId && entregadores.length > 0) {
+      setEntregadorHistoricoId(entregadores[0].id);
+    }
+  }, [entregadores, entregadorHistoricoId]);
+
+  // Centraliza apenas quando o usuário foca manualmente um entregador
+  useEffect(() => {
+    if (!aberto || !entregadorFocoId) return;
+    const alvo = frota.find((f) => f.id === entregadorFocoId);
+    if (alvo && alvo.latAtual && alvo.lngAtual) {
+      setMapCenter([alvo.latAtual, alvo.lngAtual]);
+    }
+  }, [entregadorFocoId]);
 
   // Load history when entering history mode or changing target courier/date
   useEffect(() => {

@@ -16,8 +16,8 @@ const noopRefresh = async () => {};
 
 const TenantContext = createContext<TenantContextValue>({
   empresa: null,
-  modulosAtivos: resolverModulosAtivosEmpresa(null),
-  hasModule: () => true,
+  modulosAtivos: ['core_pdv'],
+  hasModule: (modulo) => modulo === 'core_pdv',
   isSuperAdmin: false,
   quotas: null,
   trialsAtivos: [],

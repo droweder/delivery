@@ -79,6 +79,14 @@ export function abrirWhatsApp(telefone: string, mensagem: string): void {
   }
 }
 
+export function montarUrlRastreio(token?: string, originParam?: string): string {
+  if (!token) return '';
+  const origin =
+    originParam ||
+    (typeof window !== 'undefined' && window.location?.origin ? window.location.origin : '');
+  return origin ? `${origin}/rastreio/${token}` : '';
+}
+
 // 1. CONFIRMAÇÃO DE PEDIDO (PDV / PENDENTE / BALCÃO)
 export function gerarMensagemConfirmacaoPedido(
   pedido: Pedido,
@@ -143,6 +151,15 @@ export function gerarMensagemConfirmacaoPedido(
     msg += `\n✨ *Você acumulou R$ ${pedido.cashbackGanho.toFixed(2)} em Cashback* nesta compra!`;
   }
 
+  const linkRastreio = !isBalcao ? montarUrlRastreio(pedido.rastreioToken) : '';
+  if (linkRastreio) {
+    msg += `\n\n📍 *Acompanhe seu pedido em tempo real:*\n${linkRastreio}`;
+  }
+
+  if (pedido.pixCopiaCola) {
+    msg += `\n\n💠 *PIX Copia e Cola (R$ ${pedido.total.toFixed(2)}):*\n${pedido.pixCopiaCola}`;
+  }
+
   msg += isBalcao
     ? `\n\nObrigado pela preferência! Se precisar de algo, estamos à disposição por aqui.`
     : `\n\nAssim que o entregador sair para rota, avisaremos você por aqui! Se precisar de algo, basta responder esta mensagem.`;
@@ -172,8 +189,40 @@ export function gerarMensagemSaiuParaEntrega(
     msg += `📦 Lembre-se de deixar separado(s) *${totalCascos} vasilhame(s) vazio(s)* para entrega ao motorista.\n\n`;
   }
 
+  const linkRastreio = montarUrlRastreio(pedido.rastreioToken);
+  if (linkRastreio) {
+    msg += `🔗 *Acompanhe ao vivo:* ${linkRastreio}\n\n`;
+  }
+
   msg += `O entregador já está na sua região e chegará em poucos minutos. Fique atento(a) à campainha/portão! 🔔`;
   return msg;
+}
+
+// 2.1 CHEGUEI NO LOCAL (ENTREGADOR) E COBRANÇA PIX
+export function gerarMensagemChegueiNoLocal(
+  pedido: Pedido,
+  nomeEmpresa: string = obterNomeEmpresaWhatsApp()
+): string {
+  return (
+    `Olá, *${pedido.cliente.nome}*! 🔔\n\n` +
+    `Sou o entregador da *${nomeEmpresa}* e acabei de chegar com o seu pedido *${pedido.codigo}* no endereço ` +
+    `${pedido.cliente.endereco}, ${pedido.cliente.numero}.\n\n` +
+    `Valor: *R$ ${pedido.total.toFixed(2)}* (${formatarPagamentosWhatsApp(pedido)}).` +
+    (pedido.pixCopiaCola ? `\n\n💠 *PIX Copia e Cola:*\n${pedido.pixCopiaCola}` : '')
+  );
+}
+
+export function gerarMensagemCobrancaPix(
+  pedido: Pedido,
+  nomeEmpresa: string = obterNomeEmpresaWhatsApp()
+): string {
+  return (
+    `Olá, *${pedido.cliente.nome}*! 💠\n\n` +
+    `Segue o código *PIX Copia e Cola* do pedido *${pedido.codigo}* (*${nomeEmpresa}*):\n` +
+    `💰 Valor: *R$ ${pedido.total.toFixed(2)}*\n\n` +
+    `${pedido.pixCopiaCola || ''}\n\n` +
+    `Basta copiar o código acima e colar em *Pix > Pix Copia e Cola* no app do seu banco.`
+  );
 }
 
 // 3. ENTREGA CONCLUÍDA & PÓS-VENDA

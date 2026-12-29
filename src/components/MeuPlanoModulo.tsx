@@ -35,6 +35,7 @@ import {
   calcularValorSugeridoModulos,
   normalizarModulosComDependencias,
   obterModuloCatalogo,
+  removerModuloComDependentes,
 } from '../config/modulesCatalog';
 import { useTenant } from '../contexts/TenantContext';
 import { useFeedback } from './FeedbackSystem';
@@ -144,9 +145,7 @@ export const MeuPlanoModulo: React.FC<Props> = ({
       }
       const data: ResumoPlanoApi = await res.json();
       setResumo(data);
-      if (!contatoWhatsApp && data.empresa?.telefone) {
-        setContatoWhatsApp(data.empresa.telefone);
-      }
+      setContatoWhatsApp((prev) => prev || data.empresa?.telefone || '');
     } catch (e: any) {
       setErro(e.message || 'Erro ao carregar informações do plano.');
     } finally {
@@ -224,6 +223,14 @@ export const MeuPlanoModulo: React.FC<Props> = ({
 
   const handleEnviarSolicitacaoUpgrade = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (modulosSelecionadosUpgrade.length === 0 && !planoDesejado) {
+      toast.aviso('Selecione ao menos um módulo ou plano para solicitar.');
+      return;
+    }
+    if (!contatoWhatsApp.trim()) {
+      toast.aviso('Informe um telefone/WhatsApp para contato.');
+      return;
+    }
     try {
       setEnviandoUpgrade(true);
       const res = await fetch('/api/meu-plano/solicitar-upgrade', {
@@ -519,7 +526,7 @@ export const MeuPlanoModulo: React.FC<Props> = ({
                         <span
                           className={`text-[10px] font-extrabold uppercase px-2 py-0.5 rounded-full border ${badge.className}`}
                         >
-                          {mod.status === 'TRIAL' && mod.diasRestantes
+                          {mod.status === 'TRIAL' && mod.diasRestantes !== undefined
                             ? `Teste Grátis (${mod.diasRestantes}d)`
                             : badge.label}
                         </span>
@@ -720,7 +727,7 @@ export const MeuPlanoModulo: React.FC<Props> = ({
                           setPlanoDesejado('');
                           setModulosSelecionadosUpgrade((prev) =>
                             prev.includes(m.codigo)
-                              ? normalizarModulosComDependencias(prev.filter((x) => x !== m.codigo))
+                              ? removerModuloComDependentes(prev, m.codigo)
                               : normalizarModulosComDependencias([...prev, m.codigo])
                           );
                         }}

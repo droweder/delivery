@@ -212,6 +212,9 @@ export interface Empresa {
     diasBloqueioFiado?: number;
     minutosAntecedenciaAgenda?: number;
     bloquearDespachoAcimaCapacidade?: boolean;
+    chavePix?: string;
+    nomeRecebedorPix?: string;
+    cidadePix?: string;
   };
 }
 
@@ -467,6 +470,17 @@ export interface Pedido {
   descontoCashbackUsado?: number;
   whatsappEnviado?: boolean;
 
+  // Rastreio Público, Rota e PIX
+  rastreioToken?: string;
+  ordemRota?: number;
+  etapaRota?: 'AGUARDANDO' | 'A_CAMINHO' | 'NO_LOCAL' | 'ENTREGUE';
+  aceitoEntregadorEm?: string;
+  chegadaClienteEm?: string;
+  pixTxid?: string;
+  pixCopiaCola?: string;
+  pixStatus?: 'AGUARDANDO' | 'PAGO' | 'CANCELADO';
+  caixaBalcaoId?: string;
+
   criadoEm: string;
   despachadoEm?: string;
   entregueEm?: string;
@@ -600,6 +614,7 @@ export interface TurnoEntregador {
   status: StatusTurno;
   observacoes?: string;
   fechamentoCaixaId?: string;
+  trocoInicialPrestado?: boolean;
 }
 
 export interface FechamentoCaixaEntregador {
@@ -622,6 +637,50 @@ export interface FechamentoCaixaEntregador {
   cascosP13Pendentes: number;
   cascosP20LPendentes: number;
   status: 'ABERTO' | 'CONCLUIDO';
+  observacoes?: string;
+}
+
+export interface MovimentacaoCaixaBalcao {
+  id: string;
+  tipo: 'SUPRIMENTO' | 'SANGRIA';
+  valor: number;
+  motivo: string;
+  usuarioNome: string;
+  timestamp: string;
+}
+
+export interface CaixaBalcao {
+  id: string;
+  empresaId: string;
+  operadorId?: string;
+  operadorNome?: string;
+  status: 'ABERTO' | 'FECHADO';
+  saldoInicial: number;
+  totalSuprimentos: number;
+  totalSangrias: number;
+  totalDinheiroVendas: number;
+  totalPixVendas: number;
+  totalCartaoVendas: number;
+  totalCartaoDebitoVendas: number;
+  totalCartaoCreditoVendas: number;
+  totalFiadoRecebido: number;
+  saldoEsperadoDinheiro: number;
+  saldoInformadoDinheiro?: number;
+  diferencaDinheiro?: number;
+  totalPixInformado?: number;
+  totalCartaoDebitoInformado?: number;
+  totalCartaoCreditoInformado?: number;
+  totalFiadoInformado?: number;
+  diferencaPix?: number;
+  diferencaCartaoDebito?: number;
+  diferencaCartaoCredito?: number;
+  diferencaFiado?: number;
+  diferencaTotal?: number;
+  justificativaDivergencia?: string;
+  movimentacoes: MovimentacaoCaixaBalcao[];
+  abertoEm: string;
+  fechadoEm?: string;
+  fechadoPorNome?: string;
   observacoes?: string;
 }
 
