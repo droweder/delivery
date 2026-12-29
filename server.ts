@@ -2967,6 +2967,7 @@ async function ensureInitialSync(): Promise<void> {
       .then((res) => {
         if (!res.success) {
           console.warn('[ensureInitialSync] Sync inicial completou com alertas:', res.error);
+          initialSyncPromise = null;
         }
       })
       .catch((err) => {
@@ -3835,6 +3836,7 @@ async function gerarOpsAutomaticasParaPedido(params: {
 }
 
 const app = express();
+app.set('trust proxy', 1);
 const PORT = Number(process.env.PORT) || 3000;
 
 // Hardening de Segurança Perimétrica: Helmet (Security Headers)
@@ -3867,6 +3869,7 @@ const authLimiter = rateLimit({
   message: { error: 'Muitas tentativas de autenticação. Tente novamente em 15 minutos.' },
   standardHeaders: true,
   legacyHeaders: false,
+  validate: { forwardedHeader: false },
 });
 app.use('/api/auth/login', authLimiter);
 app.use('/api/usuarios/login-pin', authLimiter);
@@ -3877,6 +3880,7 @@ const ocrLimiter = rateLimit({
   message: { error: 'Limite de requisições de OCR excedido. Tente novamente mais tarde.' },
   standardHeaders: true,
   legacyHeaders: false,
+  validate: { forwardedHeader: false },
 });
 app.use('/api/ocr', ocrLimiter);
 
@@ -3886,6 +3890,7 @@ const apiLimiter = rateLimit({
   message: { error: 'Muitas requisições. Aguarde um instante.' },
   standardHeaders: true,
   legacyHeaders: false,
+  validate: { forwardedHeader: false },
 });
 app.use('/api', apiLimiter);
 
