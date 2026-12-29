@@ -7795,13 +7795,13 @@ out tags;`;
     const novoCliente: Cliente = {
       id: dados.id || `c_${Date.now()}`,
       empresaId: empId,
-      nome: dados.nome,
-      telefone: dados.telefone,
+      nome: String(dados.nome || '').trim(),
+      telefone: String(dados.telefone || '').trim(),
       cpfCnpj: dados.cpfCnpj || '',
       email: dados.email || '',
       cep: dados.cep || '',
-      endereco: dados.endereco,
-      numero: dados.numero,
+      endereco: String(dados.endereco || '').trim(),
+      numero: String(dados.numero || '').trim(),
       complemento: dados.complemento || '',
       bairroId: bairro ? bairro.id : 'b1',
       bairroNome: bairro ? bairro.nome : 'Centro',
@@ -7834,8 +7834,8 @@ out tags;`;
           cpf_cnpj: novoCliente.cpfCnpj,
           email: novoCliente.email,
           cep: novoCliente.cep,
-          endereco: novoCliente.endereco,
-          numero: novoCliente.numero,
+          endereco: String(novoCliente.endereco || ''),
+          numero: String(novoCliente.numero || ''),
           complemento: novoCliente.complemento,
           bairro_id: novoCliente.bairroId,
           bairro_nome: novoCliente.bairroNome,
@@ -7872,8 +7872,8 @@ out tags;`;
     if (dados.cpfCnpj !== undefined) cliente.cpfCnpj = dados.cpfCnpj;
     if (dados.email !== undefined) cliente.email = dados.email;
     if (dados.cep !== undefined) cliente.cep = dados.cep;
-    if (dados.endereco !== undefined) cliente.endereco = dados.endereco;
-    if (dados.numero !== undefined) cliente.numero = dados.numero;
+    if (dados.endereco !== undefined) cliente.endereco = String(dados.endereco || '');
+    if (dados.numero !== undefined) cliente.numero = String(dados.numero || '');
     if (dados.complemento !== undefined) cliente.complemento = dados.complemento;
     if (dados.cidade !== undefined) cliente.cidade = dados.cidade;
     if (dados.estado !== undefined) cliente.estado = dados.estado;
