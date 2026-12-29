@@ -483,7 +483,7 @@ export function parseTabFromUrl(): MainTab | null {
   if (queryTab === 'cad_regras') return 'config_regras';
   if (queryTab === 'jornadas') return 'acerto';
   if (queryTab === 'caixa_balcao') return 'pdv';
-  if (queryTab && queryTab in MODULE_TABS_BY_ID) {
+  if (queryTab && Object.prototype.hasOwnProperty.call(MODULE_TABS_BY_ID, queryTab)) {
     return queryTab as MainTab;
   }
   const segment = window.location.pathname.replace(/^\/+|\/+$/g, '').split('/')[0];
@@ -492,7 +492,7 @@ export function parseTabFromUrl(): MainTab | null {
   if (segment === 'cad_regras') return 'config_regras';
   if (segment === 'jornadas') return 'acerto';
   if (segment === 'caixa_balcao') return 'pdv';
-  if (segment && segment in MODULE_TABS_BY_ID) {
+  if (segment && Object.prototype.hasOwnProperty.call(MODULE_TABS_BY_ID, segment)) {
     return segment as MainTab;
   }
   return null;
