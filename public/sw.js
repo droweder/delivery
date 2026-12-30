@@ -3,7 +3,7 @@
 // Estratégia de Cache e Sincronização em Segundo Plano para Entregadores
 // ============================================================================
 
-const CACHE_NAME = 'movedelivery-v5';
+const CACHE_NAME = 'movedelivery-v6';
 const OSM_TILE_CACHE = 'movedelivery-osm-tiles-v1';
 const STATIC_ASSETS = ['/', '/manifest.json', '/favicon.svg'];
 
@@ -122,10 +122,13 @@ self.addEventListener('fetch', (event) => {
       fetch(event.request)
         .then((networkResponse) => {
           if (networkResponse.ok) {
-            const clone = networkResponse.clone();
+            const cloneRoot = networkResponse.clone();
+            const cloneRoute = url.pathname && url.pathname !== '/' ? networkResponse.clone() : null;
             caches.open(CACHE_NAME).then((cache) => {
-              cache.put('/', clone);
-              cache.put(url.pathname, clone.clone()).catch(() => {});
+              cache.put('/', cloneRoot).catch(() => {});
+              if (cloneRoute) {
+                cache.put(url.pathname, cloneRoute).catch(() => {});
+              }
             });
           }
           return networkResponse;
