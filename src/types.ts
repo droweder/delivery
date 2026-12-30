@@ -112,7 +112,7 @@ export type PerfilUsuario = 'SUPER_ADMIN' | 'ADMIN' | 'GERENTE' | 'ATENDENTE_PDV
 
 export type PlanoEmpresa = 'BASICO' | 'PRO' | 'ENTERPRISE';
 
-export type StatusEmpresa = 'ATIVO' | 'BLOQUEADO' | 'PENDENTE';
+export type StatusEmpresa = 'ATIVO' | 'INATIVO' | 'SUSPENSO' | 'BLOQUEADO' | 'PENDENTE';
 
 export type MainTab =
   | 'pdv'

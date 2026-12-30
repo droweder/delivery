@@ -1,4 +1,5 @@
 import React, { Suspense, lazy, useEffect, useRef, useState } from 'react';
+import { AlertTriangle } from 'lucide-react';
 import {
   BairroTaxa,
   Cliente,
@@ -253,6 +254,7 @@ export default function App() {
   const [modalAberturaTurnoApp, setModalAberturaTurnoApp] = useState(false);
   const [carregando, setCarregando] = useState(true);
   const [sessaoConfirmada, setSessaoConfirmada] = useState(false);
+  const [erroSessao, setErroSessao] = useState<string | null>(null);
   const cargaEmAndamento = useRef(false);
   const [sincronizandoAgora, setSincronizandoAgora] = useState(false);
   const [quotasEmpresa, setQuotasEmpresa] = useState<QuotasEmpresa | null>(null);
@@ -358,6 +360,7 @@ export default function App() {
     }
     if (cargaEmAndamento.current && !forceSupabaseSync) return;
     cargaEmAndamento.current = true;
+    setErroSessao(null);
 
     try {
       if (forceSupabaseSync) {
@@ -417,7 +420,14 @@ export default function App() {
       if (!resCtx.ok) {
         if (resCtx.status === 401) {
           encerrarSessaoLocal();
+          return;
         }
+        let msgErro = `Não foi possível validar sua sessão (HTTP ${resCtx.status}).`;
+        try {
+          const errBody = await resCtx.json();
+          if (errBody?.error) msgErro = String(errBody.error);
+        } catch {}
+        setErroSessao(msgErro);
         return;
       }
       const dataCtx = await parseSafeJson(resCtx);
@@ -1112,10 +1122,48 @@ export default function App() {
   }
 
   if (!sessaoConfirmada) {
+    if (erroSessao) {
+      return (
+        <div className="min-h-screen bg-slate-950 flex items-center justify-center p-4 text-slate-200">
+          <div className="w-full max-w-md rounded-2xl border border-slate-800 bg-slate-900/90 p-6 shadow-2xl space-y-4 text-center">
+            <div className="w-12 h-12 mx-auto rounded-2xl bg-rose-500/15 border border-rose-500/30 text-rose-400 flex items-center justify-center">
+              <AlertTriangle className="w-6 h-6" />
+            </div>
+            <div className="space-y-1.5">
+              <h2 className="text-base font-bold text-white">Acesso indisponível</h2>
+              <p className="text-xs text-slate-300 leading-relaxed">{erroSessao}</p>
+            </div>
+            <div className="flex flex-col sm:flex-row items-center justify-center gap-2 pt-2">
+              <button
+                type="button"
+                onClick={() => carregarDadosServidor()}
+                className="w-full sm:w-auto px-4 py-2 rounded-xl bg-slate-800 hover:bg-slate-700 text-xs font-bold text-slate-200 border border-slate-700 cursor-pointer"
+              >
+                Tentar novamente
+              </button>
+              <button
+                type="button"
+                onClick={encerrarSessaoLocal}
+                className="w-full sm:w-auto px-4 py-2 rounded-xl bg-blue-600 hover:bg-blue-500 text-xs font-bold text-white cursor-pointer"
+              >
+                Sair / Trocar de conta
+              </button>
+            </div>
+          </div>
+        </div>
+      );
+    }
     return (
       <div className="min-h-screen bg-slate-950 flex flex-col items-center justify-center gap-3 text-slate-300">
         <div className="w-8 h-8 border-3 border-blue-500 border-t-transparent rounded-full animate-spin" />
         <p className="text-xs font-semibold">Confirmando sessão...</p>
+        <button
+          type="button"
+          onClick={encerrarSessaoLocal}
+          className="mt-2 px-3 py-1.5 rounded-lg text-[11px] font-semibold text-slate-400 hover:text-white hover:bg-slate-800/70 transition-colors cursor-pointer"
+        >
+          Cancelar e sair
+        </button>
       </div>
     );
   }

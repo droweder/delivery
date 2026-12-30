@@ -1419,13 +1419,17 @@ async function authMiddleware(req: any, res: express.Response, next: express.Nex
         await getFreshEmpresas();
         emp = empresas.find((e) => e.id === req.empresaId);
       }
-      if (emp && (emp.status === 'BLOQUEADO' || emp.status === 'PENDENTE')) {
+      if (emp && emp.status === 'PENDENTE') {
         return res.status(403).json({
-          error:
-            emp.status === 'PENDENTE'
-              ? 'O cadastro desta empresa ainda está pendente de liberação.'
-              : 'O acesso desta empresa está temporariamente bloqueado. Entre em contato com o suporte.',
+          error: 'O cadastro desta empresa ainda está pendente de liberação.',
         });
+      }
+      if (emp && (emp.status === 'INATIVO' || emp.status === 'BLOQUEADO' || emp.status === 'SUSPENSO')) {
+        if (user.perfil !== 'ADMIN') {
+          return res.status(403).json({
+            error: `A empresa "${emp.nomeFantasia}" está ${emp.status.toLowerCase()}. Acesso permitido apenas ao usuário administrador da empresa para consultas.`,
+          });
+        }
       }
     }
 
@@ -6302,11 +6306,13 @@ Se algum campo não for identificado no documento, retorne null para ele.`;
         }
         if (usr.perfil !== 'SUPER_ADMIN' && usr.empresaId) {
           const empUser = empresas.find((e) => e.id === usr.empresaId);
-          if (empUser?.status === 'BLOQUEADO') {
-            return 'O acesso desta empresa está bloqueado. Contate o administrador da plataforma.';
-          }
           if (empUser?.status === 'PENDENTE') {
             return 'O cadastro desta empresa ainda está pendente de liberação.';
+          }
+          if (empUser && (empUser.status === 'INATIVO' || empUser.status === 'BLOQUEADO' || empUser.status === 'SUSPENSO')) {
+            if (usr.perfil !== 'ADMIN') {
+              return `A empresa "${empUser.nomeFantasia}" está ${empUser.status.toLowerCase()}. Acesso permitido apenas ao usuário administrador da empresa para consultas.`;
+            }
           }
         }
         return null;
