@@ -3,9 +3,28 @@
 // Estratégia de Cache e Sincronização em Segundo Plano para Entregadores
 // ============================================================================
 
-const CACHE_NAME = 'movedelivery-v6';
+const CACHE_NAME = 'movedelivery-v7';
 const OSM_TILE_CACHE = 'movedelivery-osm-tiles-v1';
+const MAX_OSM_TILES = 150;
 const STATIC_ASSETS = ['/', '/manifest.json', '/favicon.svg'];
+
+async function safeCachePut(cacheName, request, response) {
+  try {
+    const cache = await caches.open(cacheName);
+    if (cacheName === OSM_TILE_CACHE) {
+      const keys = await cache.keys();
+      if (keys.length >= MAX_OSM_TILES) {
+        await Promise.all(keys.slice(0, keys.length - MAX_OSM_TILES + 20).map((k) => cache.delete(k)));
+      }
+    }
+    await cache.put(request, response);
+  } catch (err) {
+    // Se estourar cota (QuotaExceededError), limpa cache de tiles antigo e tenta ignorar sem quebrar
+    if (err && err.name === 'QuotaExceededError') {
+      await caches.delete(OSM_TILE_CACHE).catch(() => {});
+    }
+  }
+}
 
 // 1. INSTALAÇÃO: Armazena o Shell da Aplicação no Cache do Navegador
 self.addEventListener('install', (event) => {
@@ -67,7 +86,7 @@ self.addEventListener('fetch', (event) => {
         const networkPromise = fetch(event.request)
           .then((networkResponse) => {
             if (networkResponse && (networkResponse.ok || networkResponse.type === 'opaque')) {
-              cache.put(event.request, networkResponse.clone()).catch(() => {});
+              void safeCachePut(OSM_TILE_CACHE, event.request, networkResponse.clone());
             }
             return networkResponse;
           })
@@ -96,10 +115,7 @@ self.addEventListener('fetch', (event) => {
       fetch(event.request)
         .then((networkResponse) => {
           if (networkResponse.ok) {
-            const responseClone = networkResponse.clone();
-            caches.open(CACHE_NAME).then((cache) => {
-              cache.put(event.request, responseClone);
-            });
+            void safeCachePut(CACHE_NAME, event.request, networkResponse.clone());
           }
           return networkResponse;
         })
@@ -124,12 +140,10 @@ self.addEventListener('fetch', (event) => {
           if (networkResponse.ok) {
             const cloneRoot = networkResponse.clone();
             const cloneRoute = url.pathname && url.pathname !== '/' ? networkResponse.clone() : null;
-            caches.open(CACHE_NAME).then((cache) => {
-              cache.put('/', cloneRoot).catch(() => {});
-              if (cloneRoute) {
-                cache.put(url.pathname, cloneRoute).catch(() => {});
-              }
-            });
+            void safeCachePut(CACHE_NAME, '/', cloneRoot);
+            if (cloneRoute) {
+              void safeCachePut(CACHE_NAME, url.pathname, cloneRoute);
+            }
           }
           return networkResponse;
         })
@@ -155,7 +169,7 @@ self.addEventListener('fetch', (event) => {
           fetch(event.request)
             .then((networkResponse) => {
               if (networkResponse.ok) {
-                caches.open(CACHE_NAME).then((cache) => cache.put(event.request, networkResponse));
+                void safeCachePut(CACHE_NAME, event.request, networkResponse.clone());
               }
             })
             .catch(() => {});
@@ -164,8 +178,7 @@ self.addEventListener('fetch', (event) => {
 
         return fetch(event.request).then((networkResponse) => {
           if (networkResponse.ok) {
-            const clone = networkResponse.clone();
-            caches.open(CACHE_NAME).then((cache) => cache.put(event.request, clone));
+            void safeCachePut(CACHE_NAME, event.request, networkResponse.clone());
           }
           return networkResponse;
         });
@@ -214,16 +227,21 @@ self.addEventListener('push', (event) => {
     ? `/?tab=entregador&pedido=${encodeURIComponent(data.pedidoId)}`
     : data.url || '/?tab=entregador';
 
+  const tituloFinal = data.title || data.titulo || '🔔 MoveDelivery: Novo Pedido';
+  const corpoFinal = data.body || data.corpo || 'Você recebeu um novo pedido na sua rota de entregas.';
+  const notifTag = `pedido-${data.pedidoId || data.id || 'geral'}`;
+
   const options = {
-    body: data.body || data.corpo,
-    icon: 'https://phofwpyxbeulodrzfdjq.supabase.co/storage/v1/object/public/imagens_app/movedelivery_favicom.png',
-    badge: 'https://phofwpyxbeulodrzfdjq.supabase.co/storage/v1/object/public/imagens_app/movedelivery_favicom.png',
-    tag: `pedido-${data.pedidoId || Date.now()}`,
+    body: corpoFinal,
+    icon: '/favicon.svg',
+    badge: '/favicon.svg',
+    tag: notifTag,
     vibrate: [300, 100, 300, 100, 400],
     data: {
       url: targetUrl,
       pedidoId: data.pedidoId,
-      timestamp: new Date().toISOString(),
+      id: data.id,
+      timestamp: data.timestamp || new Date().toISOString(),
     },
     actions: data.acoes || [
       { action: 'abrir', title: '👀 Ver Rota' },
@@ -234,19 +252,28 @@ self.addEventListener('push', (event) => {
   };
 
   event.waitUntil(
-    self.registration
-      .showNotification(data.title || data.titulo || '🔔 MoveDelivery: Novo Pedido', options)
-      .then(() => {
-        return self.clients
-          .matchAll({ type: 'window', includeUncontrolled: true })
-          .then((clientList) => {
-            clientList.forEach((client) => {
-              client.postMessage({
-                type: 'PUSH_NOTIFICATION_RECEIVED',
-                payload: data,
-              });
-            });
+    self.clients
+      .matchAll({ type: 'window', includeUncontrolled: true })
+      .then(async (clientList) => {
+        const payloadNormalizado = {
+          ...data,
+          id: data.id || `sw_${Date.now()}`,
+          titulo: tituloFinal,
+          corpo: corpoFinal,
+        };
+        const temClienteVisivel = clientList.some(
+          (c) => c.visibilityState === 'visible' || c.focused
+        );
+        clientList.forEach((client) => {
+          client.postMessage({
+            type: 'PUSH_NOTIFICATION_RECEIVED',
+            payload: payloadNormalizado,
           });
+        });
+        // Só exibe notificação nativa do SO se o app estiver em segundo plano / tela bloqueada
+        if (!temClienteVisivel) {
+          await self.registration.showNotification(tituloFinal, options);
+        }
       })
   );
 });

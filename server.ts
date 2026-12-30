@@ -1,5 +1,6 @@
 import 'dotenv/config';
 import crypto from 'crypto';
+import fs from 'fs';
 import express from 'express';
 import helmet from 'helmet';
 import rateLimit from 'express-rate-limit';
@@ -3438,6 +3439,7 @@ async function getFreshPedidos(): Promise<Pedido[]> {
 }
 
 // VAPID Web Push Keys Setup (Supabase / W3C Standard)
+const VAPID_CACHE_PATH = path.resolve(process.cwd(), '.env.vapid.json');
 let vapidKeys = {
   publicKey: process.env.VAPID_PUBLIC_KEY || '',
   privateKey: process.env.VAPID_PRIVATE_KEY || '',
@@ -3445,9 +3447,28 @@ let vapidKeys = {
 
 if (!vapidKeys.publicKey || !vapidKeys.privateKey) {
   try {
+    if (fs.existsSync(VAPID_CACHE_PATH)) {
+      const saved = JSON.parse(fs.readFileSync(VAPID_CACHE_PATH, 'utf-8'));
+      if (saved?.publicKey && saved?.privateKey) {
+        vapidKeys = { publicKey: String(saved.publicKey), privateKey: String(saved.privateKey) };
+        console.log('[Web Push] Chaves VAPID carregadas de .env.vapid.json (persistentes entre reinícios).');
+      }
+    }
+  } catch (e) {
+    console.warn('[Web Push] Erro ao ler .env.vapid.json:', e);
+  }
+}
+
+if (!vapidKeys.publicKey || !vapidKeys.privateKey) {
+  try {
     const generated = webpush.generateVAPIDKeys();
     vapidKeys = generated;
-    console.log('[Web Push / Supabase] Chaves VAPID geradas automaticamente para Web Push W3C.');
+    try {
+      fs.writeFileSync(VAPID_CACHE_PATH, JSON.stringify(generated, null, 2), 'utf-8');
+      console.log('[Web Push / Supabase] Chaves VAPID geradas e salvas em .env.vapid.json (defina VAPID_PUBLIC_KEY e VAPID_PRIVATE_KEY em produção).');
+    } catch {
+      console.log('[Web Push / Supabase] Chaves VAPID geradas automaticamente para Web Push W3C.');
+    }
   } catch (e) {
     console.warn('[Web Push] Aviso ao gerar chaves VAPID:', e);
   }
@@ -3572,12 +3593,14 @@ async function dispararNotificacaoPush(
   // 2. Disparo Web Push Real (W3C Push via VAPID para os navegadores do entregador)
   const subsDoEntregador = pushSubscriptions.filter((s) => s.entregadorId === dados.entregadorId && s.ativo);
   const payloadPush = JSON.stringify({
+    id: notificacao.id,
     title: notificacao.titulo,
     body: notificacao.corpo,
     pedidoId: notificacao.pedidoId,
     pedidoCodigo: notificacao.pedidoCodigo,
+    valorTotal: notificacao.valorTotal,
     prioridade: notificacao.prioridade,
-    url: `/entregador?pedido=${notificacao.pedidoId || ''}`,
+    url: `/?tab=entregador&pedido=${encodeURIComponent(notificacao.pedidoId || '')}`,
     timestamp: notificacao.timestamp,
   });
 
@@ -3601,6 +3624,14 @@ async function dispararNotificacaoPush(
           if (err.statusCode === 410 || err.statusCode === 404) {
             console.log(`[Web Push] Inscrição expirada ou cancelada: ${sub.endpoint.substring(0, 45)}...`);
             sub.ativo = false;
+            try {
+              const sb = getSupabase();
+              if (sb) {
+                Promise.resolve(
+                  sb.from('push_subscriptions').update({ ativo: false }).eq('endpoint', sub.endpoint)
+                ).catch(() => {});
+              }
+            } catch {}
           } else {
             console.warn('[Web Push] Falha ao entregar push nativo:', err.message || err);
           }
@@ -8583,12 +8614,42 @@ out tags;`;
       return res.status(403).json({ error: 'Acesso negado: você só pode enviar localização do seu próprio vínculo de entregador.' });
     }
 
+    const latNum = Number(lat);
+    const lngNum = Number(lng);
+    if (!Number.isFinite(latNum) || !Number.isFinite(lngNum) || (latNum === 0 && lngNum === 0)) {
+      return res.status(400).json({ error: 'Coordenadas GPS inválidas.' });
+    }
+
     const agoraIso = new Date().toISOString();
-    ent.latAtual = Number(lat);
-    ent.lngAtual = Number(lng);
+    ent.latAtual = latNum;
+    ent.lngAtual = lngNum;
     ent.ultimaAtualizacaoGps = agoraIso;
     if (bateriaNivel !== undefined && !isNaN(Number(bateriaNivel))) {
       ent.bateriaNivel = Math.min(100, Math.max(0, Number(bateriaNivel)));
+    }
+
+    // Só grava ponto no histórico se moveu >= 15m ou se passaram >= 60s desde o último ponto registrado
+    let ultimoPonto: PontoLocalizacaoHistorico | undefined;
+    for (let i = historicoLocalizacoes.length - 1; i >= 0; i--) {
+      if (historicoLocalizacoes[i].entregadorId === ent.id) {
+        ultimoPonto = historicoLocalizacoes[i];
+        break;
+      }
+    }
+
+    let deveGravarHistorico = true;
+    if (ultimoPonto) {
+      const elapsedMs = Date.now() - new Date(ultimoPonto.timestamp).getTime();
+      const rad = Math.PI / 180;
+      const dLat = (latNum - ultimoPonto.lat) * rad;
+      const dLng = (lngNum - ultimoPonto.lng) * rad;
+      const a =
+        Math.sin(dLat / 2) ** 2 +
+        Math.cos(ultimoPonto.lat * rad) * Math.cos(latNum * rad) * Math.sin(dLng / 2) ** 2;
+      const distMetros = 6371000 * 2 * Math.atan2(Math.sqrt(a), Math.sqrt(1 - a));
+      if (distMetros < 15 && elapsedMs < 60000) {
+        deveGravarHistorico = false;
+      }
     }
 
     const novoPonto: PontoLocalizacaoHistorico = {
@@ -8596,8 +8657,8 @@ out tags;`;
       empresaId: ent.empresaId || 'emp1',
       entregadorId: ent.id,
       entregadorNome: ent.nome,
-      lat: Number(lat),
-      lng: Number(lng),
+      lat: latNum,
+      lng: lngNum,
       velocidadeKmh: velocidadeKmh !== undefined ? Number(velocidadeKmh) : 0,
       bateriaNivel: ent.bateriaNivel,
       precisaoMetros: precisaoMetros !== undefined ? Number(precisaoMetros) : 10,
@@ -8607,34 +8668,38 @@ out tags;`;
       timestamp: agoraIso,
     };
 
-    historicoLocalizacoes.push(novoPonto);
-    if (historicoLocalizacoes.length > 5000) {
-      historicoLocalizacoes.shift();
+    if (deveGravarHistorico) {
+      historicoLocalizacoes.push(novoPonto);
+      if (historicoLocalizacoes.length > 5000) {
+        historicoLocalizacoes.shift();
+      }
     }
 
     // Persiste no Supabase se configurado
     try {
       const supabase = getSupabase();
       if (supabase) {
-        Promise.resolve(
-          supabase.from('historico_localizacoes').insert([
-            {
-              id: novoPonto.id,
-              empresa_id: novoPonto.empresaId,
-              entregador_id: novoPonto.entregadorId,
-              entregador_nome: novoPonto.entregadorNome,
-              lat: novoPonto.lat,
-              lng: novoPonto.lng,
-              velocidade_kmh: novoPonto.velocidadeKmh,
-              bateria_nivel: novoPonto.bateriaNivel,
-              precisao_metros: novoPonto.precisaoMetros,
-              pedido_id_em_andamento: novoPonto.pedidoIdEmAndamento,
-              pedido_codigo_em_andamento: novoPonto.pedidoCodigoEmAndamento,
-              status_entregador: novoPonto.statusEntregador,
-              timestamp: novoPonto.timestamp,
-            },
-          ])
-        ).catch(() => {});
+        if (deveGravarHistorico) {
+          Promise.resolve(
+            supabase.from('historico_localizacoes').insert([
+              {
+                id: novoPonto.id,
+                empresa_id: novoPonto.empresaId,
+                entregador_id: novoPonto.entregadorId,
+                entregador_nome: novoPonto.entregadorNome,
+                lat: novoPonto.lat,
+                lng: novoPonto.lng,
+                velocidade_kmh: novoPonto.velocidadeKmh,
+                bateria_nivel: novoPonto.bateriaNivel,
+                precisao_metros: novoPonto.precisaoMetros,
+                pedido_id_em_andamento: novoPonto.pedidoIdEmAndamento,
+                pedido_codigo_em_andamento: novoPonto.pedidoCodigoEmAndamento,
+                status_entregador: novoPonto.statusEntregador,
+                timestamp: novoPonto.timestamp,
+              },
+            ])
+          ).catch(() => {});
+        }
 
         Promise.resolve(
           supabase
@@ -8642,7 +8707,10 @@ out tags;`;
             .update({
               lat: ent.latAtual,
               lng: ent.lngAtual,
+              lat_atual: ent.latAtual,
+              lng_atual: ent.lngAtual,
               ultima_localizacao: agoraIso,
+              ultima_atualizacao_gps: agoraIso,
               bateria: ent.bateriaNivel,
             })
             .eq('id', ent.id)
@@ -13192,6 +13260,22 @@ out tags;`;
       console.warn('[Supabase Corrigir] Erro:', e?.message || e);
     }
 
+    if (pedido.status === 'EM_ROTA' && pedido.entregadorId) {
+      await dispararNotificacaoPush({
+        entregadorId: pedido.entregadorId,
+        titulo: `🔔 Pedido ${pedido.codigo} Reenviado!`,
+        corpo: `${pedido.cliente.nome} • ${pedido.cliente.endereco}, ${pedido.cliente.numero} (${pedido.cliente.bairroNome}) • Total: R$ ${pedido.total.toFixed(2)}`,
+        tipo: 'NOVO_PEDIDO',
+        pedidoId: pedido.id,
+        pedidoCodigo: pedido.codigo,
+        valorTotal: pedido.total,
+        bairroNome: pedido.cliente.bairroNome,
+        endereco: pedido.cliente.endereco,
+        prioridade: 'ALTA',
+        canal: 'SUPABASE_REALTIME',
+      });
+    }
+
     res.json({ sucesso: true, mensagem: 'Pedido corrigido com sucesso!', pedido });
   });
 
@@ -13332,35 +13416,19 @@ out tags;`;
       const statusAnterior = p.status;
       p.entregadorId = entregador.id;
       p.entregadorNome = `${entregador.nome} (${entregador.veiculo})`;
-      p.status = 'EM_ROTA';
+      // Pedido atribuído permanece PENDENTE até o entregador aceitar/assumir no app
+      p.status = 'PENDENTE';
+      p.etapaRota = 'AGUARDANDO_ACEITE';
       p.despachadoEm = new Date().toISOString();
       p.despachadoPor = despachadoPor || (req as any).user?.nome || 'Gerência';
       p.devolvidoParaCorrecao = false;
       p.versao += 1;
 
-      if (statusAnterior === 'PENDENTE' || statusAnterior === 'DEVOLVIDO_CORRECAO') {
-        for (const item of p.itens) {
-          await registrarMovimentacaoEstoque({
-            produtoId: item.produtoId,
-            empresaId: p.empresaId || tenantId,
-            tipoMovimentacao: 'DESPACHO_ROTA',
-            deltaCheio: -item.quantidade,
-            deltaVazio: 0,
-            pedidoId: p.id,
-            pedidoCodigo: p.codigo,
-            entregadorId: entregador.id,
-            entregadorNome: entregador.nome,
-            motivo: `Despacho em rota no pedido ${p.codigo} para o entregador ${entregador.nome}`,
-            usuarioResponsavel: p.despachadoPor,
-          });
-        }
-      }
-
       await registrarEventoPedido({
         empresaId: p.empresaId || tenantId,
         pedidoId: p.id,
-        tipo: 'DESPACHO_ROTA',
-        descricao: `Despachado para ${entregador.nome} por ${p.despachadoPor}`,
+        tipo: 'ATRIBUICAO_ENTREGADOR',
+        descricao: `Atribuído para ${entregador.nome} por ${p.despachadoPor} (aguardando aceite do entregador)`,
         usuarioId: (req as any).user?.id,
         usuarioNome: p.despachadoPor,
         metadata: { entregadorId: entregador.id, statusAnterior },
@@ -13369,10 +13437,7 @@ out tags;`;
       pedidosAtualizados.push(p);
     }
 
-    entregador.status = 'EM_ROTA';
-    entregador.pedidosAtivosCount = pedidos.filter(
-      (p) => belongsToTenant(p.empresaId, tenantId) && p.entregadorId === entregador.id && p.status === 'EM_ROTA'
-    ).length;
+    sincronizarContagemEntregadores([entregador.id]);
 
     try {
       const supabase = getSupabase();
@@ -13385,6 +13450,7 @@ out tags;`;
               entregador_id: p.entregadorId,
               entregador_nome: p.entregadorNome,
               status: p.status,
+              etapa_rota: p.etapaRota,
               despachado_em: p.despachadoEm,
               despachado_por: p.despachadoPor,
               devolvido_para_correcao: p.devolvidoParaCorrecao,
@@ -13599,12 +13665,12 @@ out tags;`;
     const entEmpId = entregador.empresaId || empId || 'emp1';
     entregador.ultimaSincronizacao = new Date().toISOString();
 
-    // Filtra pedidos em rota, já entregues ou concluídos no turno ativo (isolado por tenant)
+    // Filtra pedidos atribuídos (PENDENTE aguardando aceite), em rota, já entregues ou concluídos no turno ativo
     const pedidosCarga = pedidos.filter(
       (p) =>
         belongsToTenant(p.empresaId, entEmpId) &&
         p.entregadorId === id &&
-        (p.status === 'EM_ROTA' || p.status === 'ENTREGUE' || p.status === 'CONCLUIDO')
+        (p.status === 'PENDENTE' || p.status === 'EM_ROTA' || p.status === 'ENTREGUE' || p.status === 'CONCLUIDO')
     );
 
     const payload = {
@@ -13982,6 +14048,16 @@ out tags;`;
         });
 
         processados.push({ id: syncItem.id, pedidoId: syncItem.pedidoId, status: 'OK' });
+        continue;
+      }
+
+      if (pedido.status !== 'EM_ROTA') {
+        processados.push({
+          id: syncItem.id,
+          pedidoId: syncItem.pedidoId,
+          status: 'ERRO',
+          erro: `Somente pedidos EM_ROTA podem receber baixa (status atual: ${pedido.status})`,
+        });
         continue;
       }
 

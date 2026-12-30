@@ -13,6 +13,7 @@ import {
 } from '../types';
 import { formatarMoeda, formatarDataHora } from '../lib/thermalPrinter';
 import { nomeItemComCodigo } from '../lib/produto';
+import { pedidoDentroDaJanela } from '../lib/operacaoRegras';
 import { ModalBaixaEntrega } from './ModalBaixaEntrega';
 import {
   darBaixaOffline,
@@ -76,6 +77,7 @@ import {
   ThumbsUp,
   ThumbsDown,
   Flag,
+  Package,
 } from 'lucide-react';
 import { ModalDevolverPedido } from './ModalDevolverPedido';
 import { PixQrModal } from './PixQrModal';
@@ -212,15 +214,31 @@ export const AppEntregador: React.FC<Props> = ({
   const [historicoPush, setHistoricoPush] = useState<NotificacaoPush[]>([]);
   const [pushPopUpAtivo, setPushPopUpAtivo] = useState<NotificacaoPush | null>(null);
   const [modalPushAberto, setModalPushAberto] = useState(false);
+  const [modalRomaneioAberto, setModalRomaneioAberto] = useState(false);
   const [somHabilitado, setSomHabilitado] = useState(true);
 
   // GPS Tracking State
   const [gpsAtivo, setGpsAtivo] = useState(true);
+  const [gpsStatus, setGpsStatus] = useState<'ATIVO' | 'BUSCANDO' | 'NEGADO' | 'INDISPONIVEL' | 'ERRO_AUTH'>('BUSCANDO');
   const [coordsGps, setCoordsGps] = useState<{ lat: number; lng: number } | null>(null);
   const [ultimaAtualizacaoGpsStr, setUltimaAtualizacaoGpsStr] = useState<string>('');
   const coordsGpsRef = useRef<{ lat: number; lng: number; velocidade?: number; precisao?: number } | null>(null);
+  const ultimoEnvioGpsRef = useRef<{ lat: number; lng: number; timestamp: number } | null>(null);
+  const notifsProcessadasRef = useRef<Set<string>>(new Set());
   const pedidosLocaisRef = useRef<Pedido[]>(pedidosLocais);
   const entregadoresRef = useRef<Entregador[]>(entregadores);
+  const [isMobileViewport, setIsMobileViewport] = useState<boolean>(() =>
+    typeof window !== 'undefined' ? window.innerWidth < 768 : false
+  );
+
+  useEffect(() => {
+    const onResize = () => setIsMobileViewport(window.innerWidth < 768);
+    window.addEventListener('resize', onResize);
+    return () => window.removeEventListener('resize', onResize);
+  }, []);
+
+  const ehPerfilEntregador = Boolean(usuarioLogado?.entregadorIdVinculado || usuarioLogado?.cargo === 'ENTREGADOR');
+  const usarLayoutMobileNativo = isMobileViewport || ehPerfilEntregador;
 
   useEffect(() => {
     pedidosLocaisRef.current = pedidosLocais;
@@ -301,9 +319,35 @@ export const AppEntregador: React.FC<Props> = ({
   useEffect(() => {
     if (!gpsAtivo || !entregadorAtualId) return;
 
-    const enviarPosicaoGps = async (lat: number, lng: number, velocidade?: number, precisao?: number) => {
+    const calcularDistMetros = (lat1: number, lng1: number, lat2: number, lng2: number) => {
+      const rad = Math.PI / 180;
+      const dLat = (lat2 - lat1) * rad;
+      const dLng = (lng2 - lng1) * rad;
+      const a =
+        Math.sin(dLat / 2) ** 2 +
+        Math.cos(lat1 * rad) * Math.cos(lat2 * rad) * Math.sin(dLng / 2) ** 2;
+      return 6371000 * 2 * Math.atan2(Math.sqrt(a), Math.sqrt(1 - a));
+    };
+
+    const enviarPosicaoGps = async (
+      lat: number,
+      lng: number,
+      velocidade?: number,
+      precisao?: number,
+      forcarEnvio = false
+    ) => {
       coordsGpsRef.current = { lat, lng, velocidade, precisao };
       setCoordsGps({ lat, lng });
+
+      const ultimo = ultimoEnvioGpsRef.current;
+      const agora = Date.now();
+      if (!forcarEnvio && ultimo) {
+        const dist = calcularDistMetros(ultimo.lat, ultimo.lng, lat, lng);
+        if (dist < 15 && agora - ultimo.timestamp < 15000) {
+          return;
+        }
+      }
+
       setUltimaAtualizacaoGpsStr(new Date().toLocaleTimeString());
 
       const pedidoAtivo = pedidosLocaisRef.current.find((p) => p.status === 'EM_ROTA');
@@ -334,9 +378,16 @@ export const AppEntregador: React.FC<Props> = ({
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify(payloadPing),
         });
+        if (res.status === 401 || res.status === 403) {
+          setGpsStatus('ERRO_AUTH');
+          return;
+        }
         if (!res.ok) {
           await enfileirarGpsOffline(entregadorAtualId, payloadPing).catch(() => {});
+          return;
         }
+        setGpsStatus('ATIVO');
+        ultimoEnvioGpsRef.current = { lat, lng, timestamp: agora };
       } catch (e) {
         console.warn('[GPS Tracking] Offline/falha, enfileirando ping:', e);
         await enfileirarGpsOffline(entregadorAtualId, payloadPing).catch(() => {});
@@ -345,6 +396,7 @@ export const AppEntregador: React.FC<Props> = ({
 
     let watchId: number | null = null;
     if (typeof navigator !== 'undefined' && 'geolocation' in navigator) {
+      setGpsStatus('BUSCANDO');
       watchId = navigator.geolocation.watchPosition(
         (pos) => {
           const vel = pos.coords.speed !== null && Number.isFinite(pos.coords.speed)
@@ -354,26 +406,34 @@ export const AppEntregador: React.FC<Props> = ({
         },
         (err) => {
           console.warn('[GPS Geolocation] Não foi possível obter localização real do dispositivo:', err.message);
-          setUltimaAtualizacaoGpsStr('Sinal GPS indisponível');
+          if (err.code === 1) {
+            setGpsStatus('NEGADO');
+            setUltimaAtualizacaoGpsStr('Permissão GPS negada');
+          } else {
+            setGpsStatus('INDISPONIVEL');
+            setUltimaAtualizacaoGpsStr('Sinal GPS indisponível');
+          }
         },
         { enableHighAccuracy: true, timeout: 15000, maximumAge: 10000 }
       );
     } else {
+      setGpsStatus('INDISPONIVEL');
       setUltimaAtualizacaoGpsStr('GPS não suportado');
     }
 
     const interval = setInterval(() => {
-      // Heartbeat usando apenas a última coordenada real obtida pelo dispositivo
+      // Heartbeat periódico (45s) apenas se houver posição real e autorização válida
       const ultimaPosicao = coordsGpsRef.current;
       if (ultimaPosicao) {
         enviarPosicaoGps(
           ultimaPosicao.lat,
           ultimaPosicao.lng,
           ultimaPosicao.velocidade,
-          ultimaPosicao.precisao
+          ultimaPosicao.precisao,
+          true
         );
       }
-    }, 12000);
+    }, 45000);
 
     return () => {
       if (watchId !== null && typeof navigator !== 'undefined' && navigator.geolocation) {
@@ -510,13 +570,27 @@ export const AppEntregador: React.FC<Props> = ({
     }
   };
 
-  // Disparo / Recepção de Push Notification no App
-  const processarNovaNotificacaoRecebida = (novaNotif: NotificacaoPush) => {
+  // Disparo / Recepção de Push Notification no App (deduplicado entre SW e SSE)
+  const processarNovaNotificacaoRecebida = (novaNotif: NotificacaoPush, origem: 'SSE' | 'SW' = 'SSE') => {
+    const dedupKey = novaNotif.id || `${novaNotif.pedidoId || ''}:${novaNotif.titulo}`;
+    if (notifsProcessadasRef.current.has(dedupKey)) {
+      return;
+    }
+    notifsProcessadasRef.current.add(dedupKey);
+    if (notifsProcessadasRef.current.size > 50) {
+      const firstKey = notifsProcessadasRef.current.values().next().value;
+      if (firstKey) notifsProcessadasRef.current.delete(firstKey);
+    }
+
     if (somHabilitado) {
       playPushChime(novaNotif.prioridade);
     }
     triggerPushVibration(novaNotif.prioridade === 'URGENTE' ? [300, 100, 300, 100, 400] : [200, 100, 200]);
-    showNativePushNotification(novaNotif);
+
+    // Só dispara notificação nativa do SO se veio do SSE com a aba em segundo plano
+    if (origem !== 'SW' && typeof document !== 'undefined' && document.visibilityState !== 'visible') {
+      showNativePushNotification(novaNotif);
+    }
 
     // Pop-up in-app
     setPushPopUpAtivo(novaNotif);
@@ -554,7 +628,7 @@ export const AppEntregador: React.FC<Props> = ({
     // Escuta eventos vindos do Service Worker
     const handleServiceWorkerMessage = (event: MessageEvent) => {
       if (event.data?.type === 'PUSH_NOTIFICATION_RECEIVED') {
-        processarNovaNotificacaoRecebida(event.data.payload);
+        processarNovaNotificacaoRecebida(event.data.payload, 'SW');
       } else if (event.data?.type === 'TRIGGER_OFFLINE_SYNC') {
         sincronizarFila();
       } else if (event.data?.type === 'NAVIGATE_TO_PEDIDO' && event.data?.pedidoId) {
@@ -574,7 +648,7 @@ export const AppEntregador: React.FC<Props> = ({
       try {
         const payload = JSON.parse(e.data);
         if (payload.titulo && payload.corpo) {
-          processarNovaNotificacaoRecebida(payload);
+          processarNovaNotificacaoRecebida(payload, 'SSE');
         }
       } catch (err) {
         // Ignora
@@ -726,11 +800,18 @@ export const AppEntregador: React.FC<Props> = ({
     pedido: Pedido,
     etapa: 'ACEITAR' | 'RECUSAR' | 'NO_CLIENTE'
   ) => {
+    if (etapa === 'ACEITAR' && !pedidoDentroDaJanela(pedido)) {
+      toast.aviso(
+        `Pedido ${pedido.codigo} possui entrega futura (${formatarDataHora(pedido.dataHoraEntregaAgendada)}). Não é possível aceitar antes da janela de entrega.`
+      );
+      return;
+    }
+
     let motivoRecusa: string | undefined;
     if (etapa === 'RECUSAR') {
       const m = await promptDialog({
         titulo: `Recusar Rota ${pedido.codigo}`,
-        mensagem: 'Informe o motivo para devolver este pedido para a fila pendente da base:',
+        mensagem: 'Informe o motivo para devolver este pedido para revisão no PDV:',
         placeholder: 'Ex: Veículo sem espaço, região distante, cliente errado...',
         textoConfirmar: 'Recusar Rota',
         obrigatorio: true,
@@ -740,15 +821,18 @@ export const AppEntregador: React.FC<Props> = ({
     }
 
     if (isOffline) {
-      // Atualiza localmente na UI quando offline para etapas de deslocamento
       if (etapa === 'ACEITAR' || etapa === 'NO_CLIENTE') {
         const novaEtapa = etapa === 'ACEITAR' ? 'EM_DESLOCAMENTO' : 'NO_CLIENTE';
         setPedidosLocais((prev) =>
-          prev.map((p) => (p.id === pedido.id ? { ...p, etapaRota: novaEtapa } : p))
+          prev.map((p) =>
+            p.id === pedido.id
+              ? { ...p, status: etapa === 'ACEITAR' ? 'EM_ROTA' : p.status, etapaRota: novaEtapa }
+              : p
+          )
         );
         toast.info('Etapa registrada localmente no modo offline.');
       } else {
-        toast.aviso('Para recusar uma rota e retornar o pedido para a base, utilize Devolver.');
+        toast.aviso('Para recusar uma rota e enviar para revisão no PDV, conecte-se ou utilize Devolver.');
       }
       return;
     }
@@ -772,15 +856,19 @@ export const AppEntregador: React.FC<Props> = ({
 
       if (etapa === 'RECUSAR') {
         setPedidosLocais((prev) => prev.filter((p) => p.id !== pedido.id));
-        toast.info(`Pedido ${pedido.codigo} recusado e devolvido à fila da base.`);
+        toast.info(`Pedido ${pedido.codigo} recusado e enviado para revisão no PDV.`);
       } else {
         const novaEtapa = etapa === 'ACEITAR' ? 'EM_DESLOCAMENTO' : 'NO_CLIENTE';
         setPedidosLocais((prev) =>
-          prev.map((p) => (p.id === pedido.id ? { ...p, etapaRota: novaEtapa } : p))
+          prev.map((p) =>
+            p.id === pedido.id
+              ? { ...p, status: 'EM_ROTA', etapaRota: novaEtapa }
+              : p
+          )
         );
         toast.sucesso(
           etapa === 'ACEITAR'
-            ? `Rota ${pedido.codigo} aceita! Bom deslocamento.`
+            ? `Rota ${pedido.codigo} aceita! Pedido agora está Em Rota.`
             : `Chegada registrada no pedido ${pedido.codigo}!`
         );
       }
@@ -795,40 +883,12 @@ export const AppEntregador: React.FC<Props> = ({
 
   const [abaMobile, setAbaMobile] = useState<'ROTA' | 'CONCLUIDAS'>('ROTA');
   const [pedidoParaPix, setPedidoParaPix] = useState<Pedido | null>(null);
-  const [etapaProcessandoId, setEtapaProcessandoId] = useState<string | null>(null);
 
-  // Filtros de Pedidos Ativos vs Entregues (ordenados por ordemRota quando roteirizado)
+  // Filtros de Pedidos Ativos (PENDENTE aguardando aceite + EM_ROTA) vs Entregues
   const pedidosPendentesNaRota = pedidosLocais
-    .filter((p) => p.status === 'EM_ROTA')
+    .filter((p) => p.status === 'EM_ROTA' || p.status === 'PENDENTE')
     .slice()
     .sort((a, b) => (a.ordemRota ?? 9999) - (b.ordemRota ?? 9999));
-
-  const handleAtualizarEtapaRota = async (pedido: Pedido, etapa: 'A_CAMINHO' | 'NO_LOCAL') => {
-    if (isOffline) {
-      setNotificacao({ tipo: 'erro', texto: 'Conecte-se à internet para atualizar o rastreio ao vivo.' });
-      return;
-    }
-    setEtapaProcessandoId(pedido.id);
-    try {
-      const res = await fetch('/api/entregador/etapa-rota', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ pedidoId: pedido.id, etapaRota: etapa }),
-      });
-      const data = await res.json();
-      if (!res.ok) throw new Error(data.error || 'Erro ao atualizar etapa.');
-      setPedidosLocais((prev) => prev.map((p) => (p.id === pedido.id ? data.pedido : p)));
-      onPedidoAtualizadoNoServidor?.();
-      setNotificacao({
-        tipo: 'sucesso',
-        texto: etapa === 'NO_LOCAL' ? `${pedido.codigo}: marcado como "Cheguei no local".` : `${pedido.codigo}: marcado como "A caminho".`,
-      });
-    } catch (err: any) {
-      setNotificacao({ tipo: 'erro', texto: err.message || 'Falha ao atualizar etapa.' });
-    } finally {
-      setEtapaProcessandoId(null);
-    }
-  };
 
   const handleMoverOrdemRota = async (idxAtual: number, direcao: -1 | 1) => {
     const novoIdx = idxAtual + direcao;
@@ -859,127 +919,88 @@ export const AppEntregador: React.FC<Props> = ({
   const totalNaoLidas = historicoPush.filter((n) => !n.lida).length;
 
   return (
-    <div className="space-y-4">
-      {/* Header Info com Botão de Menus Integrado */}
-      <ModuloHeader
-        activeTab={activeTab}
-        setActiveTab={setActiveTab}
-        usuarioLogado={usuarioLogado}
-        isSuperAdmin={isSuperAdmin}
-        pedidosPendentesCount={pedidosPendentesCount}
-        pedidosEmRotaCount={pedidosEmRotaCount}
-        pedidosEntreguesCount={pedidosEntreguesCount}
-        moduloNumero="3"
-        moduloCor="bg-emerald-100 text-emerald-800 dark:bg-emerald-950/80 dark:text-emerald-300"
-        titulo="PWA Mobile Entregador • Offline-First + Push"
-        subtitulo="Notificações push em segundo plano com som cristalino, motor háptico de vibração e sincronização resiliente via IndexedDB."
-      >
-        {/* Courier Selector & Simulation Toggles */}
-        <div className="flex items-center flex-wrap gap-2">
-          <select
-            id="select-entregador-ativo"
-            value={entregadorAtualId}
-            onChange={(e) => setEntregadorAtualId(e.target.value)}
-            className="px-2.5 py-1.5 rounded-xl border border-slate-300 dark:border-slate-700 font-bold text-slate-800 dark:text-slate-200 bg-slate-50 dark:bg-slate-800 text-xs shadow-xs"
-          >
-            {entregadores.map((ent) => (
-              <option key={ent.id} value={ent.id}>
-                🛵 {ent.nome} ({ent.veiculo?.split(' ')[0]})
-              </option>
-            ))}
-          </select>
+    <div className={usarLayoutMobileNativo ? 'space-y-2' : 'space-y-4'}>
+      {/* Header Info apenas para visão desktop de gerentes/admins */}
+      {!usarLayoutMobileNativo && (
+        <ModuloHeader
+          activeTab={activeTab}
+          setActiveTab={setActiveTab}
+          usuarioLogado={usuarioLogado}
+          isSuperAdmin={isSuperAdmin}
+          pedidosPendentesCount={pedidosPendentesCount}
+          pedidosEmRotaCount={pedidosEmRotaCount}
+          pedidosEntreguesCount={pedidosEntreguesCount}
+          moduloNumero="3"
+          moduloCor="bg-emerald-100 text-emerald-800 dark:bg-emerald-950/80 dark:text-emerald-300"
+          titulo="PWA Mobile Entregador • Offline-First + Push"
+          subtitulo="Simulação desktop da visão do entregador em campo."
+        >
+          <div className="flex items-center flex-wrap gap-2">
+            <select
+              id="select-entregador-ativo"
+              value={entregadorAtualId}
+              onChange={(e) => setEntregadorAtualId(e.target.value)}
+              className="px-2.5 py-1.5 rounded-xl border border-slate-300 dark:border-slate-700 font-bold text-slate-800 dark:text-slate-200 bg-slate-50 dark:bg-slate-800 text-xs shadow-xs"
+            >
+              {entregadores.map((ent) => (
+                <option key={ent.id} value={ent.id}>
+                  🛵 {ent.nome} ({ent.veiculo?.split(' ')[0]})
+                </option>
+              ))}
+            </select>
 
-          {/* Push History / Drawer Button */}
-          <button
-            onClick={() => setModalPushAberto(true)}
-            className="relative flex items-center gap-1 px-2.5 py-1.5 rounded-xl bg-slate-100 dark:bg-slate-800 hover:bg-slate-200 dark:hover:bg-slate-700 text-slate-800 dark:text-slate-200 font-bold text-xs border border-slate-300 dark:border-slate-700 transition-all shadow-xs"
-            title="Ver Histórico de Notificações Push"
-          >
-            <Bell className="w-3.5 h-3.5 text-blue-600" />
-            <span>Notificações</span>
-            {totalNaoLidas > 0 && (
-              <span className="ml-1 px-1.5 py-0.2 rounded-full bg-red-600 text-white text-[10px] font-black animate-pulse">
-                {totalNaoLidas}
-              </span>
-            )}
-          </button>
+            <button
+              onClick={() => setModoMolduraCelular(!modoMolduraCelular)}
+              className="px-2.5 py-1.5 rounded-xl bg-slate-100 dark:bg-slate-800 hover:bg-slate-200 dark:hover:bg-slate-700 text-slate-700 dark:text-slate-200 font-bold text-xs border border-slate-300 dark:border-slate-700 transition-all"
+            >
+              {modoMolduraCelular ? 'Modo Expandido' : 'Modo Celular'}
+            </button>
+          </div>
+        </ModuloHeader>
+      )}
 
-          {/* Toggle Sound */}
-          <button
-            onClick={() => {
-              setSomHabilitado(!somHabilitado);
-              if (!somHabilitado) playPushChime('NORMAL');
-            }}
-            className={`p-1.5 rounded-xl border text-xs font-bold transition-all ${
-              somHabilitado
-                ? 'bg-amber-50 dark:bg-amber-950/50 text-amber-800 dark:text-amber-300 border-amber-300 dark:border-amber-700'
-                : 'bg-slate-100 dark:bg-slate-800 text-slate-400 border-slate-200 dark:border-slate-700'
-            }`}
-            title={somHabilitado ? 'Som de Notificação Ativado' : 'Som Mudo'}
-          >
-            {somHabilitado ? <Volume2 className="w-4 h-4" /> : <VolumeX className="w-4 h-4" />}
-          </button>
-
-          {/* Toggle Phone Frame */}
-          <button
-            onClick={() => setModoMolduraCelular(!modoMolduraCelular)}
-            className="px-2.5 py-1.5 rounded-xl bg-slate-100 dark:bg-slate-800 hover:bg-slate-200 dark:hover:bg-slate-700 text-slate-700 dark:text-slate-200 font-bold text-xs border border-slate-300 dark:border-slate-700 transition-all"
-          >
-            {modoMolduraCelular ? 'Modo Expandido' : 'Modo Celular'}
+      {/* Toast / Notification Banner */}
+      {notificacao && (
+        <div
+          className={`p-2.5 rounded-lg text-xs font-bold flex items-center justify-between ${
+            notificacao.tipo === 'sucesso'
+              ? 'bg-emerald-50 text-emerald-900 border border-emerald-200'
+              : notificacao.tipo === 'erro'
+              ? 'bg-red-50 text-red-900 border border-red-200'
+              : 'bg-blue-50 text-blue-900 border border-blue-200'
+          }`}
+        >
+          <span>{notificacao.texto}</span>
+          <button onClick={() => setNotificacao(null)} className="text-slate-400 hover:text-slate-700 ml-2">
+            ✕
           </button>
         </div>
-      </ModuloHeader>
+      )}
 
-        {/* Push Permission Alert Banner */}
-        {pushPermissao !== 'granted' && (
-          <div className="p-2.5 rounded-lg bg-blue-50/80 border border-blue-200 flex flex-col sm:flex-row sm:items-center justify-between gap-2 text-xs">
-            <div className="flex items-center gap-2 text-blue-900">
-              <BellRing className="w-4 h-4 text-blue-600 shrink-0 animate-bounce" />
-              <span>
-                <strong>Ative as Notificações Push:</strong> Receba alertas com toque sonoro e vibração no celular assim que a base despachar um novo pedido para sua rota.
-              </span>
+      {/* Main Screen Layout (Nativo Full-Screen no Celular ou Moldura no Desktop) */}
+      <div
+        className={`mx-auto transition-all ${
+          usarLayoutMobileNativo ? 'w-full' : modoMolduraCelular ? 'max-w-md' : 'max-w-4xl'
+        }`}
+      >
+        <div
+          className={
+            usarLayoutMobileNativo
+              ? 'bg-slate-950 rounded-2xl p-2.5 text-slate-100 border border-slate-800'
+              : 'bg-slate-900 rounded-3xl p-3 shadow-2xl border-4 border-slate-800 text-slate-100 relative overflow-hidden'
+          }
+        >
+          {/* Top Speaker Notch apenas na simulação desktop */}
+          {!usarLayoutMobileNativo && modoMolduraCelular && (
+            <div className="w-24 h-4 bg-slate-800 rounded-full mx-auto mb-2 flex items-center justify-center">
+              <div className="w-2 h-2 rounded-full bg-slate-700 mr-2"></div>
+              <div className="w-8 h-1 rounded bg-slate-700"></div>
             </div>
-            <button
-              onClick={handleAtivarPush}
-              className="px-3 py-1 bg-blue-600 hover:bg-blue-700 text-white font-bold rounded-lg text-xs shrink-0 shadow-xs"
-            >
-              🔔 Permitir Notificações
-            </button>
-          </div>
-        )}
-
-        {/* Toast / Notification Banner */}
-        {notificacao && (
-          <div
-            className={`p-2.5 rounded-lg text-xs font-bold flex items-center justify-between ${
-              notificacao.tipo === 'sucesso'
-                ? 'bg-emerald-50 text-emerald-900 border border-emerald-200'
-                : notificacao.tipo === 'erro'
-                ? 'bg-red-50 text-red-900 border border-red-200'
-                : 'bg-blue-50 text-blue-900 border border-blue-200'
-            }`}
-          >
-            <div className="flex items-center gap-2">
-              <span>{notificacao.texto}</span>
-            </div>
-            <button onClick={() => setNotificacao(null)} className="text-slate-400 hover:text-slate-700 ml-2">
-              ✕
-            </button>
-          </div>
-        )}
-
-      {/* Main Screen Layout (Phone Frame or Wide View) */}
-      <div className={`mx-auto transition-all ${modoMolduraCelular ? 'max-w-md' : 'max-w-4xl'}`}>
-        <div className="bg-slate-900 rounded-3xl p-3 shadow-2xl border-4 border-slate-800 text-slate-100 relative overflow-hidden">
-          {/* Top Speaker Notch */}
-          <div className="w-24 h-4 bg-slate-800 rounded-full mx-auto mb-2 flex items-center justify-center">
-            <div className="w-2 h-2 rounded-full bg-slate-700 mr-2"></div>
-            <div className="w-8 h-1 rounded bg-slate-700"></div>
-          </div>
+          )}
 
           {/* In-App Push Alert Pop-up (Floats on top of screen) */}
           {pushPopUpAtivo && (
-            <div className="mb-3 p-3 bg-gradient-to-r from-blue-700 to-indigo-800 text-white rounded-2xl shadow-xl border border-blue-400/50 animate-bounce-short">
+            <div className="mb-2.5 p-3 bg-gradient-to-r from-blue-700 to-indigo-800 text-white rounded-2xl shadow-xl border border-blue-400/50 animate-bounce-short">
               <div className="flex items-start justify-between gap-2">
                 <div className="flex items-center gap-2">
                   <div className="p-1.5 rounded-xl bg-[#eaecf0]/20">
@@ -997,7 +1018,7 @@ export const AppEntregador: React.FC<Props> = ({
                   <X className="w-3.5 h-3.5" />
                 </button>
               </div>
-              <div className="mt-2.5 pt-2 border-t border-white/20 flex items-center justify-between text-[10px]">
+              <div className="mt-2 pt-2 border-t border-white/20 flex items-center justify-between text-[10px]">
                 <span className="font-bold text-amber-300">
                   {pushPopUpAtivo.valorTotal ? formatarMoeda(pushPopUpAtivo.valorTotal) : 'Novo Pedido'}
                 </span>
@@ -1014,116 +1035,152 @@ export const AppEntregador: React.FC<Props> = ({
             </div>
           )}
 
-          {/* Mobile Status Bar */}
-          <div className="flex items-center justify-between px-2 py-1 text-[11px] font-bold text-slate-300 border-b border-slate-800 pb-2">
-            <div className="flex items-center gap-1.5">
-              <span className="text-xs">🛵 {entregadorAtual?.nome?.split(' ')[0]}</span>
-              <span className="px-1.5 py-0.2 rounded bg-slate-800 text-[10px] text-slate-400">
-                {entregadorAtual?.veiculo?.split(' ')[0]}
+          {/* Barra Superior Unificada e Compacta */}
+          <div className="flex items-center justify-between gap-2 px-1.5 py-1.5 border-b border-slate-800 mb-2.5">
+            <div className="min-w-0 flex items-center gap-2">
+              <span className="text-xs font-black text-white truncate">
+                🛵 {entregadorAtual?.nome?.split(' ')[0]}
               </span>
+              {entregadorAtual?.turnoAtivoId ? (
+                <span className="px-1.5 py-0.5 rounded-md bg-emerald-950/80 border border-emerald-700/50 text-[10px] font-bold text-emerald-300 truncate">
+                  {entregadorAtual.placa}
+                  {entregadorAtual.trocoInicialAtual ? ` • Troco ${formatarMoeda(entregadorAtual.trocoInicialAtual)}` : ''}
+                </span>
+              ) : (
+                <span className="px-1.5 py-0.5 rounded-md bg-amber-950/80 border border-amber-700/50 text-[10px] font-bold text-amber-300">
+                  Sem turno
+                </span>
+              )}
             </div>
 
-            <div className="flex items-center gap-2">
-              {bateriaDispositivo !== null && (
-                <div
-                  className="flex items-center gap-0.5 text-[10px] text-emerald-300 font-mono"
-                  title="Bateria real do dispositivo"
+            <div className="flex items-center gap-1.5 shrink-0">
+              {/* GPS Status Pill */}
+              <span
+                title={
+                  gpsStatus === 'ATIVO'
+                    ? `GPS Ativo (${ultimaAtualizacaoGpsStr || 'ok'})`
+                    : ultimaAtualizacaoGpsStr || 'Buscando sinal GPS...'
+                }
+                className={`flex items-center gap-1 px-1.5 py-0.5 rounded-full text-[10px] font-bold border ${
+                  gpsStatus === 'ATIVO'
+                    ? 'bg-emerald-950/80 text-emerald-300 border-emerald-700/50'
+                    : gpsStatus === 'BUSCANDO'
+                    ? 'bg-amber-950/80 text-amber-300 border-amber-700/50'
+                    : 'bg-rose-950/80 text-rose-300 border-rose-700/50'
+                }`}
+              >
+                <span
+                  className={`w-1.5 h-1.5 rounded-full ${
+                    gpsStatus === 'ATIVO'
+                      ? 'bg-emerald-400 animate-pulse'
+                      : gpsStatus === 'BUSCANDO'
+                      ? 'bg-amber-400 animate-pulse'
+                      : 'bg-rose-400'
+                  }`}
+                />
+                <span>GPS</span>
+              </span>
+
+              {/* Push Status / Ativar */}
+              {pushPermissao === 'granted' ? (
+                <span
+                  className="flex items-center gap-0.5 px-1.5 py-0.5 rounded-full bg-blue-950/80 border border-blue-700/50 text-[10px] font-bold text-blue-300"
+                  title="Push ativo"
                 >
-                  <BatteryCharging className="w-3 h-3" />
-                  <span>{bateriaDispositivo}%</span>
-                </div>
-              )}
-
-              {/* Push Status Dot */}
-              <div className="flex items-center gap-1 text-[10px] text-blue-400" title="Push Conectado">
-                <Radio className="w-3 h-3 animate-pulse text-blue-400" />
-                <span>Push</span>
-              </div>
-
-              {/* Online/Offline Status */}
-              {isOffline ? (
-                <span className="flex items-center gap-1 text-amber-400 bg-amber-950/80 px-2 py-0.5 rounded-full border border-amber-700/50">
-                  <WifiOff className="w-3 h-3" /> OFFLINE
+                  <Radio className="w-2.5 h-2.5 text-blue-400" />
+                  <span>Push</span>
                 </span>
               ) : (
-                <span className="flex items-center gap-1 text-emerald-400 bg-emerald-950/80 px-2 py-0.5 rounded-full border border-emerald-700/50">
-                  <Wifi className="w-3 h-3" /> ONLINE
-                </span>
+                <button
+                  type="button"
+                  onClick={handleAtivarPush}
+                  className="flex items-center gap-1 px-2 py-0.5 rounded-full bg-blue-600 hover:bg-blue-500 text-white text-[10px] font-black cursor-pointer"
+                  title="Ativar notificações push"
+                >
+                  <BellRing className="w-2.5 h-2.5" />
+                  <span>Ativar Push</span>
+                </button>
               )}
-            </div>
-          </div>
 
-          {/* Shift / Cash Register Status Strip */}
-          {entregadorAtual && (
-            <div
-              className={`mt-2 px-2.5 py-1.5 rounded-xl border text-[10px] font-bold flex items-center justify-between gap-2 ${
-                entregadorAtual.turnoAtivoId
-                  ? 'bg-emerald-950/50 border-emerald-700/50 text-emerald-200'
-                  : 'bg-amber-950/50 border-amber-700/50 text-amber-200'
-              }`}
-            >
-              {entregadorAtual.turnoAtivoId ? (
-                <>
-                  <span className="flex items-center gap-1.5 truncate">
-                    <span className="w-2 h-2 rounded-full bg-emerald-400 animate-pulse shrink-0" />
-                    <span className="truncate">
-                      Turno Ativo • {entregadorAtual.placa}
-                    </span>
-                  </span>
-                  <span className="font-mono text-emerald-300 shrink-0">
-                    Troco: {formatarMoeda(entregadorAtual.trocoInicialAtual || 0)}
-                  </span>
-                </>
-              ) : (
-                <span className="flex items-center gap-1.5">
-                  <AlertTriangle className="w-3.5 h-3.5 text-amber-400 shrink-0" />
-                  <span>Turno não iniciado na base (solicite abertura de caixa/veículo ao gerente).</span>
-                </span>
-              )}
-            </div>
-          )}
-
-          {/* Mobile Auto-Cache & Sync Strip (Carga Automática sem botão manual) */}
-          <div className="grid grid-cols-2 gap-2 my-2.5">
-            <div className="flex items-center gap-1.5 p-2 rounded-xl bg-slate-800/90 border border-slate-700 text-[11px] font-bold text-emerald-300">
-              <ShieldCheck className="w-4 h-4 text-emerald-400 shrink-0" />
-              <div className="leading-tight min-w-0">
-                <span className="block truncate">Cache Automático</span>
-                <span className="text-[10px] text-slate-400 font-normal block truncate">
-                  {carregandoCarga ? 'Atualizando rota...' : `${pedidosLocais.length} pedido(s) no aparelho`}
-                </span>
-              </div>
-            </div>
-
-            <button
-              onClick={sincronizarFila}
-              disabled={sincronizando || isOffline || filaSync.length === 0}
-              className={`flex items-center justify-center gap-1.5 p-2 rounded-xl text-xs font-bold transition-all ${
-                filaSync.length > 0
-                  ? 'bg-amber-500 hover:bg-amber-600 text-slate-950 font-black animate-pulse'
-                  : 'bg-slate-800 text-slate-400'
-              } disabled:opacity-50`}
-            >
-              <RefreshCw className={`w-3.5 h-3.5 ${sincronizando ? 'animate-spin' : ''}`} />
-              <span>
-                {sincronizando
-                  ? 'Sincronizando...'
-                  : filaSync.length > 0
-                  ? `Sincronizar (${filaSync.length})`
-                  : 'Tudo Sincronizado'}
+              {/* Network Dot */}
+              <span
+                className={`p-1 rounded-full border ${
+                  isOffline
+                    ? 'text-amber-400 bg-amber-950/80 border-amber-700/50'
+                    : 'text-emerald-400 bg-emerald-950/80 border-emerald-700/50'
+                }`}
+                title={isOffline ? 'Sem conexão (Modo Offline)' : 'Online'}
+              >
+                {isOffline ? <WifiOff className="w-3 h-3" /> : <Wifi className="w-3 h-3" />}
               </span>
-            </button>
+
+              {/* Sound Toggle */}
+              <button
+                type="button"
+                onClick={() => {
+                  setSomHabilitado(!somHabilitado);
+                  if (!somHabilitado) playPushChime('NORMAL');
+                }}
+                className={`p-1 rounded-lg border transition-all cursor-pointer ${
+                  somHabilitado
+                    ? 'bg-slate-800 text-amber-300 border-slate-700'
+                    : 'bg-slate-900 text-slate-500 border-slate-800'
+                }`}
+                title={somHabilitado ? 'Som Ativado' : 'Som Mudo'}
+              >
+                {somHabilitado ? <Volume2 className="w-3.5 h-3.5" /> : <VolumeX className="w-3.5 h-3.5" />}
+              </button>
+
+              {/* Romaneio de Carga */}
+              <button
+                type="button"
+                onClick={() => setModalRomaneioAberto(true)}
+                className="flex items-center gap-1 px-2 py-1 rounded-lg bg-emerald-700 hover:bg-emerald-600 text-white text-[10px] font-black cursor-pointer"
+                title="Ver Romaneio de Carga (produtos para carregar)"
+              >
+                <Package className="w-3 h-3" />
+                <span>Carga</span>
+              </button>
+
+              {/* Bell / Notifications Drawer */}
+              <button
+                type="button"
+                onClick={() => setModalPushAberto(true)}
+                className="relative p-1 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-200 border border-slate-700 cursor-pointer"
+                title="Histórico de Notificações"
+              >
+                <Bell className="w-3.5 h-3.5" />
+                {totalNaoLidas > 0 && (
+                  <span className="absolute -top-1 -right-1 px-1 min-w-[14px] h-3.5 rounded-full bg-red-600 text-white text-[9px] font-black flex items-center justify-center">
+                    {totalNaoLidas}
+                  </span>
+                )}
+              </button>
+            </div>
           </div>
 
-          {/* IndexedDB Queue Notice (Offline badge) */}
-          {filaSync.length > 0 && (
-            <div className="p-2 bg-amber-950/60 border border-amber-600/50 rounded-xl text-[11px] text-amber-200 mb-2.5 flex items-center justify-between">
-              <div className="flex items-center gap-1.5">
+          {/* Faixa condicional de Offline / Pendências de Sincronização */}
+          {(isOffline || filaSync.length > 0) && (
+            <div className="mb-2.5 p-2 bg-amber-950/60 border border-amber-600/50 rounded-xl text-[11px] text-amber-200 flex items-center justify-between gap-2">
+              <div className="flex items-center gap-1.5 min-w-0">
                 <ShieldCheck className="w-3.5 h-3.5 text-amber-400 shrink-0" />
-                <span>
-                  <strong>{filaSync.length} entrega(s) gravadas no IndexedDB.</strong> Sincronizarão assim que houver rede.
+                <span className="truncate">
+                  {filaSync.length > 0
+                    ? `${filaSync.length} entrega(s) aguardando sincronização`
+                    : 'Modo offline ativo (dados salvos no aparelho)'}
                 </span>
               </div>
+              {filaSync.length > 0 && !isOffline && (
+                <button
+                  type="button"
+                  onClick={sincronizarFila}
+                  disabled={sincronizando}
+                  className="px-2 py-1 rounded-lg bg-amber-500 hover:bg-amber-400 text-slate-950 font-black text-[10px] shrink-0 flex items-center gap-1 cursor-pointer"
+                >
+                  <RefreshCw className={`w-3 h-3 ${sincronizando ? 'animate-spin' : ''}`} />
+                  <span>{sincronizando ? 'Enviando...' : 'Sincronizar'}</span>
+                </button>
+              )}
             </div>
           )}
 
@@ -1151,7 +1208,8 @@ export const AppEntregador: React.FC<Props> = ({
                 </div>
               ) : (
                 pedidosPendentesNaRota.map((pedido, idx) => {
-                  const etapaAtual = pedido.etapaRota || 'AGUARDANDO_ACEITE';
+                  const etapaAtual = pedido.status === 'PENDENTE' ? 'AGUARDANDO_ACEITE' : (pedido.etapaRota || 'AGUARDANDO_ACEITE');
+                  const entregaFuturaBloqueada = !pedidoDentroDaJanela(pedido);
                   const isDestacado = pedidoDestacadoId === pedido.id;
 
                   return (
@@ -1299,46 +1357,23 @@ export const AppEntregador: React.FC<Props> = ({
                             </div>
                           </div>
 
-                          {telemetria.temCoords && (
-                            <div className="flex items-center justify-between gap-2 px-2 py-1 rounded-lg bg-slate-950/70 border border-slate-800 text-[10px]">
-                              <span className="font-mono text-emerald-300 flex items-center gap-1 truncate">
-                                <Compass className="w-3 h-3 text-emerald-400 shrink-0" />
-                                <span>
-                                  {telemetria.latFmt}, {telemetria.lngFmt}
-                                </span>
-                              </span>
-                              {telemetria.distanciaTexto && (
-                                <span className="font-bold text-amber-300 shrink-0">
-                                  📡 {telemetria.distanciaTexto} • {telemetria.direcaoCardeal}
-                                </span>
-                              )}
+                          {telemetria.distanciaTexto && (
+                            <div className="flex items-center justify-end text-[10px] font-bold text-amber-300">
+                              <span>📡 {telemetria.distanciaTexto} • {telemetria.direcaoCardeal}</span>
                             </div>
                           )}
 
-                          <div className="flex items-center justify-between gap-2 pt-1.5 border-t border-slate-800 text-xs flex-wrap">
+                          <div className="flex items-center justify-between gap-1.5 pt-1.5 border-t border-slate-800 text-xs flex-wrap">
                             <div className="flex items-center gap-1.5 flex-wrap">
-                              {pedido.cliente.telefone ? (
-                                <>
-                                  <a
-                                    href={`tel:${String(pedido.cliente.telefone).replace(/\D/g, '')}`}
-                                    className="inline-flex items-center gap-1 px-2 py-1 rounded-lg bg-slate-700 hover:bg-slate-600 text-white font-bold"
-                                    title={`Ligar para ${pedido.cliente.telefone}`}
-                                  >
-                                    <Phone className="w-3.5 h-3.5 text-emerald-400" />
-                                    <span>Ligar</span>
-                                  </a>
-                                  <button
-                                    type="button"
-                                    onClick={() => abrirWhatsApp(pedido.cliente.telefone, gerarMensagemChegueiNoLocal(pedido))}
-                                    className="inline-flex items-center gap-1 px-2 py-1 rounded-lg bg-emerald-700 hover:bg-emerald-600 text-white font-bold cursor-pointer"
-                                    title="Avisar cliente no WhatsApp que chegou"
-                                  >
-                                    <MessageCircle className="w-3.5 h-3.5" />
-                                    <span>WhatsApp</span>
-                                  </button>
-                                </>
-                              ) : (
-                                <span className="text-slate-400">Sem telefone</span>
+                              {pedido.cliente.telefone && (
+                                <a
+                                  href={`tel:${String(pedido.cliente.telefone).replace(/\D/g, '')}`}
+                                  className="inline-flex items-center gap-1 px-2 py-1 rounded-lg bg-slate-700 hover:bg-slate-600 text-white font-bold"
+                                  title={`Ligar para ${pedido.cliente.telefone}`}
+                                >
+                                  <Phone className="w-3.5 h-3.5 text-emerald-400" />
+                                  <span>Ligar</span>
+                                </a>
                               )}
                               <button
                                 type="button"
@@ -1347,15 +1382,15 @@ export const AppEntregador: React.FC<Props> = ({
                                 title="Mostrar QR Code PIX na hora da entrega"
                               >
                                 <QrCode className="w-3.5 h-3.5" />
-                                <span>{pedido.pixStatus === 'PAGO' ? 'PIX Pago' : 'PIX QR'}</span>
+                                <span>{pedido.pixStatus === 'PAGO' ? 'PIX Pago' : 'PIX'}</span>
                               </button>
                             </div>
-                            <div className="flex items-center gap-2">
+                            <div className="flex items-center gap-1.5">
                               <a
                                 href={navegadorPreferido === 'waze' ? wazeUrl : mapsUrl}
                                 target="_blank"
                                 rel="noreferrer"
-                                className="flex items-center gap-1 px-2 py-1 rounded-lg bg-blue-600 text-white font-bold"
+                                className="flex items-center gap-1 px-2.5 py-1 rounded-lg bg-blue-600 text-white font-bold"
                                 title={navegadorPreferido === 'waze' ? 'Abrir no Waze' : 'Abrir no Maps'}
                               >
                                 <Navigation className="w-3.5 h-3.5" />
@@ -1372,38 +1407,11 @@ export const AppEntregador: React.FC<Props> = ({
                                     /* preferência local */
                                   }
                                 }}
-                                className="text-[11px] text-slate-400 underline cursor-pointer"
+                                className="text-[10px] text-slate-400 underline cursor-pointer"
                               >
                                 trocar
                               </button>
                             </div>
-                          </div>
-
-                          <div className="flex items-center gap-1.5 pt-1">
-                            <button
-                              type="button"
-                              disabled={etapaProcessandoId === pedido.id}
-                              onClick={() => handleAtualizarEtapaRota(pedido, 'A_CAMINHO')}
-                              className={`flex-1 py-1.5 px-2 rounded-lg text-[11px] font-bold border transition-all cursor-pointer ${
-                                pedido.etapaRota === 'A_CAMINHO'
-                                  ? 'bg-blue-600/30 border-blue-400 text-blue-200'
-                                  : 'bg-slate-900/60 border-slate-700 text-slate-300 hover:bg-slate-700'
-                              }`}
-                            >
-                              🛵 A caminho
-                            </button>
-                            <button
-                              type="button"
-                              disabled={etapaProcessandoId === pedido.id}
-                              onClick={() => handleAtualizarEtapaRota(pedido, 'NO_LOCAL')}
-                              className={`flex-1 py-1.5 px-2 rounded-lg text-[11px] font-bold border transition-all cursor-pointer ${
-                                pedido.etapaRota === 'NO_LOCAL'
-                                  ? 'bg-emerald-600/30 border-emerald-400 text-emerald-200'
-                                  : 'bg-slate-900/60 border-slate-700 text-slate-300 hover:bg-slate-700'
-                              }`}
-                            >
-                              📍 Cheguei no local
-                            </button>
                           </div>
                         </div>
                       );
@@ -1430,25 +1438,35 @@ export const AppEntregador: React.FC<Props> = ({
                     {/* Workflow da Entrega: Aceitar/Recusar -> Cheguei no Cliente (+ WhatsApp) -> Dar Baixa (POD) */}
                     <div className="space-y-2 pt-1">
                       {etapaAtual === 'AGUARDANDO_ACEITE' ? (
-                        <div className="grid grid-cols-2 gap-2">
-                          <button
-                            type="button"
-                            disabled={processandoEtapaId === pedido.id}
-                            onClick={() => handleEtapaRota(pedido, 'ACEITAR')}
-                            className="py-2.5 bg-emerald-600 hover:bg-emerald-500 disabled:opacity-50 text-white font-black text-xs rounded-xl flex items-center justify-center gap-1.5 cursor-pointer"
-                          >
-                            <ThumbsUp className="w-4 h-4" />
-                            <span>Aceitar Rota</span>
-                          </button>
-                          <button
-                            type="button"
-                            disabled={processandoEtapaId === pedido.id}
-                            onClick={() => handleEtapaRota(pedido, 'RECUSAR')}
-                            className="py-2.5 bg-rose-500/20 hover:bg-rose-500/30 disabled:opacity-50 text-rose-300 border border-rose-500/50 font-bold text-xs rounded-xl flex items-center justify-center gap-1.5 cursor-pointer"
-                          >
-                            <ThumbsDown className="w-4 h-4" />
-                            <span>Recusar</span>
-                          </button>
+                        <div className="space-y-1.5">
+                          {entregaFuturaBloqueada && (
+                            <div className="px-2.5 py-1.5 rounded-lg bg-amber-950/70 border border-amber-700/60 text-amber-200 text-[10px] font-bold flex items-center gap-1.5">
+                              <Clock className="w-3.5 h-3.5 text-amber-400 shrink-0" />
+                              <span>
+                                Entrega futura ({formatarDataHora(pedido.dataHoraEntregaAgendada)}) — aceite bloqueado até a janela.
+                              </span>
+                            </div>
+                          )}
+                          <div className="grid grid-cols-2 gap-2">
+                            <button
+                              type="button"
+                              disabled={processandoEtapaId === pedido.id || entregaFuturaBloqueada}
+                              onClick={() => handleEtapaRota(pedido, 'ACEITAR')}
+                              className="py-2.5 bg-emerald-600 hover:bg-emerald-500 disabled:opacity-40 disabled:cursor-not-allowed text-white font-black text-xs rounded-xl flex items-center justify-center gap-1.5 cursor-pointer"
+                            >
+                              <ThumbsUp className="w-4 h-4" />
+                              <span>{entregaFuturaBloqueada ? 'Agendado' : 'Aceitar Rota'}</span>
+                            </button>
+                            <button
+                              type="button"
+                              disabled={processandoEtapaId === pedido.id}
+                              onClick={() => handleEtapaRota(pedido, 'RECUSAR')}
+                              className="py-2.5 bg-rose-500/20 hover:bg-rose-500/30 disabled:opacity-50 text-rose-300 border border-rose-500/50 font-bold text-xs rounded-xl flex items-center justify-center gap-1.5 cursor-pointer"
+                            >
+                              <ThumbsDown className="w-4 h-4" />
+                              <span>Recusar</span>
+                            </button>
+                          </div>
                         </div>
                       ) : etapaAtual === 'EM_DESLOCAMENTO' ? (
                         <div className="grid grid-cols-2 gap-2">
@@ -1496,25 +1514,27 @@ export const AppEntregador: React.FC<Props> = ({
                         </div>
                       )}
 
-                      <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
-                        <button
-                          onClick={() => abrirModalBaixa(pedido)}
-                          className="sm:col-span-2 py-3 bg-blue-600 hover:bg-blue-500 text-white font-black text-sm rounded-xl flex items-center justify-center gap-1.5 cursor-pointer"
-                        >
-                          <CheckCircle2 className="w-5 h-5" />
-                          <span>Dar Baixa (POD)</span>
-                        </button>
+                      {pedido.status === 'EM_ROTA' && (
+                        <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
+                          <button
+                            onClick={() => abrirModalBaixa(pedido)}
+                            className="sm:col-span-2 py-3 bg-blue-600 hover:bg-blue-500 text-white font-black text-sm rounded-xl flex items-center justify-center gap-1.5 cursor-pointer"
+                          >
+                            <CheckCircle2 className="w-5 h-5" />
+                            <span>Dar Baixa (POD)</span>
+                          </button>
 
-                        <button
-                          type="button"
-                          onClick={() => setPedidoParaDevolucao(pedido)}
-                          className="py-2 bg-amber-500/20 hover:bg-amber-500/30 text-amber-300 border border-amber-500/50 font-bold text-xs rounded-xl flex items-center justify-center gap-1 transition-all active:scale-98 cursor-pointer"
-                          title="Devolver pedido para o emitente corrigir"
-                        >
-                          <RotateCcw className="w-3.5 h-3.5" />
-                          <span>Devolver</span>
-                        </button>
-                      </div>
+                          <button
+                            type="button"
+                            onClick={() => setPedidoParaDevolucao(pedido)}
+                            className="py-2 bg-amber-500/20 hover:bg-amber-500/30 text-amber-300 border border-amber-500/50 font-bold text-xs rounded-xl flex items-center justify-center gap-1 transition-all active:scale-98 cursor-pointer"
+                            title="Devolver pedido para o emitente corrigir"
+                          >
+                            <RotateCcw className="w-3.5 h-3.5" />
+                            <span>Devolver</span>
+                          </button>
+                        </div>
+                      )}
                     </div>
                   </div>
                   );
@@ -1593,6 +1613,89 @@ export const AppEntregador: React.FC<Props> = ({
       </div>
 
       {/* ---------------------------------------------------------------------- */}
+      {/* MODAL DE ROMANEIO DE CARGA DO ENTREGADOR                              */}
+      {/* ---------------------------------------------------------------------- */}
+      {modalRomaneioAberto && (() => {
+        const mapaCarga = new Map<
+          string,
+          { nome: string; pendente: number; emRota: number; total: number }
+        >();
+        for (const p of pedidosPendentesNaRota) {
+          for (const it of p.itens || []) {
+            const chave = `${it.produtoId}__${it.tipoVenda}`;
+            const rotulo = `${nomeItemComCodigo(it)} (${it.tipoVenda === 'RECARGA' ? 'Troca' : 'Novo'})`;
+            const cur = mapaCarga.get(chave) || { nome: rotulo, pendente: 0, emRota: 0, total: 0 };
+            const qtd = Number(it.quantidade) || 0;
+            if (p.status === 'PENDENTE') cur.pendente += qtd;
+            else cur.emRota += qtd;
+            cur.total += qtd;
+            mapaCarga.set(chave, cur);
+          }
+        }
+        const itensCarga = Array.from(mapaCarga.values());
+        return (
+          <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/70 backdrop-blur-xs p-3">
+            <div className="bg-slate-900 border border-slate-700 text-slate-100 rounded-2xl w-full max-w-md p-4 space-y-3 shadow-2xl max-h-[85vh] flex flex-col">
+              <div className="flex items-center justify-between border-b border-slate-800 pb-2.5">
+                <div className="flex items-center gap-2">
+                  <div className="p-2 rounded-xl bg-emerald-500/20 text-emerald-400">
+                    <Package className="w-5 h-5" />
+                  </div>
+                  <div>
+                    <h3 className="font-black text-sm text-white">Romaneio de Carga</h3>
+                    <p className="text-[11px] text-slate-400">
+                      Produtos para carregar ({pedidosPendentesNaRota.length} pedido(s))
+                    </p>
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setModalRomaneioAberto(false)}
+                  className="p-1.5 text-slate-400 hover:text-white rounded-lg hover:bg-slate-800"
+                >
+                  <X className="w-5 h-5" />
+                </button>
+              </div>
+
+              <div className="flex-1 overflow-y-auto space-y-2 pr-1">
+                {itensCarga.length === 0 ? (
+                  <div className="p-6 text-center text-slate-400 text-xs">
+                    Nenhum produto pendente ou em rota para carregar no momento.
+                  </div>
+                ) : (
+                  itensCarga.map((item, i) => (
+                    <div
+                      key={i}
+                      className="flex items-center justify-between gap-2 p-2.5 rounded-xl bg-slate-800/80 border border-slate-700"
+                    >
+                      <div className="min-w-0">
+                        <p className="font-bold text-xs text-white truncate">{item.nome}</p>
+                        <p className="text-[10px] text-slate-400">
+                          {item.emRota > 0 ? `${item.emRota} em rota` : ''}
+                          {item.emRota > 0 && item.pendente > 0 ? ' • ' : ''}
+                          {item.pendente > 0 ? `${item.pendente} aguardando aceite` : ''}
+                        </p>
+                      </div>
+                      <span className="px-2.5 py-1 rounded-lg bg-emerald-600 text-white font-black text-sm shrink-0">
+                        {item.total}x
+                      </span>
+                    </div>
+                  ))
+                )}
+              </div>
+
+              <button
+                type="button"
+                onClick={() => setModalRomaneioAberto(false)}
+                className="w-full py-2.5 bg-slate-800 hover:bg-slate-700 text-slate-200 font-bold text-xs rounded-xl cursor-pointer"
+              >
+                Fechar
+              </button>
+            </div>
+          </div>
+        );
+      })()}
+
       {/* MODAL DE HISTÓRICO DE NOTIFICAÇÕES PUSH (DRAWER)                       */}
       {/* ---------------------------------------------------------------------- */}
       {modalPushAberto && (

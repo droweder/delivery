@@ -2,6 +2,7 @@ import type { Express, Response } from 'express';
 import type { ServerRouteContext } from '../types.js';
 import { rotuloComCodigo } from '../../lib/produto.js';
 import { empresaPossuiModulo } from '../../config/modulesCatalog.js';
+import { minutosAntecedenciaAgenda, pedidoDentroDaJanela } from '../../lib/operacaoRegras.js';
 import type {
   ContaPagar,
   FrotaAbastecimento,
@@ -181,7 +182,7 @@ export function registerLogisticaFrotaRoutes(app: Express, ctx: ServerRouteConte
         });
       }
 
-      // Determina ponto de partida: coordenadas informadas, posição atual do entregador, ou centroide válido
+      // Determina ponto de partida: coordenadas informadas, posição atual do entregador, base da empresa, ou ponto mais denso (medoide)
       let curLat: number | null = isValidCoord(Number(origemLat), Number(origemLng))
         ? Number(origemLat)
         : null;
@@ -203,7 +204,24 @@ export function registerLogisticaFrotaRoutes(app: Express, ctx: ServerRouteConte
       const semCoords = candidatos.filter((p) => !isValidCoord(p.cliente?.lat, p.cliente?.lng));
 
       if (curLat === null || curLng === null) {
-        if (comCoords.length > 0) {
+        if (comCoords.length >= 2) {
+          // Escolhe o medoide (pedido mais próximo do grupo/cluster) para não começar por um outlier distante
+          let bestMedoid = comCoords[0];
+          let bestSum = Infinity;
+          for (const c of comCoords) {
+            const dists = comCoords
+              .filter((o) => o.id !== c.id)
+              .map((o) => haversineKm(c.cliente.lat, c.cliente.lng, o.cliente.lat, o.cliente.lng))
+              .sort((a, b) => a - b);
+            const sumNearest = dists.slice(0, Math.min(2, dists.length)).reduce((s, v) => s + v, 0);
+            if (sumNearest < bestSum) {
+              bestSum = sumNearest;
+              bestMedoid = c;
+            }
+          }
+          curLat = bestMedoid.cliente.lat;
+          curLng = bestMedoid.cliente.lng;
+        } else if (comCoords.length === 1) {
           curLat = comCoords[0].cliente.lat;
           curLng = comCoords[0].cliente.lng;
         } else {
@@ -283,9 +301,31 @@ export function registerLogisticaFrotaRoutes(app: Express, ctx: ServerRouteConte
         await Promise.allSettled(sbPromises);
       }
 
+      // Detecta outliers distantes (> 10 km de qualquer outro ponto com coordenada)
+      const pedidosDistantes: Array<{ id: string; codigo: string; distanciaKm: number; bairro: string }> = [];
+      if (comCoords.length >= 2) {
+        for (const p of comCoords) {
+          let menorDistOutro = Infinity;
+          for (const outro of comCoords) {
+            if (outro.id === p.id) continue;
+            const d = haversineKm(p.cliente.lat, p.cliente.lng, outro.cliente.lat, outro.cliente.lng);
+            if (d < menorDistOutro) menorDistOutro = d;
+          }
+          if (menorDistOutro > 10) {
+            pedidosDistantes.push({
+              id: p.id,
+              codigo: p.codigo,
+              distanciaKm: Number(menorDistOutro.toFixed(1)),
+              bairro: p.cliente?.bairroNome || '',
+            });
+          }
+        }
+      }
+
       res.json({
         sucesso: true,
         pedidosOrdenados: resumo,
+        pedidosDistantes,
         distanciaTotalKm: Number(distanciaTotalKm.toFixed(2)),
         tempoTotalEstimadoMin: tempoAcumuladoMin,
       });
@@ -312,12 +352,6 @@ export function registerLogisticaFrotaRoutes(app: Express, ctx: ServerRouteConte
       if (!ctx.belongsToTenant(pedido.empresaId, empId)) {
         return res.status(403).json({ error: 'Acesso negado: pedido de outra empresa.' });
       }
-      if (pedido.status !== 'EM_ROTA') {
-        return res.status(400).json({
-          error: `Ação permitida apenas para pedidos EM_ROTA (status atual: ${pedido.status}).`,
-        });
-      }
-
       const entregador = state.entregadores.find(
         (e) =>
           e.id === (entregadorId || pedido.entregadorId) &&
@@ -331,27 +365,94 @@ export function registerLogisticaFrotaRoutes(app: Express, ctx: ServerRouteConte
 
       const acao = String(etapa || '').toUpperCase();
 
+      if (acao === 'NO_CLIENTE' && pedido.status !== 'EM_ROTA') {
+        return res.status(400).json({
+          error: `Ação permitida apenas para pedidos EM_ROTA (status atual: ${pedido.status}).`,
+        });
+      }
+      if (
+        (acao === 'ACEITAR' || acao === 'EM_DESLOCAMENTO' || acao === 'RECUSAR') &&
+        pedido.status !== 'EM_ROTA' &&
+        pedido.status !== 'PENDENTE'
+      ) {
+        return res.status(400).json({
+          error: `Ação não permitida no status atual (${pedido.status}).`,
+        });
+      }
+
       if (acao === 'ACEITAR' || acao === 'EM_DESLOCAMENTO') {
+        // Bloqueia aceite de pedido com entrega futura fora da janela de antecedência
+        const antecedencia = minutosAntecedenciaAgenda(empresa);
+        if (!pedidoDentroDaJanela(pedido, Date.now(), antecedencia)) {
+          return res.status(400).json({
+            error: `Pedido ${pedido.codigo} possui entrega agendada futura. Não é possível aceitar antes da janela de entrega.`,
+          });
+        }
+
+        const eraPendente = pedido.status === 'PENDENTE';
+        pedido.status = 'EM_ROTA';
         pedido.etapaRota = 'EM_DESLOCAMENTO';
         pedido.aceitoEntregadorEm = pedido.aceitoEntregadorEm || agoraIso;
+        pedido.despachadoEm = pedido.despachadoEm || agoraIso;
         pedido.versao = (pedido.versao || 1) + 1;
+
+        if (eraPendente) {
+          for (const item of pedido.itens) {
+            await ctx.registrarMovimentacaoEstoque({
+              produtoId: item.produtoId,
+              empresaId: pedido.empresaId || empId || 'emp1',
+              tipoMovimentacao: 'DESPACHO_ROTA',
+              deltaCheio: -Number(item.quantidade || 0),
+              deltaVazio: 0,
+              pedidoId: pedido.id,
+              pedidoCodigo: pedido.codigo,
+              entregadorId: entregador?.id || pedido.entregadorId,
+              entregadorNome: entregador?.nome || pedido.entregadorNome,
+              usuarioResponsavel: entregador?.nome || req.user?.nome || 'Entregador',
+              motivo: `Aceite de rota pelo entregador no pedido ${pedido.codigo}`,
+            });
+          }
+
+          if (entregador) {
+            const totalEmRota = state.pedidos.filter(
+              (p) =>
+                ctx.belongsToTenant(p.empresaId, entregador.empresaId || empId) &&
+                p.entregadorId === entregador.id &&
+                p.status === 'EM_ROTA'
+            ).length;
+            entregador.pedidosAtivosCount = totalEmRota;
+            entregador.status = 'EM_ROTA';
+          }
+        }
 
         if (supabase) {
           await supabase
             .from('pedidos')
             .update({
+              status: pedido.status,
               etapa_rota: pedido.etapaRota,
               aceito_entregador_em: pedido.aceitoEntregadorEm,
+              despachado_em: pedido.despachadoEm,
               versao: pedido.versao,
             })
             .eq('id', pedido.id);
+
+          if (eraPendente && entregador) {
+            await supabase
+              .from('entregadores')
+              .update({
+                status: entregador.status,
+                pedidos_ativos_count: entregador.pedidosAtivosCount,
+              })
+              .eq('id', entregador.id);
+          }
         }
 
         await ctx.registrarEventoPedido({
           empresaId: pedido.empresaId || empId || 'emp1',
           pedidoId: pedido.id,
           tipo: 'ROTA_ACEITA',
-          descricao: `Entregador ${entregador?.nome || pedido.entregadorNome || ''} aceitou a rota e iniciou deslocamento.`,
+          descricao: `Entregador ${entregador?.nome || pedido.entregadorNome || ''} aceitou e colocou o pedido EM_ROTA.`,
           usuarioId: req.user?.id,
           usuarioNome: entregador?.nome || req.user?.nome,
         });
@@ -363,25 +464,30 @@ export function registerLogisticaFrotaRoutes(app: Express, ctx: ServerRouteConte
         const motivoTexto =
           String(motivo || '').trim() || 'Entregador recusou a rota atribuída';
         const entAnteriorId = pedido.entregadorId;
+        const estavaEmRota = pedido.status === 'EM_ROTA';
 
-        // Reverte estoque cheio baixado no despacho
-        for (const item of pedido.itens) {
-          await ctx.registrarMovimentacaoEstoque({
-            produtoId: item.produtoId,
-            empresaId: pedido.empresaId || empId || 'emp1',
-            tipoMovimentacao: 'RETORNO_ROTA',
-            deltaCheio: Number(item.quantidade || 0),
-            deltaVazio: 0,
-            pedidoId: pedido.id,
-            pedidoCodigo: pedido.codigo,
-            entregadorId: entAnteriorId,
-            entregadorNome: entregador?.nome || pedido.entregadorNome,
-            usuarioResponsavel: entregador?.nome || req.user?.nome || 'Entregador',
-            motivo: `Recusa de rota no pedido ${pedido.codigo}: ${motivoTexto}`,
-          });
+        // Reverte estoque cheio apenas se já havia sido baixado (EM_ROTA)
+        if (estavaEmRota) {
+          for (const item of pedido.itens) {
+            await ctx.registrarMovimentacaoEstoque({
+              produtoId: item.produtoId,
+              empresaId: pedido.empresaId || empId || 'emp1',
+              tipoMovimentacao: 'RETORNO_ROTA',
+              deltaCheio: Number(item.quantidade || 0),
+              deltaVazio: 0,
+              pedidoId: pedido.id,
+              pedidoCodigo: pedido.codigo,
+              entregadorId: entAnteriorId,
+              entregadorNome: entregador?.nome || pedido.entregadorNome,
+              usuarioResponsavel: entregador?.nome || req.user?.nome || 'Entregador',
+              motivo: `Recusa de rota no pedido ${pedido.codigo}: ${motivoTexto}`,
+            });
+          }
         }
 
-        pedido.status = 'PENDENTE';
+        // Pedido rejeitado vai para DEVOLVIDO_CORRECAO para revisão no PDV antes de voltar a PENDENTE
+        pedido.status = 'DEVOLVIDO_CORRECAO';
+        pedido.devolvidoParaCorrecao = true;
         pedido.etapaRota = undefined;
         pedido.ordemRota = undefined;
         pedido.entregadorId = undefined;
@@ -409,7 +515,8 @@ export function registerLogisticaFrotaRoutes(app: Express, ctx: ServerRouteConte
           await supabase
             .from('pedidos')
             .update({
-              status: 'PENDENTE',
+              status: 'DEVOLVIDO_CORRECAO',
+              devolvido_para_correcao: true,
               etapa_rota: null,
               ordem_rota: null,
               entregador_id: null,
@@ -436,7 +543,7 @@ export function registerLogisticaFrotaRoutes(app: Express, ctx: ServerRouteConte
           empresaId: pedido.empresaId || empId || 'emp1',
           pedidoId: pedido.id,
           tipo: 'ROTA_RECUSADA',
-          descricao: `Rota recusada pelo entregador (${motivoTexto}). Pedido voltou para PENDENTE.`,
+          descricao: `Rota recusada pelo entregador (${motivoTexto}). Enviado para revisão no PDV.`,
           metadata: { motivo: motivoTexto, entregadorId: entAnteriorId },
           usuarioId: req.user?.id,
           usuarioNome: entregador?.nome || req.user?.nome,
@@ -557,7 +664,7 @@ export function registerLogisticaFrotaRoutes(app: Express, ctx: ServerRouteConte
           (p) =>
             ctx.belongsToTenant(p.empresaId, empresaIdEfetiva) &&
             p.entregadorId === entregador.id &&
-            p.status === 'EM_ROTA'
+            (p.status === 'EM_ROTA' || p.status === 'PENDENTE')
         )
         .slice()
         .sort((a, b) => (a.ordemRota ?? 9999) - (b.ordemRota ?? 9999));
@@ -621,34 +728,7 @@ export function registerLogisticaFrotaRoutes(app: Express, ctx: ServerRouteConte
       };
 
       pedidosEmRota.forEach((p) => p.itens.forEach((it) => acumularItem(it, true)));
-      pedidosEntregues.forEach((p) => {
-        p.itens.forEach((it) => acumularItem(it, false));
-        if (p.cascosRecolhidos && p.cascosRecolhidos.length > 0) {
-          p.cascosRecolhidos.forEach((c) => {
-            const chaveV =
-              c.tipoVasilhame === 'P13' ||
-              c.tipoVasilhame === 'P20L' ||
-              c.tipoVasilhame === 'P45'
-                ? c.tipoVasilhame
-                : 'OUTROS';
-            retornoPrevistoVazios[chaveV] += Number(c.quantidadeRecolhida || 0);
-          });
-        } else {
-          p.itens.forEach((it) => {
-            if (it.tipoVenda === 'RECARGA' && it.tipoVasilhame !== 'NENHUM') {
-              const chaveV =
-                it.tipoVasilhame === 'P13' ||
-                it.tipoVasilhame === 'P20L' ||
-                it.tipoVasilhame === 'P45'
-                  ? it.tipoVasilhame
-                  : 'OUTROS';
-              retornoPrevistoVazios[chaveV] += Number(
-                it.vasilhamesRecolhidosReais ?? it.vasilhamesRecolhidosEsperados ?? it.quantidade
-              );
-            }
-          });
-        }
-      });
+      // Pedidos já entregues não entram na lista de produtos a carregar do romaneio
 
       const porFormaPagamento: Record<string, number> = {
         DINHEIRO: 0,

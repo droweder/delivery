@@ -194,12 +194,22 @@ export async function registerPushDeviceOnServer(entregadorId: string) {
       return null;
     }
 
+    const applicationServerKey = urlBase64ToUint8Array(vapidPublicKey);
     let sub = await reg.pushManager.getSubscription();
+    if (sub && sub.options?.applicationServerKey) {
+      const existingKey = new Uint8Array(sub.options.applicationServerKey);
+      const keysMatch =
+        existingKey.length === applicationServerKey.length &&
+        existingKey.every((b, i) => b === applicationServerKey[i]);
+      if (!keysMatch) {
+        await sub.unsubscribe().catch(() => {});
+        sub = null;
+      }
+    }
     if (!sub) {
       if ('Notification' in window && Notification.permission !== 'granted') {
         return null;
       }
-      const applicationServerKey = urlBase64ToUint8Array(vapidPublicKey);
       sub = await reg.pushManager.subscribe({
         userVisibleOnly: true,
         applicationServerKey: applicationServerKey as any,
