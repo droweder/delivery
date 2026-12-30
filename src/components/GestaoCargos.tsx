@@ -200,6 +200,8 @@ export const GestaoCargos: React.FC<Props> = ({ usuarios, usuarioLogado, buscaEx
   const [roleDepartment, setRoleDepartment] = useState('Operações');
   const [roleQuantidadeVagas, setRoleQuantidadeVagas] = useState(1);
   const [roleIsActive, setRoleIsActive] = useState(true);
+  const [roleRealizaEntregas, setRoleRealizaEntregas] = useState(false);
+  const [roleAtuaNaProducao, setRoleAtuaNaProducao] = useState(false);
   const [rolePermissions, setRolePermissions] = useState<Partial<PermissoesUsuario>>({});
   const [salvandoRole, setSalvandoRole] = useState(false);
 
@@ -260,6 +262,8 @@ export const GestaoCargos: React.FC<Props> = ({ usuarios, usuarioLogado, buscaEx
     setRoleDepartment('Operações');
     setRoleQuantidadeVagas(1);
     setRoleIsActive(true);
+    setRoleRealizaEntregas(false);
+    setRoleAtuaNaProducao(false);
     setRolePermissions({});
     setModalRoleAberto(true);
   };
@@ -270,6 +274,8 @@ export const GestaoCargos: React.FC<Props> = ({ usuarios, usuarioLogado, buscaEx
     setRoleDepartment(r.department || 'Geral');
     setRoleQuantidadeVagas(r.quantidadeVagas || 1);
     setRoleIsActive(r.isActive);
+    setRoleRealizaEntregas(Boolean(r.realizaEntregas));
+    setRoleAtuaNaProducao(Boolean(r.atuaNaProducao));
     setRolePermissions({ ...(r.permissions || {}) });
     setModalRoleAberto(true);
   };
@@ -292,6 +298,8 @@ export const GestaoCargos: React.FC<Props> = ({ usuarios, usuarioLogado, buscaEx
           department: roleDepartment.trim(),
           quantidadeVagas: Math.max(1, Number(roleQuantidadeVagas) || 1),
           isActive: roleIsActive,
+          realizaEntregas: roleRealizaEntregas,
+          atuaNaProducao: roleAtuaNaProducao,
           permissions: rolePermissions,
         }),
       });
@@ -513,36 +521,20 @@ export const GestaoCargos: React.FC<Props> = ({ usuarios, usuarioLogado, buscaEx
   );
   const totalDisponiveisGeral = Math.max(0, totalVagasGeral - totalOcupadasGeral);
 
-  const ocupacoesAtuais = rolesFiltrados.flatMap((role) => {
-    const holders = role.activeHolders || [];
-    if (holders.length === 0) {
-      return [
-        {
-          key: `vago_${role.id}`,
-          role,
-          holder: null,
-        },
-      ];
-    }
-    return holders.map((h) => ({
-      key: h.assignmentId,
-      role,
-      holder: h,
-    }));
-  });
-
   const excelCargos = useExcelGrid(
-    ocupacoesAtuais,
+    rolesFiltrados,
     {
-      cargo: (o) => o.role.name,
-      setor: (o) => o.role.department || 'Geral',
-      colaborador: (o) => (o.holder ? o.holder.userName : 'Vago'),
-      vinculo: (o) => (o.holder ? ASSIGNMENT_BADGE[o.holder.assignmentType]?.label || o.holder.assignmentType : ''),
-      vigencia: (o) => (o.holder ? getVigenciaBadge(o.holder.endDate, o.holder.assignmentType)?.label || '' : ''),
-      inicio: (o) => (o.holder ? o.holder.startDate : ''),
-      vagas: (o) => `${o.role.vagasOcupadas ?? (o.role.activeHolders || []).filter((h) => h.assignmentType === 'titular').length}/${o.role.quantidadeVagas || 1}`,
+      cargo: (r) => r.name,
+      setor: (r) => r.department || 'Geral',
+      ocupantes: (r) => {
+        const holders = r.activeHolders || [];
+        return holders.length > 0 ? holders.map((h) => h.userName).join(', ') : 'Vago';
+      },
+      vagas: (r) =>
+        `${r.vagasOcupadas ?? (r.activeHolders || []).filter((h) => h.assignmentType === 'titular').length}/${r.quantidadeVagas || 1}`,
+      status: (r) => (r.isActive ? 'Ativo' : 'Inativo'),
     },
-    { columnTypes: { inicio: 'date' }, defaultPageSize: 25 }
+    { defaultPageSize: 25 }
   );
 
   return (
@@ -612,11 +604,11 @@ export const GestaoCargos: React.FC<Props> = ({ usuarios, usuarioLogado, buscaEx
             <div className="flex items-center gap-2">
               <Users className="w-3.5 h-3.5 text-blue-600" />
               <h3 className="text-[11px] font-bold uppercase tracking-wider text-slate-700 dark:text-slate-200">
-                Funções Ocupadas & Colaboradores Atuais ({ocupacoesAtuais.length})
+                Cargos & Ocupação ({rolesFiltrados.length})
               </h3>
             </div>
             <span className="text-[11px] text-slate-500 hidden sm:inline">
-              Visão consolidada de quem ocupa cada cadeira hoje
+              Clique em Editar ou Vagas para gerenciar ocupantes e permissões
             </span>
           </div>
           <div className="p-2 empty:hidden">
@@ -628,50 +620,64 @@ export const GestaoCargos: React.FC<Props> = ({ usuarios, usuarioLogado, buscaEx
                 <tr>
                   <ExcelTh label="Cargo" colKey="cargo" grid={excelCargos} />
                   <ExcelTh label="Setor" colKey="setor" grid={excelCargos} />
-                  <ExcelTh label="Colaborador Atual" colKey="colaborador" grid={excelCargos} />
-                  <ExcelTh label="Vínculo" colKey="vinculo" grid={excelCargos} />
-                  <ExcelTh label="Vigência" colKey="vigencia" grid={excelCargos} />
-                  <ExcelTh label="Em exercício desde" colKey="inicio" grid={excelCargos} />
+                  <ExcelTh label="Ocupantes Atuais" colKey="ocupantes" grid={excelCargos} />
                   <ExcelTh label="Vagas" colKey="vagas" grid={excelCargos} align="center" />
+                  <ExcelTh label="Status" colKey="status" grid={excelCargos} align="center" />
                   <th scope="col" className={`${TABLE_TH_CLASS} text-right`}>Ações</th>
                 </tr>
               </thead>
               <tbody className="divide-y divide-slate-100 dark:divide-slate-800/80">
                 {excelCargos.pagedRows.length === 0 ? (
                   <TableEmptyRow
-                    colSpan={8}
+                    colSpan={6}
                     hasActiveFilters={excelCargos.hasActiveFilters}
                     onClearFilters={excelCargos.clearAllFilters}
                     emptyMessage="Nenhum cargo encontrado."
                   />
-                ) : excelCargos.pagedRows.map(({ key, role, holder }) => {
+                ) : excelCargos.pagedRows.map((role) => {
+                  const holders = role.activeHolders || [];
                   const totalVagas = role.quantidadeVagas || 1;
                   const ocupadas =
                     role.vagasOcupadas ??
-                    (role.activeHolders || []).filter((h) => h.assignmentType === 'titular').length;
-                  const vigencia = holder ? getVigenciaBadge(holder.endDate, holder.assignmentType) : null;
+                    holders.filter((h) => h.assignmentType === 'titular').length;
                   return (
                     <tr
-                      key={key}
+                      key={role.id}
                       className={TABLE_TR_CLASS}
                     >
                       <td className={`${TABLE_TD_CLASS} font-bold text-slate-900 dark:text-slate-100`}>
-                        {role.name}
+                        <div className="flex flex-wrap items-center gap-1.5">
+                          <span>{role.name}</span>
+                          {role.realizaEntregas && (
+                            <span className="px-1.5 py-0.5 text-[9px] font-bold rounded-full bg-sky-100 text-sky-800 dark:bg-sky-950/60 dark:text-sky-300">
+                              Entregas
+                            </span>
+                          )}
+                          {role.atuaNaProducao && (
+                            <span className="px-1.5 py-0.5 text-[9px] font-bold rounded-full bg-violet-100 text-violet-800 dark:bg-violet-950/60 dark:text-violet-300">
+                              Produção
+                            </span>
+                          )}
+                        </div>
                       </td>
                       <td className={`${TABLE_TD_CLASS} text-slate-600 dark:text-slate-400`}>
                         {role.department || 'Geral'}
                       </td>
                       <td className={TABLE_TD_CLASS}>
-                        {holder ? (
-                          <div className="flex items-center gap-1.5 font-semibold text-slate-800 dark:text-slate-200">
+                        {holders.length > 0 ? (
+                          <button
+                            type="button"
+                            onClick={() => abrirModalEditarRole(role)}
+                            className="flex items-center gap-1.5 font-semibold text-slate-800 dark:text-slate-200 hover:text-blue-600 dark:hover:text-blue-400 text-left cursor-pointer"
+                            title="Clique para ver todos os ocupantes no modal"
+                          >
                             <UserCheck className="w-3.5 h-3.5 text-emerald-600 shrink-0" />
-                            <span>{holder.userName}</span>
-                            {String(holder.assignmentId || '').startsWith('colab_') && (
-                              <span className="px-1.5 py-0.2 rounded text-[9px] font-bold bg-slate-100 text-slate-600 dark:bg-slate-800 dark:text-slate-400 border border-slate-200 dark:border-slate-700">
-                                Sem login
-                              </span>
-                            )}
-                          </div>
+                            <span className="truncate max-w-[240px]">
+                              {holders.length <= 2
+                                ? holders.map((h) => h.userName).join(', ')
+                                : `${holders[0].userName}, ${holders[1].userName} (+${holders.length - 2})`}
+                            </span>
+                          </button>
                         ) : (
                           <span className="inline-flex items-center gap-1 text-amber-600 dark:text-amber-400 font-semibold">
                             <AlertTriangle className="w-3.5 h-3.5" />
@@ -679,60 +685,40 @@ export const GestaoCargos: React.FC<Props> = ({ usuarios, usuarioLogado, buscaEx
                           </span>
                         )}
                       </td>
-                      <td className={TABLE_TD_CLASS}>
-                        {holder ? (
-                          <span
-                            className={`px-2 py-0.5 text-[10px] font-semibold rounded-full border ${
-                              ASSIGNMENT_BADGE[holder.assignmentType]?.className || ''
-                            }`}
-                          >
-                            {ASSIGNMENT_BADGE[holder.assignmentType]?.label}
-                          </span>
-                        ) : (
-                          <span className="text-slate-400">—</span>
-                        )}
-                      </td>
-                      <td className={TABLE_TD_CLASS}>
-                        {vigencia ? (
-                          <span
-                            className={`px-2 py-0.5 text-[10px] font-bold rounded-full border ${vigencia.className}`}
-                          >
-                            {vigencia.label}
-                          </span>
-                        ) : (
-                          <span className="text-slate-400">—</span>
-                        )}
-                      </td>
-                      <td className={`${TABLE_TD_CLASS} text-slate-600 dark:text-slate-400 tabular-nums`}>
-                        {holder ? formatDateTimeBr(holder.startDate) : '—'}
-                      </td>
                       <td className={`${TABLE_TD_CLASS} text-center tabular-nums`}>
-                        <span
-                          className={`px-2 py-0.5 text-[10px] font-bold rounded-full border ${
+                        <button
+                          type="button"
+                          onClick={() => abrirModalEditarRole(role)}
+                          title="Clique para ver ocupantes das vagas"
+                          className={`px-2 py-0.5 text-[10px] font-bold rounded-full border cursor-pointer ${
                             ocupadas < totalVagas
                               ? 'bg-emerald-50 text-emerald-700 border-emerald-200 dark:bg-emerald-950/40 dark:text-emerald-300'
                               : 'bg-slate-100 text-slate-700 border-slate-200 dark:bg-slate-800 dark:text-slate-300'
                           }`}
                         >
                           {ocupadas}/{totalVagas}
+                        </button>
+                      </td>
+                      <td className={`${TABLE_TD_CLASS} text-center`}>
+                        <span
+                          className={`px-2 py-0.5 text-[10px] font-bold rounded-full ${
+                            role.isActive
+                              ? 'bg-emerald-100 text-emerald-800 dark:bg-emerald-950/60 dark:text-emerald-300'
+                              : 'bg-slate-100 text-slate-600 dark:bg-slate-800 dark:text-slate-400'
+                          }`}
+                        >
+                          {role.isActive ? 'Ativo' : 'Inativo'}
                         </span>
                       </td>
                       <td className={`${TABLE_TD_CLASS} text-right`}>
                         {(() => {
                           const acoesCargo: RowActionItem[] = [];
-                          if (podeGerenciar && holder) {
-                            acoesCargo.push({
-                              label: 'Encerrar Vínculo',
-                              variant: 'danger',
-                              onClick: () => handleEncerrarHolderDireto(role, holder),
-                            });
-                          }
                           if (podeGerenciar) {
                             acoesCargo.push(
                               {
-                                label: 'Editar Cargo',
-                                icon: <Edit2 className="w-3.5 h-3.5" />,
-                                onClick: () => abrirModalEditarRole(role),
+                                label: 'Handover / Histórico',
+                                icon: <ArrowRightLeft className="w-3.5 h-3.5" />,
+                                onClick: () => abrirTimeline(role),
                               },
                               {
                                 label: 'Excluir Cargo',
@@ -745,9 +731,9 @@ export const GestaoCargos: React.FC<Props> = ({ usuarios, usuarioLogado, buscaEx
                           return (
                             <RowActionMenu
                               primary={{
-                                label: 'Handover',
-                                icon: <ArrowRightLeft className="w-3 h-3" />,
-                                onClick: () => abrirTimeline(role),
+                                label: podeGerenciar ? 'Editar / Vagas' : 'Histórico',
+                                icon: podeGerenciar ? <Edit2 className="w-3 h-3" /> : <History className="w-3 h-3" />,
+                                onClick: () => (podeGerenciar ? abrirModalEditarRole(role) : abrirTimeline(role)),
                                 className:
                                   'inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-slate-900 dark:bg-blue-600 hover:bg-slate-800 dark:hover:bg-blue-700 text-white text-[10px] font-semibold cursor-pointer',
                               }}
@@ -768,11 +754,9 @@ export const GestaoCargos: React.FC<Props> = ({ usuarios, usuarioLogado, buscaEx
             exportColumns={[
               { label: 'Cargo', colKey: 'cargo' },
               { label: 'Setor', colKey: 'setor' },
-              { label: 'Colaborador Atual', colKey: 'colaborador' },
-              { label: 'Vínculo', colKey: 'vinculo' },
-              { label: 'Vigência', colKey: 'vigencia' },
-              { label: 'Em exercício desde', colKey: 'inicio' },
+              { label: 'Ocupantes Atuais', colKey: 'ocupantes' },
               { label: 'Vagas', colKey: 'vagas' },
+              { label: 'Status', colKey: 'status' },
             ]}
           />
         </div>
@@ -879,7 +863,126 @@ export const GestaoCargos: React.FC<Props> = ({ usuarios, usuarioLogado, buscaEx
                       />
                     </button>
                   </div>
+
+                  {/* Atividades da Função */}
+                  <div className="pt-3 border-t border-slate-200/70 dark:border-slate-700/60 space-y-2">
+                    <span className="text-[11px] font-bold uppercase tracking-wider text-slate-600 dark:text-slate-400 block">
+                      Atividades Operacionais da Função
+                    </span>
+                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                      <label className="flex items-start gap-2.5 p-2.5 rounded-xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 cursor-pointer hover:border-blue-400 transition-colors">
+                        <input
+                          type="checkbox"
+                          checked={roleRealizaEntregas}
+                          onChange={(e) => setRoleRealizaEntregas(e.target.checked)}
+                          className="mt-0.5 rounded border-slate-300 text-blue-600 focus:ring-blue-500"
+                        />
+                        <div className="text-[11px]">
+                          <span className="font-bold text-slate-900 dark:text-white block">
+                            Realiza Entregas / Rotas
+                          </span>
+                          <span className="text-slate-500 dark:text-slate-400">
+                            Habilita colaboradores ativos deste cargo para abrir turnos e receber entregas.
+                          </span>
+                        </div>
+                      </label>
+
+                      <label className="flex items-start gap-2.5 p-2.5 rounded-xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 cursor-pointer hover:border-blue-400 transition-colors">
+                        <input
+                          type="checkbox"
+                          checked={roleAtuaNaProducao}
+                          onChange={(e) => setRoleAtuaNaProducao(e.target.checked)}
+                          className="mt-0.5 rounded border-slate-300 text-blue-600 focus:ring-blue-500"
+                        />
+                        <div className="text-[11px]">
+                          <span className="font-bold text-slate-900 dark:text-white block">
+                            Atua na Produção / OPs
+                          </span>
+                          <span className="text-slate-500 dark:text-slate-400">
+                            Disponibiliza esta função como responsável padrão em ordens de produção.
+                          </span>
+                        </div>
+                      </label>
+                    </div>
+                  </div>
                 </div>
+
+                {/* Colaboradores Ocupando as Vagas (quando editando) */}
+                {roleEditando && (() => {
+                  const ocupantes = roleEditando.activeHolders || [];
+                  return (
+                    <div className="p-4 rounded-xl bg-slate-50/70 dark:bg-slate-800/30 border border-slate-200/80 dark:border-slate-800 space-y-2.5">
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="text-xs font-bold text-slate-800 dark:text-slate-200 flex items-center gap-1.5">
+                          <Users className="w-3.5 h-3.5 text-blue-600" />
+                          Colaboradores Ocupando as Vagas ({ocupantes.length}/{roleQuantidadeVagas})
+                        </span>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            const alvo = roleEditando;
+                            setModalRoleAberto(false);
+                            abrirTimeline(alvo);
+                          }}
+                          className="px-2.5 py-1 text-[11px] font-semibold rounded-lg bg-slate-900 dark:bg-blue-600 text-white hover:opacity-90 flex items-center gap-1 cursor-pointer"
+                        >
+                          <ArrowRightLeft className="w-3 h-3" />
+                          Handover / Atribuir
+                        </button>
+                      </div>
+                      {ocupantes.length === 0 ? (
+                        <p className="text-[11px] text-amber-600 dark:text-amber-400 font-medium">
+                          Nenhuma pessoa ocupando este cargo no momento.
+                        </p>
+                      ) : (
+                        <div className="divide-y divide-slate-200/70 dark:divide-slate-700/60 bg-white dark:bg-slate-900 rounded-xl border border-slate-200 dark:border-slate-700 overflow-hidden">
+                          {ocupantes.map((h) => (
+                            <div
+                              key={h.assignmentId}
+                              className="px-3 py-2 flex items-center justify-between gap-2 text-xs"
+                            >
+                              <div className="flex items-center gap-2 min-w-0">
+                                <UserCheck className="w-3.5 h-3.5 text-emerald-600 shrink-0" />
+                                <span className="font-semibold text-slate-800 dark:text-slate-200 truncate">
+                                  {h.userName}
+                                </span>
+                                <span
+                                  className={`px-1.5 py-0.5 text-[9px] font-bold rounded-full border ${
+                                    ASSIGNMENT_BADGE[h.assignmentType]?.className || ''
+                                  }`}
+                                >
+                                  {ASSIGNMENT_BADGE[h.assignmentType]?.label}
+                                </span>
+                                {String(h.assignmentId || '').startsWith('colab_') && (
+                                  <span className="px-1.5 py-0.5 text-[9px] font-semibold rounded bg-slate-100 text-slate-600 dark:bg-slate-800 dark:text-slate-400">
+                                    Sem login
+                                  </span>
+                                )}
+                              </div>
+                              <div className="flex items-center gap-2 shrink-0">
+                                <span className="text-[10px] text-slate-500 tabular-nums hidden sm:inline">
+                                  Desde {formatDateTimeBr(h.startDate)}
+                                </span>
+                                {!String(h.assignmentId || '').startsWith('colab_') && (
+                                  <button
+                                    type="button"
+                                    onClick={async () => {
+                                      await handleEncerrarHolderDireto(roleEditando, h);
+                                      setModalRoleAberto(false);
+                                    }}
+                                    className="px-2 py-0.5 text-[10px] font-semibold rounded bg-rose-50 text-rose-700 hover:bg-rose-100 dark:bg-rose-950/50 dark:text-rose-300 cursor-pointer"
+                                  >
+                                    Desvincular
+                                  </button>
+                                )}
+                              </div>
+                            </div>
+                          ))}
+                        </div>
+                      )}
+                    </div>
+                  );
+                })()}
 
                 {/* Matriz de Permissões Agrupada */}
                 <div className="space-y-2.5">

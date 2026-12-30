@@ -24,7 +24,14 @@ import { normalizarCodigoProduto } from './src/lib/produto.js';
 import { gerarPixCopiaCola, sanitizarTxid } from './src/lib/pixPayload.js';
 import { TRANSICOES_OP, quantidadeNaUnidadeEstoque, calcularConsumoMedioDiarioProduto, calcularQtdOpAutomatica } from './src/lib/producao.js';
 import { regrasOperacaoDaEmpresa } from './src/lib/operacaoRegras.js';
-import { encontrarColaboradorDoEntregador } from './src/lib/vinculoRh.js';
+import {
+  avaliarAptidaoRhEntregador,
+  colaboradorAtuaComoEntregador,
+  dataHojeLocalIso,
+  ehCargoDeEntrega,
+  nomeSemComplementoParenteses,
+  encontrarColaboradorDoEntregador,
+} from './src/lib/vinculoRh.js';
 import {
   AuditLogRegistro,
   BairroTaxa,
@@ -1466,7 +1473,7 @@ function requireAnyModule(...modulos: ModuloSistema[]) {
       }
       if (!modulos.some((m) => empresaPossuiModulo(emp, m))) {
         return res.status(403).json({
-          error: `Nenhum dos módulos requeridos (${modulos.join(', ')}) está habilitado no plano desta empresa.`,
+          error: `Nenhum dos módulos necessários (${modulos.join(', ')}) está habilitado no plano desta empresa.`,
           codigoErro: 'MODULO_NAO_CONTRATADO',
           modulo: modulos[0],
         });
@@ -2292,6 +2299,16 @@ function mapColaboradorFromDb(r: any): Colaborador {
     dataAdmissao: r.data_admissao || r.dataAdmissao,
     dataDemissao: r.data_demissao || r.dataDemissao,
     cargo: r.cargo || 'Entregador de Rota',
+    tipoVinculo:
+      String(r.tipo_vinculo || r.tipoVinculo || '').toUpperCase() === 'FREELANCER'
+        ? 'FREELANCER'
+        : 'CLT',
+    atuaComoEntregador:
+      r.atua_como_entregador !== undefined && r.atua_como_entregador !== null
+        ? Boolean(r.atua_como_entregador)
+        : r.atuaComoEntregador !== undefined
+        ? Boolean(r.atuaComoEntregador)
+        : undefined,
     usuarioIdVinculado: r.usuario_id_vinculado || r.usuarioIdVinculado,
     veiculoIdAtual: r.veiculo_id_atual || r.veiculoIdAtual,
     status: r.status || 'ATIVO',
@@ -2729,6 +2746,8 @@ function mapColaboradorToDb(c: Partial<Colaborador>) {
   if (c.dataAdmissao !== undefined) obj.data_admissao = c.dataAdmissao;
   if (c.dataDemissao !== undefined) obj.data_demissao = c.dataDemissao;
   if (c.cargo !== undefined) obj.cargo = c.cargo;
+  if (c.tipoVinculo !== undefined) obj.tipo_vinculo = c.tipoVinculo;
+  if (c.atuaComoEntregador !== undefined) obj.atua_como_entregador = c.atuaComoEntregador;
   if (c.usuarioIdVinculado !== undefined) obj.usuario_id_vinculado = c.usuarioIdVinculado;
   if (c.veiculoIdAtual !== undefined) obj.veiculo_id_atual = c.veiculoIdAtual;
   if (c.status !== undefined) obj.status = c.status;
@@ -3123,16 +3142,39 @@ async function getFreshUsuarios(): Promise<Usuario[]> {
 }
 
 function mapRoleFromDb(r: any): Role {
+  const name = r.name || r.nome || '';
   return {
     id: r.id,
     empresaId: r.empresa_id || r.empresaId || 'emp1',
-    name: r.name || r.nome || '',
+    name,
     department: r.department || r.departamento || 'Geral',
     quantidadeVagas: Math.max(1, Number(r.quantidade_vagas ?? r.quantidadeVagas ?? 1) || 1),
     permissions: r.permissions || r.permissoes || {},
+    realizaEntregas:
+      r.realiza_entregas !== undefined && r.realiza_entregas !== null
+        ? Boolean(r.realiza_entregas)
+        : r.realizaEntregas !== undefined
+        ? Boolean(r.realizaEntregas)
+        : ehCargoDeEntrega(name),
+    atuaNaProducao:
+      r.atua_na_producao !== undefined && r.atua_na_producao !== null
+        ? Boolean(r.atua_na_producao)
+        : Boolean(r.atuaNaProducao),
     isActive: r.is_active !== undefined ? Boolean(r.is_active) : r.isActive !== undefined ? Boolean(r.isActive) : true,
     createdAt: r.created_at || r.createdAt || new Date().toISOString(),
   };
+}
+
+function roleRealizaEntregas(empId: string, cargoNome?: string): boolean {
+  const clean = String(cargoNome || '').trim().toLowerCase();
+  if (!clean) return false;
+  const role = roles.find(
+    (r) => (r.empresaId || 'emp1') === empId && r.name.trim().toLowerCase() === clean
+  );
+  if (role && typeof role.realizaEntregas === 'boolean') {
+    return role.realizaEntregas;
+  }
+  return ehCargoDeEntrega(cargoNome);
 }
 
 function mapAssignmentFromDb(r: any): UserRoleAssignment {
@@ -8060,6 +8102,207 @@ out tags;`;
   });
 
   // 5. Entregadores / Colaboradores
+  async function persistirColaboradorDb(
+    sb: ReturnType<typeof getSupabase>,
+    colab: Partial<Colaborador> & { id: string },
+    modo: 'upsert' | 'update' = 'upsert'
+  ) {
+    if (!sb) return;
+    const payload = mapColaboradorToDb(colab);
+    const exec = async (dadosDb: any) =>
+      modo === 'upsert'
+        ? sb.from('colaboradores').upsert(dadosDb)
+        : sb.from('colaboradores').update(dadosDb).eq('id', colab.id);
+
+    let res = await exec(payload);
+    if (res?.error) {
+      const msg = String(res.error.message || res.error.code || '');
+      const fallbackPayload = { ...payload };
+      let changed = false;
+      if (msg.includes('atua_como_entregador')) {
+        delete fallbackPayload.atua_como_entregador;
+        changed = true;
+      }
+      if (msg.includes('tipo_vinculo')) {
+        delete fallbackPayload.tipo_vinculo;
+        changed = true;
+      }
+      if (changed) {
+        res = await exec(fallbackPayload);
+      }
+    }
+  }
+
+  function entregadorEmOperacaoAtiva(entId: string, empId?: string | null): string | null {
+    const turnoAtivo = turnos.find(
+      (t) =>
+        t.entregadorId === entId &&
+        t.status === 'EM_ANDAMENTO' &&
+        (!empId || belongsToTenant(t.empresaId, empId))
+    );
+    if (turnoAtivo) {
+      return `possui turno aberto em andamento (Veículo: ${turnoAtivo.veiculoModelo} - ${turnoAtivo.veiculoPlaca})`;
+    }
+    const pedidosEmRota = pedidos.filter(
+      (p) =>
+        p.entregadorId === entId &&
+        p.status === 'EM_ROTA' &&
+        (!empId || belongsToTenant(p.empresaId, empId))
+    );
+    if (pedidosEmRota.length > 0) {
+      return `possui ${pedidosEmRota.length} pedido(s) EM ROTA no momento`;
+    }
+    return null;
+  }
+
+  async function entregadorTemHistoricoOperacional(
+    entId: string,
+    empId?: string | null,
+    sb?: ReturnType<typeof getSupabase>
+  ): Promise<boolean> {
+    if (
+      pedidos.some((p) => p.entregadorId === entId && (!empId || belongsToTenant(p.empresaId, empId))) ||
+      turnos.some((t) => t.entregadorId === entId && (!empId || belongsToTenant(t.empresaId, empId))) ||
+      fechamentos.some((f) => f.entregadorId === entId && (!empId || belongsToTenant(f.empresaId, empId))) ||
+      movimentacoesEstoque.some((m) => m.entregadorId === entId && (!empId || belongsToTenant(m.empresaId, empId)))
+    ) {
+      return true;
+    }
+    if (sb) {
+      try {
+        const { data } = await sb.from('fechamentos_caixa').select('id').eq('entregador_id', entId).limit(1);
+        if (Array.isArray(data) && data.length > 0) return true;
+      } catch {}
+    }
+    return false;
+  }
+
+  async function sincronizarColaboradorComEntregador(
+    colab: Colaborador,
+    empId: string,
+    dadosVeiculo?: {
+      entregadorIdParaVincular?: string;
+      veiculo?: string;
+      placa?: string;
+      capacidadeP13?: number;
+      capacidadeP20l?: number;
+      capacidadeP45?: number;
+    }
+  ): Promise<{ ok: boolean; error?: string; entregador?: Entregador }> {
+    const sb = getSupabase();
+    const hoje = dataHojeLocalIso();
+    const colabAtivo = colab.status === 'ATIVO' && !(colab.dataDemissao && colab.dataDemissao <= hoje);
+    const querEntregar = colaboradorAtuaComoEntregador(colab);
+
+    let ent = dadosVeiculo?.entregadorIdParaVincular
+      ? entregadores.find(
+          (e) =>
+            belongsToTenant(e.empresaId, empId) &&
+            e.id === dadosVeiculo.entregadorIdParaVincular &&
+            (!e.colaboradorId || e.colaboradorId === colab.id)
+        )
+      : undefined;
+    if (!ent) {
+      ent = entregadores.find(
+        (e) => belongsToTenant(e.empresaId, empId) && e.colaboradorId === colab.id
+      );
+    }
+    if (!ent) {
+      ent = entregadores.find(
+        (e) =>
+          belongsToTenant(e.empresaId, empId) &&
+          !e.colaboradorId &&
+          encontrarColaboradorDoEntregador(e, [colab], usuarios)?.id === colab.id
+      );
+    }
+
+    if (ent && (!colabAtivo || !querEntregar)) {
+      const bloqueio = entregadorEmOperacaoAtiva(ent.id, empId);
+      if (bloqueio) {
+        return {
+          ok: false,
+          error: `Não é possível alterar o status/função de "${colab.nome}" porque o entregador vinculado ${bloqueio}. Encerre o turno e as entregas em rota antes.`,
+        };
+      }
+      ent.nome = colab.nome;
+      ent.telefone = colab.telefone || ent.telefone;
+      ent.cpf = colab.cpf;
+      ent.rg = colab.rg;
+      ent.cnh = colab.cnh;
+      ent.categoriaCnh = colab.categoriaCnh;
+      ent.validadeCnh = colab.validadeCnh;
+      ent.colaboradorId = colab.id;
+      ent.usuarioIdVinculado = colab.usuarioIdVinculado;
+      ent.status = 'FOLGA';
+      if (sb) {
+        await sb.from('entregadores').update(mapEntregadorToDb(ent)).eq('id', ent.id).then(() => {}, () => {});
+      }
+      return { ok: true, entregador: ent };
+    }
+
+    if (querEntregar && colabAtivo) {
+      if (ent) {
+        ent.nome = colab.nome;
+        ent.telefone = colab.telefone || ent.telefone;
+        ent.cpf = colab.cpf;
+        ent.rg = colab.rg;
+        ent.cnh = colab.cnh;
+        ent.categoriaCnh = colab.categoriaCnh;
+        ent.validadeCnh = colab.validadeCnh;
+        ent.colaboradorId = colab.id;
+        ent.usuarioIdVinculado = colab.usuarioIdVinculado;
+        if (ent.status === 'FOLGA') {
+          ent.status = (ent.pedidosAtivosCount || 0) > 0 ? 'EM_ROTA' : 'DISPONIVEL';
+        }
+        if (sb) {
+          await sb.from('entregadores').update(mapEntregadorToDb(ent)).eq('id', ent.id).then(() => {}, () => {});
+        }
+        return { ok: true, entregador: ent };
+      }
+
+      const novoEnt: Entregador = {
+        id: `e_${Date.now()}`,
+        empresaId: empId,
+        nome: colab.nome,
+        telefone: colab.telefone || '(11) 90000-0000',
+        veiculo: dadosVeiculo?.veiculo || 'Moto/Veículo a Selecionar',
+        placa: (dadosVeiculo?.placa || 'A SELECIONAR').toUpperCase(),
+        capacidadeP13: dadosVeiculo?.capacidadeP13 && dadosVeiculo.capacidadeP13 > 0 ? dadosVeiculo.capacidadeP13 : undefined,
+        capacidadeP20l: dadosVeiculo?.capacidadeP20l && dadosVeiculo.capacidadeP20l > 0 ? dadosVeiculo.capacidadeP20l : undefined,
+        capacidadeP45: dadosVeiculo?.capacidadeP45 && dadosVeiculo.capacidadeP45 > 0 ? dadosVeiculo.capacidadeP45 : undefined,
+        status: 'DISPONIVEL',
+        pedidosAtivosCount: 0,
+        bateriaNivel: 100,
+        ultimaSincronizacao: new Date().toISOString(),
+        totalEntregasHoje: 0,
+        cpf: colab.cpf,
+        rg: colab.rg,
+        cnh: colab.cnh,
+        categoriaCnh: colab.categoriaCnh,
+        validadeCnh: colab.validadeCnh,
+        colaboradorId: colab.id,
+        usuarioIdVinculado: colab.usuarioIdVinculado,
+      };
+      entregadores.push(novoEnt);
+      if (sb) {
+        await sb
+          .from('entregadores')
+          .upsert([
+            {
+              ...mapEntregadorToDb(novoEnt),
+              capacidade_p13: novoEnt.capacidadeP13 ?? 10,
+              capacidade_p20l: novoEnt.capacidadeP20l ?? 10,
+              ativo: true,
+            },
+          ])
+          .then(() => {}, () => {});
+      }
+      return { ok: true, entregador: novoEnt };
+    }
+
+    return { ok: true, entregador: ent };
+  }
+
   async function vincularEntregadoresAoRh(empId?: string | null): Promise<void> {
     await Promise.all([getFreshEntregadores(), getFreshColaboradores(), getFreshUsuarios()]);
     const sb = getSupabase();
@@ -8121,26 +8364,67 @@ out tags;`;
 
   app.post('/api/entregadores', requireModule('delivery_rotas'), requirePermission('acessarCadastros'), async (req, res) => {
     const dados = req.body;
-    if (!dados.nome) return res.status(400).json({ error: 'Nome do entregador é obrigatório' });
     const empId = getTargetEmpresaId(req) || dados.empresaId || 'emp1';
+    await Promise.all([getFreshEmpresas(), getFreshEntregadores(), getFreshColaboradores(), getFreshUsuarios()]);
+
+    const empRef = empresas.find((e) => e.id === empId);
+    const temFrota = empresaPossuiModulo(empRef, 'frota_jornadas');
+    let colabVinculado: Colaborador | undefined;
+
+    if (temFrota) {
+      if (!dados.colaboradorId) {
+        return res.status(400).json({
+          error: 'Não é permitido cadastrar entregador sem vínculo no RH. Cadastre ou selecione um Colaborador ativo em Equipe → Colaboradores (RH).',
+        });
+      }
+      colabVinculado = colaboradores.find(
+        (c) => c.id === dados.colaboradorId && belongsToTenant(c.empresaId, empId)
+      );
+      if (!colabVinculado) {
+        return res.status(400).json({
+          error: 'Colaborador de RH informado não foi encontrado nesta empresa.',
+        });
+      }
+      const hoje = dataHojeLocalIso();
+      if (colabVinculado.status !== 'ATIVO' || (colabVinculado.dataDemissao && colabVinculado.dataDemissao <= hoje)) {
+        return res.status(400).json({
+          error: `O colaborador "${colabVinculado.nome}" não está ATIVO no RH e não pode ser habilitado como entregador.`,
+        });
+      }
+      const duplicado = entregadores.find(
+        (e) => belongsToTenant(e.empresaId, empId) && e.colaboradorId === colabVinculado!.id
+      );
+      if (duplicado) {
+        return res.status(400).json({
+          error: `O colaborador "${colabVinculado.nome}" já possui perfil de entregador vinculado (${duplicado.nome}).`,
+        });
+      }
+      if (colabVinculado.atuaComoEntregador !== true) {
+        colabVinculado.atuaComoEntregador = true;
+        await persistirColaboradorDb(getSupabase(), colabVinculado, 'update');
+      }
+    }
+
+    const nomeFinal = String(colabVinculado?.nome || dados.nome || '').trim();
+    if (!nomeFinal) return res.status(400).json({ error: 'Nome do entregador é obrigatório' });
 
     const novoEntregador: Entregador = {
       id: dados.id || `e_${Date.now()}`,
       empresaId: empId,
-      nome: dados.nome,
-      telefone: dados.telefone || '(11) 90000-0000',
+      nome: nomeFinal,
+      telefone: colabVinculado?.telefone || dados.telefone || '(11) 90000-0000',
       veiculo: dados.veiculo || 'Moto (Padrão)',
       placa: (dados.placa || 'ABC-1234').toUpperCase(),
       capacidadeP13: Number(dados.capacidadeP13) > 0 ? Number(dados.capacidadeP13) : undefined,
       capacidadeP20l: Number(dados.capacidadeP20l) > 0 ? Number(dados.capacidadeP20l) : undefined,
       capacidadeP45: Number(dados.capacidadeP45) > 0 ? Number(dados.capacidadeP45) : undefined,
-      cpf: dados.cpf,
-      rg: dados.rg,
-      cnh: dados.cnh,
-      categoriaCnh: dados.categoriaCnh,
-      validadeCnh: dados.validadeCnh,
-      colaboradorId: dados.colaboradorId,
-      usuarioIdVinculado: dados.usuarioIdVinculado,
+      cpf: colabVinculado?.cpf || dados.cpf,
+      rg: colabVinculado?.rg || dados.rg,
+      cnh: colabVinculado?.cnh || dados.cnh,
+      categoriaCnh: colabVinculado?.categoriaCnh || dados.categoriaCnh,
+      validadeCnh: colabVinculado?.validadeCnh || dados.validadeCnh,
+      colaboradorId: colabVinculado?.id || dados.colaboradorId,
+      usuarioIdVinculado: colabVinculado?.usuarioIdVinculado || dados.usuarioIdVinculado,
       status: dados.status || 'DISPONIVEL',
       pedidosAtivosCount: 0,
       bateriaNivel: Number(dados.bateriaNivel) || 100,
@@ -8170,19 +8454,68 @@ out tags;`;
   app.put('/api/entregadores/:id', requireModule('delivery_rotas'), requirePermission('acessarCadastros'), async (req, res) => {
     const { id } = req.params;
     const empId = getTargetEmpresaId(req);
+    await Promise.all([getFreshEmpresas(), getFreshEntregadores(), getFreshColaboradores(), getFreshUsuarios()]);
+
     const ent = entregadores.find((e) => e.id === id);
     if (!ent) return res.status(404).json({ error: 'Entregador não encontrado' });
     if (empId && ent.empresaId && ent.empresaId !== empId) {
       return res.status(403).json({ error: 'Acesso negado: este entregador pertence a outra empresa.' });
     }
 
+    const tenantId = empId || ent.empresaId || 'emp1';
+    const empRef = empresas.find((e) => e.id === tenantId);
+    const temFrota = empresaPossuiModulo(empRef, 'frota_jornadas');
     const dados = req.body;
+
+    let colabVinculado: Colaborador | undefined;
+    if (temFrota) {
+      if (dados.colaboradorId === '' || dados.colaboradorId === null) {
+        return res.status(400).json({
+          error: 'Não é permitido remover o vínculo de RH de um entregador.',
+        });
+      }
+      const alvoColabId = dados.colaboradorId !== undefined ? dados.colaboradorId : ent.colaboradorId;
+      if (alvoColabId) {
+        colabVinculado = colaboradores.find(
+          (c) => c.id === alvoColabId && belongsToTenant(c.empresaId, tenantId)
+        );
+        if (!colabVinculado) {
+          return res.status(400).json({
+            error: 'Colaborador de RH informado não foi encontrado nesta empresa.',
+          });
+        }
+        const outroEnt = entregadores.find(
+          (e) => e.id !== id && belongsToTenant(e.empresaId, tenantId) && e.colaboradorId === colabVinculado!.id
+        );
+        if (outroEnt) {
+          return res.status(400).json({
+            error: `O colaborador "${colabVinculado.nome}" já está vinculado a outro entregador (${outroEnt.nome}).`,
+          });
+        }
+      } else {
+        colabVinculado = encontrarColaboradorDoEntregador(ent, colaboradores, usuarios);
+        if (!colabVinculado) {
+          return res.status(400).json({
+            error: `O entregador "${ent.nome}" não possui colaborador de RH vinculado. Vincule ou crie o colaborador no RH antes de salvar.`,
+          });
+        }
+      }
+      const hoje = dataHojeLocalIso();
+      const colabAtivo = colabVinculado.status === 'ATIVO' && !(colabVinculado.dataDemissao && colabVinculado.dataDemissao <= hoje);
+      if (!colabAtivo && dados.status && dados.status !== 'FOLGA') {
+        return res.status(400).json({
+          error: `O colaborador "${colabVinculado.nome}" está "${colabVinculado.status}" no RH e não pode ser ativado como "${dados.status}".`,
+        });
+      }
+    }
+
     if (dados.nome !== undefined) ent.nome = dados.nome;
     if (dados.telefone !== undefined) ent.telefone = dados.telefone;
     if (dados.veiculo !== undefined) ent.veiculo = dados.veiculo;
     if (dados.placa !== undefined) ent.placa = dados.placa.toUpperCase();
     if (dados.capacidadeP13 !== undefined) ent.capacidadeP13 = Number(dados.capacidadeP13) > 0 ? Number(dados.capacidadeP13) : undefined;
     if (dados.capacidadeP20l !== undefined) ent.capacidadeP20l = Number(dados.capacidadeP20l) > 0 ? Number(dados.capacidadeP20l) : undefined;
+    if (dados.capacidadeP45 !== undefined) ent.capacidadeP45 = Number(dados.capacidadeP45) > 0 ? Number(dados.capacidadeP45) : undefined;
     if (dados.status !== undefined) ent.status = dados.status;
     if (dados.bateriaNivel !== undefined) ent.bateriaNivel = Number(dados.bateriaNivel);
     if (dados.cpf !== undefined) ent.cpf = dados.cpf;
@@ -8192,6 +8525,20 @@ out tags;`;
     if (dados.validadeCnh !== undefined) ent.validadeCnh = dados.validadeCnh;
     if (dados.usuarioIdVinculado !== undefined) ent.usuarioIdVinculado = dados.usuarioIdVinculado;
     if (dados.colaboradorId !== undefined) ent.colaboradorId = dados.colaboradorId;
+
+    if (colabVinculado) {
+      ent.colaboradorId = colabVinculado.id;
+      if (colabVinculado.cpf && !ent.cpf) ent.cpf = colabVinculado.cpf;
+      if (colabVinculado.rg && !ent.rg) ent.rg = colabVinculado.rg;
+      if (colabVinculado.cnh && !ent.cnh) ent.cnh = colabVinculado.cnh;
+      if (colabVinculado.categoriaCnh && !ent.categoriaCnh) ent.categoriaCnh = colabVinculado.categoriaCnh;
+      if (colabVinculado.validadeCnh && !ent.validadeCnh) ent.validadeCnh = colabVinculado.validadeCnh;
+      if (colabVinculado.usuarioIdVinculado) ent.usuarioIdVinculado = colabVinculado.usuarioIdVinculado;
+      if (colabVinculado.atuaComoEntregador !== true) {
+        colabVinculado.atuaComoEntregador = true;
+        await persistirColaboradorDb(getSupabase(), colabVinculado, 'update');
+      }
+    }
 
     try {
       const supabase = getSupabase();
@@ -8492,17 +8839,40 @@ out tags;`;
   app.delete('/api/entregadores/:id', requireModule('delivery_rotas'), requirePermission('acessarCadastros'), async (req, res) => {
     const { id } = req.params;
     const empId = getTargetEmpresaId(req);
+    await Promise.all([getFreshEmpresas(), getFreshEntregadores(), getFreshColaboradores(), getFreshTurnos(), getFreshPedidos()]);
     const index = entregadores.findIndex((e) => e.id === id);
     if (index === -1) return res.status(404).json({ error: 'Entregador não encontrado' });
     if (empId && entregadores[index].empresaId && entregadores[index].empresaId !== empId) {
       return res.status(403).json({ error: 'Acesso negado: este entregador pertence a outra empresa.' });
     }
 
+    const alvo = entregadores[index];
+    const tenantId = empId || alvo.empresaId || 'emp1';
+    const bloqueioAtivo = entregadorEmOperacaoAtiva(id, tenantId);
+    if (bloqueioAtivo) {
+      return res.status(400).json({
+        error: `Não é possível excluir o entregador "${alvo.nome}" pois ele ${bloqueioAtivo}.`,
+      });
+    }
+
+    const sb = getSupabase();
+    if (await entregadorTemHistoricoOperacional(id, tenantId, sb)) {
+      return res.status(400).json({
+        error: `Não é possível excluir o entregador "${alvo.nome}" pois ele possui histórico de pedidos, turnos ou acertos. Para afastá-lo, altere o colaborador para INATIVO no RH.`,
+      });
+    }
+
     const [removido] = entregadores.splice(index, 1);
+    if (removido.colaboradorId) {
+      const colab = colaboradores.find((c) => c.id === removido.colaboradorId);
+      if (colab) {
+        colab.atuaComoEntregador = false;
+        await persistirColaboradorDb(sb, colab, 'update');
+      }
+    }
     try {
-      const supabase = getSupabase();
-      if (supabase) {
-        await supabase.from('entregadores').delete().eq('id', id);
+      if (sb) {
+        await sb.from('entregadores').delete().eq('id', id);
       }
     } catch (err: any) {}
     res.json({ sucesso: true, entregador: removido });
@@ -8640,12 +9010,31 @@ out tags;`;
 
     const empId = colab.empresaId || user.empresaId || 'emp1';
     const sb = getSupabase();
+    const nowIso = new Date().toISOString();
+    const hoje = dataHojeLocalIso();
+    const colabAtivo = colab.status === 'ATIVO' && !(colab.dataDemissao && colab.dataDemissao <= hoje);
 
     if ((user.cargo || '').trim() !== cargo) {
       user.cargo = cargo;
       if (sb) {
         await sb.from('usuarios').update({ cargo }).eq('id', user.id).then(() => {}, () => {});
       }
+    }
+
+    if (!colabAtivo) {
+      const ativosDoUsuario = userRoleAssignments.filter((a) => a.userId === user.id && !a.endDate);
+      for (const a of ativosDoUsuario) {
+        a.endDate = nowIso;
+        a.notes = a.notes ? `${a.notes} | Colaborador inativo/demitido` : 'Colaborador inativo/demitido';
+        if (sb) {
+          await sb
+            .from('user_role_assignments')
+            .update({ end_date: nowIso, notes: a.notes })
+            .eq('id', a.id)
+            .then(() => {}, () => {});
+        }
+      }
+      return;
     }
 
     const role = await ensureRoleExists(
@@ -8656,7 +9045,6 @@ out tags;`;
       1
     );
 
-    const nowIso = new Date().toISOString();
     // Preserva atribuições temporárias ('interino' / 'transicao') ao alinhar cargo titular do RH
     const encerrados = userRoleAssignments.filter(
       (a) => a.userId === user.id && !a.endDate && a.roleId !== role.id && a.assignmentType === 'titular'
@@ -8740,6 +9128,15 @@ out tags;`;
         }
         await sincronizarFuncaoColaboradorNoUsuario(existente);
       } else {
+        const cargoNovoColab =
+          u.cargo ||
+          (u.perfil === 'ADMIN'
+            ? 'Administrador'
+            : u.perfil === 'GERENTE'
+            ? 'Gerente'
+            : u.perfil === 'ENTREGADOR'
+            ? 'Entregador de Rota'
+            : 'Atendente PDV');
         const novoColab: Colaborador = {
           id: `colab_${u.id}`,
           empresaId: targetEmpId,
@@ -8756,15 +9153,9 @@ out tags;`;
           cidade: '',
           dataNascimento: '',
           dataAdmissao: (u.criadoEm || new Date().toISOString()).split('T')[0],
-          cargo:
-            u.cargo ||
-            (u.perfil === 'ADMIN'
-              ? 'Administrador'
-              : u.perfil === 'GERENTE'
-              ? 'Gerente'
-              : u.perfil === 'ENTREGADOR'
-              ? 'Entregador de Rota'
-              : 'Atendente PDV'),
+          cargo: cargoNovoColab,
+          atuaComoEntregador:
+            u.perfil === 'ENTREGADOR' || colaboradorAtuaComoEntregador({ cargo: cargoNovoColab }),
           usuarioIdVinculado: u.id,
           status: u.ativo ? 'ATIVO' : 'INATIVO',
           observacoes: 'Sincronizado automaticamente com Usuários & Acessos',
@@ -8778,8 +9169,8 @@ out tags;`;
     if (novosParaPersistir.length > 0) {
       try {
         const supabase = getSupabase();
-        if (supabase) {
-          await supabase.from('colaboradores').upsert(novosParaPersistir.map(mapColaboradorToDb));
+        for (const colabSync of novosParaPersistir) {
+          await persistirColaboradorDb(supabase, colabSync, 'upsert');
         }
       } catch (err: any) {
         console.warn('[Supabase] Erro ao sincronizar colaboradores a partir de usuários:', err?.message || err);
@@ -8787,11 +9178,89 @@ out tags;`;
     }
   }
 
-  app.get('/api/colaboradores', requireModule('frota_jornadas'), requirePermission('acessarCadastros', 'gerenciarUsuarios', 'despacharPedidos'), async (req: any, res) => {
-    await getFreshColaboradores();
+  async function sincronizarEntregadoresParaColaboradores(empId?: string) {
+    const sb = getSupabase();
+    const listaEntregadores = empId
+      ? entregadores.filter((e) => belongsToTenant(e.empresaId, empId))
+      : entregadores;
+
+    for (const ent of listaEntregadores) {
+      const targetEmpId = ent.empresaId || empId || 'emp1';
+      const existente = encontrarColaboradorDoEntregador(ent, colaboradores, usuarios);
+      if (existente) {
+        if (!ent.colaboradorId) {
+          ent.colaboradorId = existente.id;
+          if (sb) {
+            await sb.from('entregadores').update({ colaborador_id: existente.id }).eq('id', ent.id).then(() => {}, () => {});
+          }
+        }
+        if (existente.atuaComoEntregador === undefined) {
+          existente.atuaComoEntregador = true;
+          await persistirColaboradorDb(sb, existente, 'update').catch(() => {});
+        }
+        continue;
+      }
+
+      const idDesejado = ent.colaboradorId && !colaboradores.some((c) => c.id === ent.colaboradorId)
+        ? ent.colaboradorId
+        : `colab_ent_${ent.id}`;
+      const idFinal = colaboradores.some((c) => c.id === idDesejado)
+        ? `colab_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`
+        : idDesejado;
+
+      const novoColab: Colaborador = {
+        id: idFinal,
+        empresaId: targetEmpId,
+        nome: nomeSemComplementoParenteses(ent.nome) || ent.nome || 'Entregador',
+        cpf: ent.cpf || '',
+        rg: ent.rg || '',
+        cnh: ent.cnh || '',
+        categoriaCnh: ent.categoriaCnh || '',
+        validadeCnh: ent.validadeCnh || '',
+        telefone: ent.telefone || '',
+        email: '',
+        endereco: '',
+        bairro: '',
+        cidade: '',
+        dataNascimento: '',
+        dataAdmissao: dataHojeLocalIso(),
+        dataDemissao: '',
+        cargo: 'Entregador de Rota',
+        tipoVinculo: 'CLT',
+        atuaComoEntregador: true,
+        usuarioIdVinculado: ent.usuarioIdVinculado || '',
+        status: 'ATIVO',
+        observacoes: 'Migrado automaticamente da lista de entregadores',
+        criadoEm: new Date().toISOString(),
+      };
+
+      colaboradores.push(novoColab);
+      ent.colaboradorId = novoColab.id;
+
+      try {
+        await persistirColaboradorDb(sb, novoColab, 'upsert');
+      } catch (err: any) {
+        console.warn('[Supabase] Erro ao migrar entregador para colaborador:', err?.message || err);
+      }
+      if (sb) {
+        await sb.from('entregadores').update({ colaborador_id: novoColab.id }).eq('id', ent.id).then(() => {}, () => {});
+      }
+    }
+  }
+
+  app.get('/api/colaboradores', requireAnyModule('frota_jornadas', 'delivery_rotas'), requirePermission('acessarCadastros', 'gerenciarUsuarios', 'despacharPedidos'), async (req: any, res) => {
+    await Promise.all([getFreshColaboradores(), getFreshEntregadores()]);
     const empId = getTargetEmpresaId(req);
     await sincronizarUsuariosParaColaboradores(empId);
-    const lista = empId ? colaboradores.filter((c) => (c.empresaId || 'emp1') === empId) : colaboradores;
+    await sincronizarEntregadoresParaColaboradores(empId);
+    const lista = (empId ? colaboradores.filter((c) => (c.empresaId || 'emp1') === empId) : colaboradores).map((c) => {
+      if (c.atuaComoEntregador !== undefined) return c;
+      const temEnt = entregadores.some((e) => e.colaboradorId === c.id);
+      return {
+        ...c,
+        atuaComoEntregador: temEnt ? true : colaboradorAtuaComoEntregador(c),
+      };
+    });
     const podeVerPii =
       req.isSuperAdmin ||
       req.user?.perfil === 'ADMIN' ||
@@ -8805,12 +9274,131 @@ out tags;`;
     );
   });
 
-  app.post('/api/colaboradores', requireModule('frota_jornadas'), requirePermission('acessarCadastros'), async (req, res) => {
+  async function sincronizarAcessoUsuarioDoColaborador(
+    colab: Colaborador,
+    empId: string,
+    acessoUsuario: any
+  ): Promise<{ ok: boolean; error?: string }> {
+    if (!acessoUsuario || typeof acessoUsuario !== 'object') return { ok: true };
+    const sb = getSupabase();
+
+    if (acessoUsuario.habilitado === false) {
+      colab.usuarioIdVinculado = '';
+      return { ok: true };
+    }
+
+    const userIdAlvo = String(acessoUsuario.usuarioId || colab.usuarioIdVinculado || '').trim();
+    const loginLimpo = String(acessoUsuario.login || acessoUsuario.email || '').trim().toLowerCase();
+    const emailLimpo = String(acessoUsuario.email || (loginLimpo.includes('@') ? loginLimpo : colab.email || '')).trim().toLowerCase();
+    const senhaLimpa = String(acessoUsuario.senha || '').trim();
+    const pinLimpo = String(acessoUsuario.pinAcesso || '').replace(/\D/g, '').slice(0, 6);
+
+    const existente = userIdAlvo ? usuarios.find((u) => u.id === userIdAlvo) : undefined;
+    if (existente) {
+      if (loginLimpo && loginLimpo !== existente.login) {
+        const dup = usuarios.find((u) => u.id !== existente.id && u.login.toLowerCase() === loginLimpo);
+        if (dup) {
+          return { ok: false, error: `O login "${loginLimpo}" já está em uso por outro usuário.` };
+        }
+        existente.login = loginLimpo;
+      }
+      existente.nome = colab.nome;
+      existente.telefone = colab.telefone || existente.telefone;
+      existente.cargo = colab.cargo;
+      if (emailLimpo) existente.email = emailLimpo;
+      if (senhaLimpa) {
+        if (senhaLimpa.length < 6) {
+          return { ok: false, error: 'A senha deve ter no mínimo 6 caracteres.' };
+        }
+        existente.senha = hashSenha(senhaLimpa);
+      }
+      if (acessoUsuario.pinAcesso !== undefined) {
+        existente.pinAcesso = pinLimpo || undefined;
+      }
+      if (acessoUsuario.perfil) existente.perfil = acessoUsuario.perfil;
+      if (acessoUsuario.permissoes) existente.permissoes = acessoUsuario.permissoes;
+      if (acessoUsuario.ativo !== undefined) {
+        existente.ativo = Boolean(acessoUsuario.ativo);
+      }
+      colab.usuarioIdVinculado = existente.id;
+
+      if (sb) {
+        const upd: any = {
+          nome: existente.nome,
+          login: existente.login,
+          email: existente.email || null,
+          telefone: existente.telefone || null,
+          cargo: existente.cargo || null,
+          perfil: existente.perfil,
+          permissoes: existente.permissoes || {},
+          ativo: existente.ativo,
+          pin_acesso: existente.pinAcesso || null,
+        };
+        if (senhaLimpa) upd.senha = existente.senha;
+        await sb.from('usuarios').update(upd).eq('id', existente.id).then(() => {}, () => {});
+      }
+      return { ok: true };
+    }
+
+    if (!loginLimpo) {
+      return { ok: false, error: 'Informe o login/e-mail para criar o acesso ao sistema.' };
+    }
+    if (senhaLimpa.length < 6) {
+      return { ok: false, error: 'Informe uma senha com no mínimo 6 caracteres para o novo usuário.' };
+    }
+    const dupLogin = usuarios.find((u) => u.login.toLowerCase() === loginLimpo);
+    if (dupLogin) {
+      return { ok: false, error: `O login "${loginLimpo}" já está em uso por outro usuário.` };
+    }
+
+    const novoUser: Usuario = {
+      id: `usr_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+      empresaId: empId,
+      nome: colab.nome,
+      login: loginLimpo,
+      email: emailLimpo || undefined,
+      senha: hashSenha(senhaLimpa),
+      telefone: colab.telefone || undefined,
+      perfil: acessoUsuario.perfil || (colab.atuaComoEntregador ? 'ENTREGADOR' : 'ATENDENTE_PDV'),
+      cargo: colab.cargo,
+      ativo: acessoUsuario.ativo !== undefined ? Boolean(acessoUsuario.ativo) : colab.status === 'ATIVO',
+      pinAcesso: pinLimpo || undefined,
+      permissoes: acessoUsuario.permissoes || {},
+      criadoEm: new Date().toISOString(),
+    };
+    usuarios.push(novoUser);
+    colab.usuarioIdVinculado = novoUser.id;
+
+    if (sb) {
+      await sb.from('usuarios').insert([{
+        id: novoUser.id,
+        empresa_id: novoUser.empresaId,
+        nome: novoUser.nome,
+        login: novoUser.login,
+        email: novoUser.email || null,
+        senha: novoUser.senha,
+        telefone: novoUser.telefone || null,
+        perfil: novoUser.perfil,
+        cargo: novoUser.cargo || null,
+        ativo: novoUser.ativo,
+        pin_acesso: novoUser.pinAcesso || null,
+        permissoes: novoUser.permissoes || {},
+        criado_em: novoUser.criadoEm,
+      }]).then(() => {}, () => {});
+    }
+    return { ok: true };
+  }
+
+  app.post('/api/colaboradores', requireAnyModule('frota_jornadas', 'delivery_rotas'), requirePermission('acessarCadastros'), async (req, res) => {
     const dados = req.body;
     if (!dados.nome) {
       return res.status(400).json({ error: 'Nome do colaborador é obrigatório' });
     }
     const empId = getTargetEmpresaId(req) || dados.empresaId || 'emp1';
+    await Promise.all([getFreshColaboradores(), getFreshEntregadores(), getFreshUsuarios(), getFreshTurnos(), getFreshPedidos(), getFreshRoles()]);
+
+    const cargoFinal = String(dados.cargo || 'Entregador de Rota').trim();
+    const atuaEntregadorFinal = roleRealizaEntregas(empId, cargoFinal);
 
     const novoColab: Colaborador = {
       id: dados.id || `colab_${Date.now()}`,
@@ -8827,9 +9415,11 @@ out tags;`;
       bairro: dados.bairro || '',
       cidade: dados.cidade || '',
       dataNascimento: dados.dataNascimento || '',
-      dataAdmissao: dados.dataAdmissao || new Date().toISOString().split('T')[0],
+      dataAdmissao: dados.dataAdmissao || dataHojeLocalIso(),
       dataDemissao: dados.dataDemissao || '',
-      cargo: dados.cargo || 'Entregador de Rota',
+      cargo: cargoFinal,
+      tipoVinculo: String(dados.tipoVinculo || '').toUpperCase() === 'FREELANCER' ? 'FREELANCER' : 'CLT',
+      atuaComoEntregador: atuaEntregadorFinal,
       usuarioIdVinculado: dados.usuarioIdVinculado || '',
       status: dados.status || 'ATIVO',
       observacoes: dados.observacoes || '',
@@ -8838,55 +9428,26 @@ out tags;`;
 
     colaboradores.push(novoColab);
 
+    const acessoRes = await sincronizarAcessoUsuarioDoColaborador(novoColab, empId, dados.acessoUsuario);
+    if (!acessoRes.ok) {
+      colaboradores.pop();
+      return res.status(400).json({ error: acessoRes.error });
+    }
+
     try {
-      const supabase = getSupabase();
-      if (supabase) {
-        await supabase.from('colaboradores').upsert(mapColaboradorToDb(novoColab));
-      }
+      await persistirColaboradorDb(getSupabase(), novoColab, 'upsert');
     } catch (err: any) {
       console.warn('[Supabase] Erro ao salvar colaborador:', err.message);
     }
 
-    // Se o colaborador for Entregador/Motorista e não existir na lista de entregadores da empresa, sincroniza
-    const ehEntregador = novoColab.cargo.toLowerCase().includes('entregador') || novoColab.cargo.toLowerCase().includes('motorista');
-    if (ehEntregador) {
-      let ent = entregadores.find(
-        (e) =>
-          belongsToTenant(e.empresaId, empId) &&
-          (e.colaboradorId === novoColab.id || e.nome.toLowerCase() === novoColab.nome.toLowerCase())
-      );
-      if (!ent) {
-        ent = {
-          id: `e_${Date.now()}`,
-          empresaId: empId,
-          nome: novoColab.nome,
-          telefone: novoColab.telefone || '(11) 90000-0000',
-          veiculo: 'Moto/Veículo a Selecionar',
-          placa: 'A SELECIONAR',
-          status: 'DISPONIVEL',
-          pedidosAtivosCount: 0,
-          bateriaNivel: 100,
-          ultimaSincronizacao: new Date().toISOString(),
-          totalEntregasHoje: 0,
-          cpf: novoColab.cpf,
-          rg: novoColab.rg,
-          cnh: novoColab.cnh,
-          categoriaCnh: novoColab.categoriaCnh,
-          validadeCnh: novoColab.validadeCnh,
-          colaboradorId: novoColab.id,
-          usuarioIdVinculado: novoColab.usuarioIdVinculado,
-        };
-        entregadores.push(ent);
-        try {
-          const supabase = getSupabase();
-          if (supabase) {
-            await supabase.from('entregadores').upsert(mapEntregadorToDb(ent));
-          }
-        } catch (err: any) {
-          console.warn('[Supabase] Erro ao sincronizar entregador do colaborador:', err.message);
-        }
-      }
-    }
+    await sincronizarColaboradorComEntregador(novoColab, empId, {
+      entregadorIdParaVincular: dados.entregadorIdParaVincular,
+      veiculo: dados.veiculo,
+      placa: dados.placa,
+      capacidadeP13: Number(dados.capacidadeP13) || undefined,
+      capacidadeP20l: Number(dados.capacidadeP20l) || undefined,
+      capacidadeP45: Number(dados.capacidadeP45) || undefined,
+    });
 
     if (novoColab.cargo && novoColab.cargo.trim()) {
       await Promise.all([getFreshRoles(), getFreshUserRoleAssignments()]);
@@ -8896,9 +9457,10 @@ out tags;`;
     res.status(201).json(novoColab);
   });
 
-  app.put('/api/colaboradores/:id', requireModule('frota_jornadas'), requirePermission('acessarCadastros'), async (req, res) => {
+  app.put('/api/colaboradores/:id', requireAnyModule('frota_jornadas', 'delivery_rotas'), requirePermission('acessarCadastros'), async (req, res) => {
     const { id } = req.params;
     const empId = getTargetEmpresaId(req);
+    await Promise.all([getFreshColaboradores(), getFreshEntregadores(), getFreshUsuarios(), getFreshTurnos(), getFreshPedidos(), getFreshRoles()]);
     const colab = colaboradores.find((c) => c.id === id);
     if (!colab) return res.status(404).json({ error: 'Colaborador não encontrado' });
     if (empId && colab.empresaId && colab.empresaId !== empId) {
@@ -8906,7 +9468,9 @@ out tags;`;
     }
 
     const dados = req.body;
-    if (dados.nome !== undefined) colab.nome = dados.nome;
+    const backup = { ...colab };
+
+    if (dados.nome !== undefined) colab.nome = String(dados.nome).trim();
     if (dados.cpf !== undefined) colab.cpf = dados.cpf;
     if (dados.rg !== undefined) colab.rg = dados.rg;
     if (dados.cnh !== undefined) colab.cnh = dados.cnh;
@@ -8920,16 +9484,30 @@ out tags;`;
     if (dados.dataNascimento !== undefined) colab.dataNascimento = dados.dataNascimento;
     if (dados.dataAdmissao !== undefined) colab.dataAdmissao = dados.dataAdmissao;
     if (dados.dataDemissao !== undefined) colab.dataDemissao = dados.dataDemissao;
-    if (dados.cargo !== undefined) colab.cargo = dados.cargo;
+    if (dados.cargo !== undefined) colab.cargo = String(dados.cargo).trim();
+    if (dados.tipoVinculo !== undefined) {
+      colab.tipoVinculo = String(dados.tipoVinculo).toUpperCase() === 'FREELANCER' ? 'FREELANCER' : 'CLT';
+    }
+    colab.atuaComoEntregador = roleRealizaEntregas(colab.empresaId || empId || 'emp1', colab.cargo);
     if (dados.usuarioIdVinculado !== undefined) colab.usuarioIdVinculado = dados.usuarioIdVinculado;
     if (dados.status !== undefined) colab.status = dados.status;
     if (dados.observacoes !== undefined) colab.observacoes = dados.observacoes;
 
+    const tenantId = colab.empresaId || empId || 'emp1';
+    const acessoRes = await sincronizarAcessoUsuarioDoColaborador(colab, tenantId, dados.acessoUsuario);
+    if (!acessoRes.ok) {
+      Object.assign(colab, backup);
+      return res.status(400).json({ error: acessoRes.error });
+    }
+
+    const syncRes = await sincronizarColaboradorComEntregador(colab, tenantId);
+    if (!syncRes.ok) {
+      Object.assign(colab, backup);
+      return res.status(400).json({ error: syncRes.error });
+    }
+
     try {
-      const supabase = getSupabase();
-      if (supabase) {
-        await supabase.from('colaboradores').update(mapColaboradorToDb(colab)).eq('id', id);
-      }
+      await persistirColaboradorDb(getSupabase(), colab, 'update');
     } catch (err: any) {
       console.warn('[Supabase] Erro ao atualizar colaborador:', err.message);
     }
@@ -8939,53 +9517,60 @@ out tags;`;
       await sincronizarFuncaoColaboradorNoUsuario(colab);
     }
 
-    // Atualiza também no perfil do entregador vinculado (mesmo tenant) se existir
-    const ent = entregadores.find(
-      (e) => belongsToTenant(e.empresaId, colab.empresaId || empId) && e.colaboradorId === colab.id
-    );
-    if (ent) {
-      ent.nome = colab.nome;
-      ent.telefone = colab.telefone || ent.telefone;
-      ent.cpf = colab.cpf;
-      ent.cnh = colab.cnh;
-      ent.categoriaCnh = colab.categoriaCnh;
-      ent.validadeCnh = colab.validadeCnh;
-      ent.usuarioIdVinculado = colab.usuarioIdVinculado;
-      try {
-        const supabase = getSupabase();
-        if (supabase) {
-          await supabase.from('entregadores').update(mapEntregadorToDb(ent)).eq('id', ent.id);
-        }
-      } catch (err: any) {}
-    }
-
     res.json(colab);
   });
 
-  app.delete('/api/colaboradores/:id', requireModule('frota_jornadas'), requirePermission('acessarCadastros'), async (req: any, res) => {
+  app.delete('/api/colaboradores/:id', requireAnyModule('frota_jornadas', 'delivery_rotas'), requirePermission('acessarCadastros'), async (req: any, res) => {
     const { id } = req.params;
     const empId = getTargetEmpresaId(req);
     const excluirUsuario =
       String(req.query?.excluirUsuario || '').toLowerCase() === 'true' ||
       Boolean(req.body?.excluirUsuario);
 
-    await getFreshColaboradores();
+    await Promise.all([getFreshColaboradores(), getFreshEntregadores(), getFreshTurnos(), getFreshPedidos(), getFreshUsuarios()]);
     const index = colaboradores.findIndex((c) => c.id === id);
     if (index === -1) return res.status(404).json({ error: 'Colaborador não encontrado' });
     if (empId && colaboradores[index].empresaId && colaboradores[index].empresaId !== empId) {
       return res.status(403).json({ error: 'Acesso negado: colaborador de outra empresa.' });
     }
 
-    const [removido] = colaboradores.splice(index, 1);
+    const alvo = colaboradores[index];
+    const tenantId = empId || alvo.empresaId || 'emp1';
+    const sb = getSupabase();
 
-    // Desvincula entregador associado, se houver
-    for (const ent of entregadores) {
-      if (ent.colaboradorId === id) {
-        ent.colaboradorId = undefined;
+    // Verifica entregador(es) associado(s) ao colaborador para nunca deixar entregador órfão "Sem RH"
+    const entsVinculados = entregadores.filter(
+      (e) =>
+        belongsToTenant(e.empresaId, tenantId) &&
+        (e.colaboradorId === id ||
+          (!e.colaboradorId && encontrarColaboradorDoEntregador(e, [alvo], usuarios)?.id === id))
+    );
+
+    for (const ent of entsVinculados) {
+      const bloqueioAtivo = entregadorEmOperacaoAtiva(ent.id, tenantId);
+      if (bloqueioAtivo) {
+        return res.status(400).json({
+          error: `Não é possível excluir o colaborador "${alvo.nome}" pois o entregador vinculado ${bloqueioAtivo}. Encerre o turno/rota antes.`,
+        });
+      }
+      if (await entregadorTemHistoricoOperacional(ent.id, tenantId, sb)) {
+        return res.status(400).json({
+          error: `Não é possível excluir o colaborador "${alvo.nome}" pois ele possui histórico operacional de entregas, turnos ou acertos de caixa. Altere o status no RH para INATIVO ou preencha a data de demissão.`,
+        });
       }
     }
 
-    const sb = getSupabase();
+    const [removido] = colaboradores.splice(index, 1);
+
+    // Sem histórico operacional: remove entregador(es) vinculado(s) em cascata para não deixar órfão "Sem RH"
+    for (const ent of entsVinculados) {
+      const idxEnt = entregadores.findIndex((e) => e.id === ent.id);
+      if (idxEnt !== -1) entregadores.splice(idxEnt, 1);
+      if (sb) {
+        await sb.from('entregadores').delete().eq('id', ent.id).then(() => {}, () => {});
+      }
+    }
+
     try {
       if (sb) {
         const { error: delErr } = await sb.from('colaboradores').delete().eq('id', id);
@@ -9053,140 +9638,18 @@ out tags;`;
     vec?: Veiculo,
     empId?: string
   ): { valido: boolean; motivo?: string } {
-    // 1. Localiza colaborador associado no cadastro de RH (id, usuário, CPF, telefone ou nome operacional)
-    const colab = encontrarColaboradorDoEntregador(
+    const listaColabs = empId
+      ? colaboradores.filter((c) => (c.empresaId || 'emp1') === empId)
+      : colaboradores;
+    const res = avaliarAptidaoRhEntregador({
       ent,
-      empId ? colaboradores.filter((c) => (c.empresaId || 'emp1') === empId) : colaboradores,
-      usuarios
-    );
-
-    if (!colab) {
-      return {
-        valido: false,
-        motivo: `O entregador "${ent.nome}" não possui cadastro de colaborador ativo associado no módulo de RH. Cadastre o colaborador antes de iniciar turno.`,
-      };
-    }
-
-    // 2. O colaborador TEM que ser ATIVO
-    if (colab.status !== 'ATIVO') {
-      return {
-        valido: false,
-        motivo: `O colaborador "${colab.nome}" não está ativo (Status: "${colab.status}"). Somente colaboradores com status ATIVO podem abrir ou operar turno de entregas.`,
-      };
-    }
-
-    // 3. Checar data de demissão
-    if (colab.dataDemissao) {
-      const hoje = new Date().toISOString().slice(0, 10);
-      if (colab.dataDemissao <= hoje) {
-        return {
-          valido: false,
-          motivo: `O colaborador "${colab.nome}" possui data de demissão/desligamento registrada (${colab.dataDemissao}). Não é permitido operar turno.`,
-        };
-      }
-    }
-
-    // 4. Habilitado de acordo com o Cargo
-    const cargoNome = (colab.cargo || '').trim().toLowerCase();
-    const cargosEntrega = ['entregador', 'motorista', 'motoboy', 'freteiro', 'condutor', 'piloto', 'transporte'];
-    const ehCargoEntrega = cargosEntrega.some((ce) => cargoNome.includes(ce));
-
-    // Se houver registro do cargo na tabela de cargos, valida se o cargo está ativo
-    const roleColab = roles.find(
-      (r) =>
-        (r.name.trim().toLowerCase() === cargoNome || r.id === (colab as any).roleId) &&
-        (!empId || r.empresaId === empId)
-    );
-    if (roleColab && roleColab.isActive === false) {
-      return {
-        valido: false,
-        motivo: `O cargo "${roleColab.name}" associado ao colaborador está inativo no sistema.`,
-      };
-    }
-
-    if (!ehCargoEntrega && cargoNome) {
-      // Se não for nominalmente cargo de transporte, verifica permissões de entregas
-      const temPermissaoEntrega = roleColab?.permissions?.despacharPedidos || roleColab?.permissions?.realizarAcertoCaixa;
-      if (!temPermissaoEntrega) {
-        return {
-          valido: false,
-          motivo: `O cargo do colaborador "${colab.nome}" (${colab.cargo}) não está habilitado para operações de entregas e transporte.`,
-        };
-      }
-    }
-
-    // 5. CNH e Habilitação de acordo com o Veículo
-    if (vec) {
-      const tipoVec = (vec.tipo || '').toUpperCase();
-      const modeloVec = (vec.modelo || '').toLowerCase();
-      const isBicicleta = tipoVec === 'BICICLETA' || modeloVec.includes('bike') || modeloVec.includes('bicicleta');
-
-      // Veículos motorizados exigem CNH válida
-      if (!isBicicleta) {
-        const cnhNum = (colab.cnh || ent.cnh || '').trim();
-        if (!cnhNum) {
-          return {
-            valido: false,
-            motivo: `O colaborador "${colab.nome}" não possui número de CNH cadastrado. É obrigatório apresentar CNH válida para conduzir o veículo ${vec.modelo} (${vec.placa}).`,
-          };
-        }
-
-        const validadeCnh = (colab.validadeCnh || ent.validadeCnh || '').trim();
-        if (!validadeCnh) {
-          return {
-            valido: false,
-            motivo: `O colaborador "${colab.nome}" não possui data de validade da CNH informada no cadastro de RH.`,
-          };
-        }
-
-        const hojeStr = new Date().toISOString().slice(0, 10);
-        if (validadeCnh < hojeStr) {
-          const [ano, mes, dia] = validadeCnh.split('-');
-          const validadeFmt = dia && mes && ano ? `${dia}/${mes}/${ano}` : validadeCnh;
-          return {
-            valido: false,
-            motivo: `A CNH do colaborador "${colab.nome}" está vencida desde ${validadeFmt}. Não é permitido operar turno com habilitação vencida.`,
-          };
-        }
-
-        // Categoria da CNH
-        const cat = (colab.categoriaCnh || ent.categoriaCnh || '').toUpperCase().trim();
-        const isMoto =
-          tipoVec === 'MOTO' ||
-          modeloVec.includes('moto') ||
-          modeloVec.includes('fan') ||
-          modeloVec.includes('titan') ||
-          modeloVec.includes('cg') ||
-          modeloVec.includes('fazer') ||
-          modeloVec.includes('bros') ||
-          modeloVec.includes('factor') ||
-          modeloVec.includes('pcx') ||
-          modeloVec.includes('nmax') ||
-          modeloVec.includes('pop') ||
-          modeloVec.includes('biz');
-
-        if (isMoto) {
-          if (!cat.includes('A')) {
-            return {
-              valido: false,
-              motivo: `A CNH do colaborador "${colab.nome}" (Categoria "${cat || 'Não informada'}") não possui habilitação Categoria A exigida para pilotar motocicleta.`,
-            };
-          }
-        } else {
-          // Veículo de 4 rodas (carro, utilitário, caminhão)
-          const categoriasQuatroRodas = ['B', 'C', 'D', 'E'];
-          const temCategoriaQuatroRodas = categoriasQuatroRodas.some((c) => cat.includes(c));
-          if (!temCategoriaQuatroRodas) {
-            return {
-              valido: false,
-              motivo: `A CNH do colaborador "${colab.nome}" (Categoria "${cat || 'Não informada'}") não possui habilitação para veículos de 4 rodas (exige Categoria B ou superior).`,
-            };
-          }
-        }
-      }
-    }
-
-    return { valido: true };
+      colaboradores: listaColabs,
+      usuarios,
+      roles,
+      veiculo: vec,
+      exigirCnh: Boolean(vec),
+    });
+    return { valido: res.apto, motivo: res.motivo };
   }
 
   /** Timestamp preferencial para vincular pedido ao turno (entrega/despacho > criação). */
@@ -10059,7 +10522,25 @@ out tags;`;
       user.pinAcesso = normalizarPinAcesso(novoPin);
     }
 
-    if (dados.entregadorIdVinculado !== undefined) user.entregadorIdVinculado = dados.entregadorIdVinculado;
+    if (dados.entregadorIdVinculado !== undefined) {
+      user.entregadorIdVinculado = dados.entregadorIdVinculado;
+      if (dados.entregadorIdVinculado) {
+        const entVinculado = entregadores.find(
+          (e) => e.id === dados.entregadorIdVinculado && belongsToTenant(e.empresaId, user.empresaId || empId)
+        );
+        if (entVinculado) {
+          entVinculado.usuarioIdVinculado = user.id;
+          const colabDoUser = colaboradores.find((c) => c.usuarioIdVinculado === user.id);
+          if (colabDoUser && !entVinculado.colaboradorId) {
+            entVinculado.colaboradorId = colabDoUser.id;
+          }
+          const sbSync = getSupabase();
+          if (sbSync) {
+            await sbSync.from('entregadores').update(mapEntregadorToDb(entVinculado)).eq('id', entVinculado.id).then(() => {}, () => {});
+          }
+        }
+      }
+    }
     if (dados.permissoes !== undefined) {
       user.permissoes = { ...user.permissoes, ...dados.permissoes };
     }
@@ -10544,7 +11025,7 @@ out tags;`;
 
   app.post('/api/roles', requirePermission('gerenciarUsuarios'), async (req: any, res) => {
     const empId = getTargetEmpresaId(req) || 'emp1';
-    const { name, department, quantidadeVagas = 1, permissions, isActive = true } = req.body || {};
+    const { name, department, quantidadeVagas = 1, permissions, realizaEntregas, atuaNaProducao, isActive = true } = req.body || {};
     const nomeLimpo = String(name || '').trim();
     if (!nomeLimpo) {
       return res.status(400).json({ error: 'Informe o nome do cargo.' });
@@ -10565,6 +11046,8 @@ out tags;`;
       department: String(department || 'Geral').trim(),
       quantidadeVagas: vagasNum,
       permissions: permissions || {},
+      realizaEntregas: typeof realizaEntregas === 'boolean' ? realizaEntregas : ehCargoDeEntrega(nomeLimpo),
+      atuaNaProducao: Boolean(atuaNaProducao),
       isActive: Boolean(isActive),
       createdAt: new Date().toISOString(),
     };
@@ -10573,16 +11056,24 @@ out tags;`;
     try {
       const supabase = getSupabase();
       if (supabase) {
-        await supabase.from('roles').insert([{
+        const insertPayload: any = {
           id: novoRole.id,
           empresa_id: novoRole.empresaId,
           name: novoRole.name,
           department: novoRole.department,
           quantidade_vagas: novoRole.quantidadeVagas,
           permissions: novoRole.permissions,
+          realiza_entregas: novoRole.realizaEntregas,
+          atua_na_producao: novoRole.atuaNaProducao,
           is_active: novoRole.isActive,
           created_at: novoRole.createdAt,
-        }]);
+        };
+        const ins = await supabase.from('roles').insert([insertPayload]);
+        if (ins?.error && /realiza_entregas|atua_na_producao/.test(String(ins.error.message || ''))) {
+          delete insertPayload.realiza_entregas;
+          delete insertPayload.atua_na_producao;
+          await supabase.from('roles').insert([insertPayload]);
+        }
       }
     } catch (err: any) {
       console.warn('[Supabase Role Insert] Erro:', err?.message || err);
@@ -10604,7 +11095,8 @@ out tags;`;
     if (!role) return res.status(404).json({ error: 'Cargo não encontrado.' });
 
     const oldName = role.name;
-    const { name, department, quantidadeVagas, permissions, isActive } = req.body || {};
+    const oldRealizaEntregas = Boolean(role.realizaEntregas);
+    const { name, department, quantidadeVagas, permissions, realizaEntregas, atuaNaProducao, isActive } = req.body || {};
     let nomeAlterado = false;
     if (name !== undefined) {
       const nomeLimpo = String(name).trim();
@@ -10628,20 +11120,54 @@ out tags;`;
       }
       role.quantidadeVagas = vagasNum;
     }
+    const realizaEntregasAlterado =
+      realizaEntregas !== undefined && Boolean(realizaEntregas) !== oldRealizaEntregas;
+    if (realizaEntregasAlterado && !Boolean(realizaEntregas)) {
+      await Promise.all([getFreshColaboradores(), getFreshEntregadores(), getFreshTurnos(), getFreshPedidos()]);
+      const colabsDoCargo = colaboradores.filter(
+        (c) =>
+          (c.empresaId || 'emp1') === role.empresaId &&
+          (c.cargo || '').trim().toLowerCase() === oldName.toLowerCase()
+      );
+      for (const c of colabsDoCargo) {
+        const entVinculado = entregadores.find(
+          (e) => belongsToTenant(e.empresaId, role.empresaId) && e.colaboradorId === c.id
+        );
+        if (entVinculado) {
+          const bloqueio = entregadorEmOperacaoAtiva(entVinculado.id, role.empresaId);
+          if (bloqueio) {
+            return res.status(400).json({
+              error: `Não é possível desativar entregas nesta função porque "${c.nome}" ${bloqueio}.`,
+            });
+          }
+        }
+      }
+    }
+
     if (department !== undefined) role.department = String(department).trim();
     if (permissions !== undefined) role.permissions = permissions;
+    if (realizaEntregas !== undefined) role.realizaEntregas = Boolean(realizaEntregas);
+    if (atuaNaProducao !== undefined) role.atuaNaProducao = Boolean(atuaNaProducao);
     if (isActive !== undefined) role.isActive = Boolean(isActive);
 
     try {
       const supabase = getSupabase();
       if (supabase) {
-        await supabase.from('roles').update({
+        const updatePayload: any = {
           name: role.name,
           department: role.department,
           quantidade_vagas: role.quantidadeVagas,
           permissions: role.permissions,
+          realiza_entregas: role.realizaEntregas,
+          atua_na_producao: role.atuaNaProducao,
           is_active: role.isActive,
-        }).eq('id', role.id);
+        };
+        const upd = await supabase.from('roles').update(updatePayload).eq('id', role.id);
+        if (upd?.error && /realiza_entregas|atua_na_producao/.test(String(upd.error.message || ''))) {
+          delete updatePayload.realiza_entregas;
+          delete updatePayload.atua_na_producao;
+          await supabase.from('roles').update(updatePayload).eq('id', role.id);
+        }
       }
 
       // Propaga o novo nome do cargo para usuários, colaboradores e OPs vinculadas
@@ -10676,6 +11202,20 @@ out tags;`;
           if (op.empresaId === role.empresaId && op.roleId === role.id) {
             op.roleName = role.name;
           }
+        }
+      }
+
+      if (realizaEntregasAlterado) {
+        await Promise.all([getFreshColaboradores(), getFreshEntregadores()]);
+        const colabsDoCargo = colaboradores.filter(
+          (c) =>
+            (c.empresaId || 'emp1') === role.empresaId &&
+            (c.cargo || '').trim().toLowerCase() === role.name.toLowerCase()
+        );
+        for (const c of colabsDoCargo) {
+          c.atuaComoEntregador = Boolean(role.realizaEntregas);
+          await persistirColaboradorDb(supabase, c, 'update').catch(() => {});
+          await sincronizarColaboradorComEntregador(c, role.empresaId);
         }
       }
     } catch (err: any) {
@@ -12671,8 +13211,23 @@ out tags;`;
     const empDespacho = empresas.find((e) => e.id === tenantId);
     const temFrotaDespacho = empresaPossuiModulo(empDespacho, 'frota_jornadas');
 
-    // Regra: Quando o módulo frota_jornadas está ativo, o entregador precisa estar com turno aberto!
-    await getFreshTurnos();
+    // Regra: Quando o módulo frota_jornadas está ativo, o entregador precisa estar com turno aberto e vínculo RH ativo!
+    await Promise.all([getFreshTurnos(), getFreshColaboradores(), getFreshUsuarios(), getFreshRoles()]);
+    if (temFrotaDespacho) {
+      await vincularEntregadoresAoRh(tenantId);
+      const aptidaoRh = avaliarAptidaoRhEntregador({
+        ent: entregador,
+        colaboradores: colaboradores.filter((c) => belongsToTenant(c.empresaId, tenantId)),
+        usuarios,
+        roles,
+        exigirCnh: false,
+      });
+      if (!aptidaoRh.apto) {
+        return res.status(400).json({
+          error: aptidaoRh.motivo || `O entregador "${entregador.nome}" não está apto no RH para receber despachos.`,
+        });
+      }
+    }
     const turnoAtivo = turnos.find(
       (t) =>
         t.entregadorId === entregador.id &&

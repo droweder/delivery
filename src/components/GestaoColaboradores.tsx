@@ -1,5 +1,6 @@
 import React, { useState, useRef, useEffect } from 'react';
-import { Colaborador, Role, Usuario } from '../types';
+import { Colaborador, Entregador, PerfilUsuario, PermissoesUsuario, Role, Usuario } from '../types';
+import { colaboradorAtuaComoEntregador, dataHojeLocalIso, ehCargoDeEntrega } from '../lib/vinculoRh';
 import { ExcelFilterBadgeBar, ExcelTh } from './ExcelColumnFilter';
 import { DataTableFooter, RowActionMenu, TABLE_TD_CLASS, TABLE_TH_CLASS, TABLE_THEAD_CLASS, TABLE_TR_CLASS, TableEmptyRow } from './DataTable';
 import { useExcelGrid } from '../lib/excelGrid';
@@ -25,6 +26,10 @@ import {
   Upload,
   Loader2,
   AlertCircle,
+  KeyRound,
+  Shield,
+  Eye,
+  EyeOff,
 } from 'lucide-react';
 import { TopBarActions } from './TopBarPortal';
 import { useFeedback } from './FeedbackSystem';
@@ -32,10 +37,30 @@ import { useFeedback } from './FeedbackSystem';
 interface Props {
   colaboradores: Colaborador[];
   usuarios: Usuario[];
+  entregadores?: Entregador[];
   buscaExterno?: string;
-  onSaveColaborador: (colab: Partial<Colaborador>) => Promise<void>;
+  onSaveColaborador: (colab: Partial<Colaborador> & { acessoUsuario?: any }) => Promise<Colaborador | void>;
   onDeleteColaborador: (id: string, excluirUsuario?: boolean) => Promise<void>;
 }
+
+const PERMISSOES_ACESSO_LISTA: Array<{ key: keyof PermissoesUsuario; label: string }> = [
+  { key: 'emitirPedidos', label: 'Emitir Pedidos / OPs' },
+  { key: 'editarPedidos', label: 'Editar Pedidos' },
+  { key: 'cancelarPedidos', label: 'Cancelar Pedidos' },
+  { key: 'despacharPedidos', label: 'Despachar Entregas' },
+  { key: 'gerenciarJornadas', label: 'Jornadas de Frota' },
+  { key: 'operarCaixaBalcao', label: 'Caixa de Balcão' },
+  { key: 'realizarAcertoCaixa', label: 'Acerto de Entregadores' },
+  { key: 'gerenciarContasPagar', label: 'Contas a Pagar' },
+  { key: 'gerenciarContasReceber', label: 'Contas a Receber / Fiado' },
+  { key: 'ajustarEstoque', label: 'Ajustar Estoque' },
+  { key: 'verDashboardGerencial', label: 'Dashboard Gerencial' },
+  { key: 'verDreFinanceiro', label: 'DRE & Fechamento' },
+  { key: 'acessarCadastros', label: 'Acessar Cadastros' },
+  { key: 'gerenciarUsuarios', label: 'Gerenciar Equipe & Cargos' },
+  { key: 'configurarRegrasNegocio', label: 'Regras de Negócio' },
+  { key: 'importarErp', label: 'Importar ERP' },
+];
 
 function formatarDataPtBr(val?: string): string {
   if (!val) return '—';
@@ -56,6 +81,7 @@ function formatarDataPtBr(val?: string): string {
 export const GestaoColaboradores: React.FC<Props> = ({
   colaboradores,
   usuarios,
+  entregadores = [],
   buscaExterno,
   onSaveColaborador,
   onDeleteColaborador,
@@ -64,7 +90,10 @@ export const GestaoColaboradores: React.FC<Props> = ({
   const [busca, setBusca] = useState('');
   const [filtroStatus, setFiltroStatus] = useState<string>('TODOS');
   const [filtroCargo, setFiltroCargo] = useState<string>('TODOS');
+  const [filtroVinculo, setFiltroVinculo] = useState<string>('TODOS');
+  const [filtroAcesso, setFiltroAcesso] = useState<string>('TODOS');
   const [isModalOpen, setIsModalOpen] = useState(false);
+  const [abaModal, setAbaModal] = useState<'DADOS' | 'ACESSO'>('DADOS');
   const [colabEditando, setColabEditando] = useState<Colaborador | null>(null);
   const [loading, setLoading] = useState(false);
   const [rolesDisponiveis, setRolesDisponiveis] = useState<Role[]>([]);
@@ -98,9 +127,21 @@ export const GestaoColaboradores: React.FC<Props> = ({
   const [dataAdmissao, setDataAdmissao] = useState('');
   const [dataDemissao, setDataDemissao] = useState('');
   const [cargo, setCargo] = useState('Entregador de Rota');
+  const [tipoVinculo, setTipoVinculo] = useState<'CLT' | 'FREELANCER'>('CLT');
   const [usuarioIdVinculado, setUsuarioIdVinculado] = useState('');
   const [status, setStatus] = useState<'ATIVO' | 'INATIVO' | 'AFASTADO'>('ATIVO');
   const [observacoes, setObservacoes] = useState('');
+
+  // Acesso ao sistema (guia unificada)
+  const [acessoHabilitado, setAcessoHabilitado] = useState(false);
+  const [acessoModo, setAcessoModo] = useState<'NOVO' | 'EXISTENTE'>('NOVO');
+  const [acessoLogin, setAcessoLogin] = useState('');
+  const [acessoSenha, setAcessoSenha] = useState('');
+  const [acessoMostrarSenha, setAcessoMostrarSenha] = useState(false);
+  const [acessoPin, setAcessoPin] = useState('');
+  const [acessoPerfil, setAcessoPerfil] = useState<PerfilUsuario>('ATENDENTE_PDV');
+  const [acessoAtivo, setAcessoAtivo] = useState(true);
+  const [acessoPermissoes, setAcessoPermissoes] = useState<Partial<PermissoesUsuario>>({});
 
   const getRolePorNome = (nomeCargo: string) =>
     rolesDisponiveis.find((r) => r.name.trim().toLowerCase() === nomeCargo.trim().toLowerCase());
@@ -135,16 +176,29 @@ export const GestaoColaboradores: React.FC<Props> = ({
     setBairro('');
     setCidade('');
     setDataNascimento('');
-    setDataAdmissao(new Date().toISOString().split('T')[0]);
+    setDataAdmissao(dataHojeLocalIso());
     setDataDemissao('');
     const primeiroComVaga = rolesDisponiveis.find((r) => {
       const disp = r.vagasDisponiveis ?? Math.max(0, (r.quantidadeVagas || 1) - (r.vagasOcupadas ?? 0));
       return disp > 0;
     });
-    setCargo(primeiroComVaga?.name || 'Entregador de Rota');
+    const cargoInicial = primeiroComVaga?.name || 'Entregador de Rota';
+    setCargo(cargoInicial);
+    setTipoVinculo('CLT');
     setUsuarioIdVinculado('');
     setStatus('ATIVO');
     setObservacoes('');
+    setAbaModal('DADOS');
+    setAcessoHabilitado(false);
+    setAcessoModo('NOVO');
+    setAcessoLogin('');
+    setAcessoSenha('');
+    setAcessoMostrarSenha(false);
+    setAcessoPin('');
+    const roleIni = getRolePorNome(cargoInicial);
+    setAcessoPerfil(roleIni?.realizaEntregas ? 'ENTREGADOR' : 'ATENDENTE_PDV');
+    setAcessoAtivo(true);
+    setAcessoPermissoes(roleIni?.permissions ? { ...roleIni.permissions } : {});
     setOcrSuccessMsg('');
     setOcrErrorMsg('');
     setIsModalOpen(true);
@@ -190,7 +244,9 @@ export const GestaoColaboradores: React.FC<Props> = ({
         if (d.validadeCnh) setValidadeCnh(d.validadeCnh);
         if (d.dataNascimento) setDataNascimento(d.dataNascimento);
         if (d.telefone) setTelefone(d.telefone);
-        if (d.cargoSugerido) setCargo(d.cargoSugerido);
+        if (d.cargoSugerido) {
+          setCargo(d.cargoSugerido);
+        }
 
         setOcrSuccessMsg('Documento pessoal (CNH/RG) lido com sucesso pela IA! Verifique os dados abaixo.');
       } catch (err: any) {
@@ -228,9 +284,33 @@ export const GestaoColaboradores: React.FC<Props> = ({
     setDataAdmissao(c.dataAdmissao || '');
     setDataDemissao(c.dataDemissao || '');
     setCargo(c.cargo || 'Entregador de Rota');
+    setTipoVinculo(c.tipoVinculo === 'FREELANCER' ? 'FREELANCER' : 'CLT');
     setUsuarioIdVinculado(c.usuarioIdVinculado || '');
     setStatus(c.status);
     setObservacoes(c.observacoes || '');
+    setAbaModal('DADOS');
+    const usr = usuarios.find((u) => u.id === c.usuarioIdVinculado);
+    const roleAtual = getRolePorNome(c.cargo || '');
+    if (usr) {
+      setAcessoHabilitado(true);
+      setAcessoModo('EXISTENTE');
+      setAcessoLogin(usr.login || usr.email || '');
+      setAcessoSenha('');
+      setAcessoPin(usr.pinAcesso || '');
+      setAcessoPerfil(usr.perfil || 'ATENDENTE_PDV');
+      setAcessoAtivo(usr.ativo !== false);
+      setAcessoPermissoes({ ...(usr.permissoes || {}) });
+    } else {
+      setAcessoHabilitado(false);
+      setAcessoModo('NOVO');
+      setAcessoLogin(c.email || '');
+      setAcessoSenha('');
+      setAcessoPin('');
+      setAcessoPerfil(roleAtual?.realizaEntregas ? 'ENTREGADOR' : 'ATENDENTE_PDV');
+      setAcessoAtivo(true);
+      setAcessoPermissoes(roleAtual?.permissions ? { ...roleAtual.permissions } : {});
+    }
+    setAcessoMostrarSenha(false);
     setIsModalOpen(true);
   };
 
@@ -253,6 +333,19 @@ export const GestaoColaboradores: React.FC<Props> = ({
       return;
     }
 
+    if (acessoHabilitado && acessoModo === 'NOVO') {
+      if (!acessoLogin.trim()) {
+        setAbaModal('ACESSO');
+        toast.aviso('Informe o Login / E-mail na guia Acesso ao Sistema.');
+        return;
+      }
+      if (acessoSenha.trim().length < 6) {
+        setAbaModal('ACESSO');
+        toast.aviso('Informe uma senha com no mínimo 6 caracteres na guia Acesso ao Sistema.');
+        return;
+      }
+    }
+
     setLoading(true);
     try {
       await onSaveColaborador({
@@ -272,9 +365,23 @@ export const GestaoColaboradores: React.FC<Props> = ({
         dataAdmissao,
         dataDemissao,
         cargo,
-        usuarioIdVinculado,
+        tipoVinculo,
+        usuarioIdVinculado: acessoHabilitado ? usuarioIdVinculado : '',
         status,
         observacoes: observacoes.trim(),
+        acessoUsuario: acessoHabilitado
+          ? {
+              habilitado: true,
+              usuarioId: acessoModo === 'EXISTENTE' ? usuarioIdVinculado : undefined,
+              login: acessoLogin.trim().toLowerCase(),
+              email: email.trim() || (acessoLogin.includes('@') ? acessoLogin.trim().toLowerCase() : ''),
+              senha: acessoSenha.trim() || undefined,
+              pinAcesso: acessoPin.trim(),
+              perfil: acessoPerfil,
+              permissoes: acessoPermissoes,
+              ativo: acessoAtivo,
+            }
+          : { habilitado: false },
       });
       toast.sucesso('Colaborador salvo com sucesso!');
       setIsModalOpen(false);
@@ -338,7 +445,14 @@ export const GestaoColaboradores: React.FC<Props> = ({
       (c.telefone && c.telefone.toLowerCase().includes(termo));
     const matchStatus = filtroStatus === 'TODOS' || c.status === filtroStatus;
     const matchCargo = filtroCargo === 'TODOS' || c.cargo === filtroCargo;
-    return matchBusca && matchStatus && matchCargo;
+    const vinculoEfetivo = c.tipoVinculo === 'FREELANCER' ? 'FREELANCER' : 'CLT';
+    const matchVinculo = filtroVinculo === 'TODOS' || vinculoEfetivo === filtroVinculo;
+    const temAcesso = Boolean(c.usuarioIdVinculado && usuarios.some((u) => u.id === c.usuarioIdVinculado));
+    const matchAcesso =
+      filtroAcesso === 'TODOS' ||
+      (filtroAcesso === 'COM_ACESSO' && temAcesso) ||
+      (filtroAcesso === 'SEM_ACESSO' && !temAcesso);
+    return matchBusca && matchStatus && matchCargo && matchVinculo && matchAcesso;
   });
 
   const cargosUnicos = Array.from(new Set(colaboradores.map((c) => c.cargo).filter(Boolean)));
@@ -348,6 +462,7 @@ export const GestaoColaboradores: React.FC<Props> = ({
     {
       nome: (c) => c.nome,
       cargo: (c) => c.cargo || '',
+      vinculo: (c) => (c.tipoVinculo === 'FREELANCER' ? 'Freelancer' : 'CLT'),
       status: (c) => c.status,
       telefone: (c) => c.telefone || '',
       usuario: (c) => usuarios.find((u) => u.id === c.usuarioIdVinculado)?.nome || '',
@@ -403,6 +518,26 @@ export const GestaoColaboradores: React.FC<Props> = ({
             <option value="INATIVO">Inativos</option>
             <option value="AFASTADO">Afastados</option>
           </select>
+
+          <select
+            value={filtroVinculo}
+            onChange={(e) => setFiltroVinculo(e.target.value)}
+            className="py-1 px-2.5 bg-slate-100 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-xl text-xs font-semibold text-slate-800 dark:text-slate-200 focus:outline-none"
+          >
+            <option value="TODOS">Todos os Vínculos</option>
+            <option value="CLT">CLT</option>
+            <option value="FREELANCER">Freelancer</option>
+          </select>
+
+          <select
+            value={filtroAcesso}
+            onChange={(e) => setFiltroAcesso(e.target.value)}
+            className="py-1 px-2.5 bg-slate-100 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-xl text-xs font-semibold text-slate-800 dark:text-slate-200 focus:outline-none"
+          >
+            <option value="TODOS">Todos os Acessos</option>
+            <option value="COM_ACESSO">Com acesso</option>
+            <option value="SEM_ACESSO">Sem acesso</option>
+          </select>
         </div>
 
         {ocrSuccessMsg && (
@@ -437,6 +572,7 @@ export const GestaoColaboradores: React.FC<Props> = ({
                 <tr>
                   <ExcelTh label="Colaborador" colKey="nome" grid={excelColab} />
                   <ExcelTh label="Cargo" colKey="cargo" grid={excelColab} />
+                  <ExcelTh label="Vínculo" colKey="vinculo" grid={excelColab} align="center" />
                   <ExcelTh label="Status" colKey="status" grid={excelColab} align="center" />
                   <ExcelTh label="Telefone" colKey="telefone" grid={excelColab} />
                   <ExcelTh label="Usuário App" colKey="usuario" grid={excelColab} />
@@ -446,13 +582,15 @@ export const GestaoColaboradores: React.FC<Props> = ({
               <tbody className="divide-y divide-slate-100 dark:divide-slate-800/80 font-medium">
                 {excelColab.pagedRows.length === 0 ? (
                   <TableEmptyRow
-                    colSpan={6}
+                    colSpan={7}
                     hasActiveFilters={excelColab.hasActiveFilters}
                     onClearFilters={excelColab.clearAllFilters}
                     emptyMessage="Nenhum colaborador encontrado."
                   />
                 ) : excelColab.pagedRows.map((c) => {
                   const usuarioVinculado = usuarios.find((u) => u.id === c.usuarioIdVinculado);
+                  const entVinculado = entregadores.find((e) => e.colaboradorId === c.id);
+                  const atuaEntregador = colaboradorAtuaComoEntregador(c) || Boolean(entVinculado);
 
                   return (
                     <tr
@@ -465,8 +603,38 @@ export const GestaoColaboradores: React.FC<Props> = ({
                         </span>
                       </td>
                       <td className={TABLE_TD_CLASS}>
-                        <span className="text-[11px] font-semibold text-blue-600 dark:text-blue-400">
-                          {c.cargo || '—'}
+                        <div className="flex flex-wrap items-center gap-1.5">
+                          <span className="text-[11px] font-semibold text-blue-600 dark:text-blue-400">
+                            {c.cargo || '—'}
+                          </span>
+                          {atuaEntregador && entVinculado && (
+                            <span
+                              className={`px-1.5 py-0.5 rounded-full text-[9px] font-black ${
+                                entVinculado.status === 'EM_ROTA'
+                                  ? 'bg-amber-100 text-amber-800 dark:bg-amber-950/70 dark:text-amber-300'
+                                  : entVinculado.status === 'DISPONIVEL'
+                                  ? 'bg-emerald-100 text-emerald-800 dark:bg-emerald-950/70 dark:text-emerald-300'
+                                  : 'bg-slate-200 text-slate-600 dark:bg-slate-800 dark:text-slate-400'
+                              }`}
+                            >
+                              {entVinculado.status === 'EM_ROTA'
+                                ? `Em rota (${entVinculado.pedidosAtivosCount || 0})`
+                                : entVinculado.status === 'DISPONIVEL'
+                                ? 'Disponível'
+                                : entVinculado.status}
+                            </span>
+                          )}
+                        </div>
+                      </td>
+                      <td className={`${TABLE_TD_CLASS} text-center`}>
+                        <span
+                          className={`inline-block px-2 py-0.5 rounded-full text-[10px] font-bold ${
+                            c.tipoVinculo === 'FREELANCER'
+                              ? 'bg-violet-100 text-violet-800 dark:bg-violet-950/70 dark:text-violet-300'
+                              : 'bg-slate-100 text-slate-700 dark:bg-slate-800 dark:text-slate-300'
+                          }`}
+                        >
+                          {c.tipoVinculo === 'FREELANCER' ? 'Freelancer' : 'CLT'}
                         </span>
                       </td>
                       <td className={`${TABLE_TD_CLASS} text-center`}>
@@ -494,12 +662,19 @@ export const GestaoColaboradores: React.FC<Props> = ({
                       </td>
                       <td className={TABLE_TD_CLASS}>
                         {usuarioVinculado ? (
-                          <span className="inline-flex items-center gap-1 text-emerald-600 dark:text-emerald-400 font-bold text-xs">
-                            <UserCheck className="w-3.5 h-3.5 shrink-0" />
-                            <span>{usuarioVinculado.nome}</span>
-                          </span>
+                          <div className="flex items-center gap-1.5">
+                            <UserCheck className="w-3.5 h-3.5 text-emerald-600 dark:text-emerald-400 shrink-0" />
+                            <span className="font-mono text-[11px] font-bold text-slate-800 dark:text-slate-200 truncate max-w-[150px]">
+                              @{usuarioVinculado.login}
+                            </span>
+                            {!usuarioVinculado.ativo && (
+                              <span className="px-1.5 py-0.5 rounded bg-slate-200 text-slate-600 text-[9px] font-bold">
+                                Inativo
+                              </span>
+                            )}
+                          </div>
                         ) : (
-                          <span className="text-slate-400 text-[11px]">—</span>
+                          <span className="text-slate-400 text-[11px]">Sem acesso</span>
                         )}
                       </td>
                       <td className={`${TABLE_TD_CLASS} text-right`}>
@@ -532,6 +707,7 @@ export const GestaoColaboradores: React.FC<Props> = ({
             exportColumns={[
               { label: 'Colaborador', colKey: 'nome' },
               { label: 'Cargo', colKey: 'cargo' },
+              { label: 'Vínculo', colKey: 'vinculo' },
               { label: 'Status', colKey: 'status' },
               { label: 'Telefone', colKey: 'telefone' },
               { label: 'Usuário App', colKey: 'usuario' },
@@ -568,7 +744,40 @@ export const GestaoColaboradores: React.FC<Props> = ({
             </div>
 
             <form onSubmit={handleSubmit} className="flex flex-col flex-1 overflow-hidden">
+              {/* Guias do Modal */}
+              <div className="px-5 pt-3 pb-2 border-b border-slate-200/80 dark:border-slate-800 bg-slate-50/40 dark:bg-slate-900 flex items-center gap-2">
+                <button
+                  type="button"
+                  onClick={() => setAbaModal('DADOS')}
+                  className={`px-3 py-1.5 rounded-lg text-xs font-bold flex items-center gap-1.5 transition-all cursor-pointer ${
+                    abaModal === 'DADOS'
+                      ? 'bg-blue-600 text-white shadow-xs'
+                      : 'bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300 hover:bg-slate-200 dark:hover:bg-slate-700'
+                  }`}
+                >
+                  <Users className="w-3.5 h-3.5" />
+                  <span>Dados & Cargo</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setAbaModal('ACESSO')}
+                  className={`px-3 py-1.5 rounded-lg text-xs font-bold flex items-center gap-1.5 transition-all cursor-pointer ${
+                    abaModal === 'ACESSO'
+                      ? 'bg-blue-600 text-white shadow-xs'
+                      : 'bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300 hover:bg-slate-200 dark:hover:bg-slate-700'
+                  }`}
+                >
+                  <KeyRound className="w-3.5 h-3.5" />
+                  <span>Acesso ao Sistema</span>
+                  {acessoHabilitado && (
+                    <span className="w-2 h-2 rounded-full bg-emerald-400 inline-block" />
+                  )}
+                </button>
+              </div>
+
               <div className="p-5 space-y-4 overflow-y-auto flex-1">
+                {abaModal === 'DADOS' && (
+                  <>
                 {/* OCR Document Import Banner */}
                 <div className="bg-blue-50/60 dark:bg-blue-950/20 border border-dashed border-blue-300 dark:border-blue-800 rounded-xl p-3 flex items-center justify-between gap-3">
                   <div className="flex items-center gap-2.5">
@@ -719,7 +928,7 @@ export const GestaoColaboradores: React.FC<Props> = ({
                   </h4>
 
                   <div className="grid grid-cols-1 sm:grid-cols-12 gap-3">
-                    <div className="sm:col-span-6">
+                    <div className="sm:col-span-12">
                       <label className="block text-[11px] font-semibold text-slate-700 dark:text-slate-300 mb-1">
                         Cargo / Função Padrão
                       </label>
@@ -747,9 +956,14 @@ export const GestaoColaboradores: React.FC<Props> = ({
                               const total = r.quantidadeVagas || 1;
                               const disp = r.vagasDisponiveis ?? Math.max(0, total - ocupadas);
                               const lotado = isCargoLotadoParaColaborador(r.name);
+                              const atividades = [
+                                r.realizaEntregas ? 'Entregas' : '',
+                                r.atuaNaProducao ? 'Produção' : '',
+                              ].filter(Boolean);
                               return (
                                 <option key={r.id} value={r.name} disabled={lotado}>
-                                  {r.name} ({r.department || 'Geral'}) —{' '}
+                                  {r.name} ({r.department || 'Geral'}
+                                  {atividades.length > 0 ? ` • ${atividades.join(', ')}` : ''}) —{' '}
                                   {disp > 0 ? `${disp} vaga(s) livre(s)` : 'LOTADO (sem vagas)'} [{ocupadas}/{total}]
                                 </option>
                               );
@@ -776,7 +990,21 @@ export const GestaoColaboradores: React.FC<Props> = ({
                       )}
                     </div>
 
-                    <div className="sm:col-span-3">
+                    <div className="sm:col-span-4">
+                      <label className="block text-[11px] font-semibold text-slate-700 dark:text-slate-300 mb-1">
+                        Vínculo
+                      </label>
+                      <select
+                        value={tipoVinculo}
+                        onChange={(e) => setTipoVinculo(e.target.value === 'FREELANCER' ? 'FREELANCER' : 'CLT')}
+                        className="w-full px-3 py-1.5 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 rounded-lg text-xs text-slate-900 dark:text-white focus:outline-none focus:ring-2 focus:ring-blue-500"
+                      >
+                        <option value="CLT">CLT</option>
+                        <option value="FREELANCER">Freelancer</option>
+                      </select>
+                    </div>
+
+                    <div className="sm:col-span-4">
                       <label className="block text-[11px] font-semibold text-slate-700 dark:text-slate-300 mb-1">
                         Data de Admissão
                       </label>
@@ -788,7 +1016,7 @@ export const GestaoColaboradores: React.FC<Props> = ({
                       />
                     </div>
 
-                    <div className="sm:col-span-3">
+                    <div className="sm:col-span-4">
                       <label className="block text-[11px] font-semibold text-slate-700 dark:text-slate-300 mb-1">
                         Data de Demissão
                       </label>
@@ -798,24 +1026,6 @@ export const GestaoColaboradores: React.FC<Props> = ({
                         onChange={(e) => setDataDemissao(e.target.value)}
                         className="w-full px-3 py-1.5 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 rounded-lg text-xs text-slate-900 dark:text-white focus:outline-none focus:ring-2 focus:ring-blue-500"
                       />
-                    </div>
-
-                    <div className="sm:col-span-12">
-                      <label className="block text-[11px] font-semibold text-slate-700 dark:text-slate-300 mb-1">
-                        Usuário do Sistema Vinculado
-                      </label>
-                      <select
-                        value={usuarioIdVinculado}
-                        onChange={(e) => setUsuarioIdVinculado(e.target.value)}
-                        className="w-full px-3 py-1.5 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 rounded-lg text-xs text-slate-900 dark:text-white focus:outline-none focus:ring-2 focus:ring-blue-500"
-                      >
-                        <option value="">Nenhum (Sem acesso ao sistema)</option>
-                        {usuarios.map((u) => (
-                          <option key={u.id} value={u.id}>
-                            {u.nome} — @{u.login} ({u.ativo ? 'Ativo' : 'Inativo'})
-                          </option>
-                        ))}
-                      </select>
                     </div>
                   </div>
                 </div>
@@ -885,6 +1095,233 @@ export const GestaoColaboradores: React.FC<Props> = ({
                     className="w-full px-3 py-1.5 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 rounded-lg text-xs text-slate-900 dark:text-white focus:outline-none focus:ring-2 focus:ring-blue-500 resize-none"
                   />
                 </div>
+                  </>
+                )}
+
+                {abaModal === 'ACESSO' && (
+                  <div className="space-y-4">
+                    <div className="p-3.5 rounded-xl bg-slate-50/70 dark:bg-slate-800/30 border border-slate-200/80 dark:border-slate-800 flex items-center justify-between gap-3">
+                      <div>
+                        <span className="text-xs font-bold text-slate-900 dark:text-white block">
+                          Possui acesso ao sistema / aplicativo
+                        </span>
+                        <span className="text-[11px] text-slate-500 dark:text-slate-400">
+                          Nome, telefone e cargo ({cargo || '—'}) são herdados automaticamente deste colaborador.
+                        </span>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => setAcessoHabilitado((prev) => !prev)}
+                        className={`relative inline-flex h-6 w-11 shrink-0 cursor-pointer rounded-full border-2 border-transparent transition-colors ${
+                          acessoHabilitado ? 'bg-emerald-600' : 'bg-slate-300 dark:bg-slate-700'
+                        }`}
+                      >
+                        <span
+                          className={`pointer-events-none inline-block h-5 w-5 transform rounded-full bg-white shadow-sm transition-transform ${
+                            acessoHabilitado ? 'translate-x-5' : 'translate-x-0'
+                          }`}
+                        />
+                      </button>
+                    </div>
+
+                    {acessoHabilitado && (
+                      <>
+                        {usuarios.filter((u) => u.perfil !== 'SUPER_ADMIN').length > 0 && (
+                          <div className="flex flex-wrap items-center gap-2">
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setAcessoModo('NOVO');
+                                setUsuarioIdVinculado('');
+                                setAcessoLogin(email || '');
+                                setAcessoSenha('');
+                              }}
+                              className={`px-3 py-1.5 rounded-lg text-[11px] font-bold border cursor-pointer ${
+                                acessoModo === 'NOVO'
+                                  ? 'bg-blue-50 border-blue-400 text-blue-700 dark:bg-blue-950/40 dark:text-blue-300'
+                                  : 'bg-white dark:bg-slate-900 border-slate-200 dark:border-slate-700 text-slate-600 dark:text-slate-300'
+                              }`}
+                            >
+                              Criar Novo Usuário
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => setAcessoModo('EXISTENTE')}
+                              className={`px-3 py-1.5 rounded-lg text-[11px] font-bold border cursor-pointer ${
+                                acessoModo === 'EXISTENTE'
+                                  ? 'bg-blue-50 border-blue-400 text-blue-700 dark:bg-blue-950/40 dark:text-blue-300'
+                                  : 'bg-white dark:bg-slate-900 border-slate-200 dark:border-slate-700 text-slate-600 dark:text-slate-300'
+                              }`}
+                            >
+                              Vincular / Editar Usuário Existente
+                            </button>
+                          </div>
+                        )}
+
+                        {acessoModo === 'EXISTENTE' && (
+                          <div>
+                            <label className="block text-[11px] font-semibold text-slate-700 dark:text-slate-300 mb-1">
+                              Selecionar Usuário Existente
+                            </label>
+                            <select
+                              value={usuarioIdVinculado}
+                              onChange={(e) => {
+                                const uid = e.target.value;
+                                setUsuarioIdVinculado(uid);
+                                const usr = usuarios.find((u) => u.id === uid);
+                                if (usr) {
+                                  setAcessoLogin(usr.login || usr.email || '');
+                                  setAcessoSenha('');
+                                  setAcessoPin(usr.pinAcesso || '');
+                                  setAcessoPerfil(usr.perfil || 'ATENDENTE_PDV');
+                                  setAcessoAtivo(usr.ativo !== false);
+                                  setAcessoPermissoes({ ...(usr.permissoes || {}) });
+                                }
+                              }}
+                              className="w-full px-3 py-1.5 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 rounded-lg text-xs text-slate-900 dark:text-white focus:outline-none focus:ring-2 focus:ring-blue-500"
+                            >
+                              <option value="">-- Escolha um usuário --</option>
+                              {usuarios
+                                .filter((u) => u.perfil !== 'SUPER_ADMIN')
+                                .map((u) => {
+                                  const outroColab = colaboradores.find(
+                                    (col) => col.id !== colabEditando?.id && col.usuarioIdVinculado === u.id
+                                  );
+                                  return (
+                                    <option key={u.id} value={u.id}>
+                                      {u.nome} — @{u.login} ({u.ativo ? 'Ativo' : 'Inativo'})
+                                      {outroColab ? ` • vinculado a ${outroColab.nome}` : ''}
+                                    </option>
+                                  );
+                                })}
+                            </select>
+                          </div>
+                        )}
+
+                        <div className="p-3.5 rounded-xl bg-slate-50/70 dark:bg-slate-800/30 border border-slate-200/80 dark:border-slate-800 space-y-3">
+                          <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                            <div>
+                              <label className="block text-[11px] font-semibold text-slate-700 dark:text-slate-300 mb-1">
+                                Login / E-mail de Acesso *
+                              </label>
+                              <input
+                                type="text"
+                                placeholder="Ex: joao@empresa.com.br ou joao.pdv"
+                                value={acessoLogin}
+                                onChange={(e) => setAcessoLogin(e.target.value.toLowerCase().trim())}
+                                className="w-full px-3 py-1.5 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 rounded-lg text-xs text-slate-900 dark:text-white font-mono focus:outline-none focus:ring-2 focus:ring-blue-500"
+                              />
+                            </div>
+
+                            <div>
+                              <label className="block text-[11px] font-semibold text-slate-700 dark:text-slate-300 mb-1">
+                                {acessoModo === 'EXISTENTE' && usuarioIdVinculado
+                                  ? 'Nova Senha (em branco mantém atual)'
+                                  : 'Senha de Acesso * (mín. 6 caracteres)'}
+                              </label>
+                              <div className="relative">
+                                <input
+                                  type={acessoMostrarSenha ? 'text' : 'password'}
+                                  placeholder={acessoModo === 'EXISTENTE' ? '••••••' : 'Digite a senha'}
+                                  value={acessoSenha}
+                                  onChange={(e) => setAcessoSenha(e.target.value)}
+                                  className="w-full px-3 py-1.5 pr-9 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 rounded-lg text-xs text-slate-900 dark:text-white font-mono focus:outline-none focus:ring-2 focus:ring-blue-500"
+                                />
+                                <button
+                                  type="button"
+                                  onClick={() => setAcessoMostrarSenha((p) => !p)}
+                                  className="absolute right-2.5 top-1/2 -translate-y-1/2 text-slate-400 hover:text-slate-600 cursor-pointer"
+                                >
+                                  {acessoMostrarSenha ? <EyeOff className="w-3.5 h-3.5" /> : <Eye className="w-3.5 h-3.5" />}
+                                </button>
+                              </div>
+                            </div>
+
+                            <div>
+                              <label className="block text-[11px] font-semibold text-slate-700 dark:text-slate-300 mb-1">
+                                Perfil de Acesso
+                              </label>
+                              <select
+                                value={acessoPerfil}
+                                onChange={(e) => setAcessoPerfil(e.target.value as PerfilUsuario)}
+                                className="w-full px-3 py-1.5 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 rounded-lg text-xs text-slate-900 dark:text-white focus:outline-none focus:ring-2 focus:ring-blue-500"
+                              >
+                                <option value="ADMIN">Administrador</option>
+                                <option value="GERENTE">Gerente</option>
+                                <option value="ATENDENTE_PDV">Atendente PDV</option>
+                                <option value="ENTREGADOR">Entregador</option>
+                              </select>
+                            </div>
+
+                            <div>
+                              <label className="block text-[11px] font-semibold text-slate-700 dark:text-slate-300 mb-1">
+                                PIN Rápido PDV (4-6 dígitos)
+                              </label>
+                              <input
+                                type="text"
+                                maxLength={6}
+                                placeholder="Ex: 1234"
+                                value={acessoPin}
+                                onChange={(e) => setAcessoPin(e.target.value.replace(/\D/g, ''))}
+                                className="w-full px-3 py-1.5 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 rounded-lg text-xs text-slate-900 dark:text-white font-mono tracking-widest focus:outline-none focus:ring-2 focus:ring-blue-500"
+                              />
+                            </div>
+                          </div>
+
+                          <label className="flex items-center gap-2 text-xs font-semibold text-slate-700 dark:text-slate-300 cursor-pointer pt-1">
+                            <input
+                              type="checkbox"
+                              checked={acessoAtivo}
+                              onChange={(e) => setAcessoAtivo(e.target.checked)}
+                              className="rounded border-slate-300 text-blue-600 focus:ring-blue-500"
+                            />
+                            <span>Conta de acesso ativa (pode fazer login)</span>
+                          </label>
+                        </div>
+
+                        <div className="p-3.5 rounded-xl bg-slate-50/70 dark:bg-slate-800/30 border border-slate-200/80 dark:border-slate-800 space-y-2">
+                          <div className="flex items-center justify-between">
+                            <span className="text-[11px] font-bold uppercase tracking-wider text-blue-600 dark:text-blue-400 flex items-center gap-1.5">
+                              <Shield className="w-3.5 h-3.5" />
+                              Permissões Operacionais
+                            </span>
+                            <button
+                              type="button"
+                              onClick={() => {
+                                const roleAtual = getRolePorNome(cargo);
+                                if (roleAtual?.permissions) {
+                                  setAcessoPermissoes({ ...roleAtual.permissions });
+                                  toast.info(`Permissões copiadas do cargo "${roleAtual.name}".`);
+                                }
+                              }}
+                              className="text-[11px] font-semibold text-blue-600 hover:underline cursor-pointer"
+                            >
+                              Copiar do Cargo
+                            </button>
+                          </div>
+                          <div className="grid grid-cols-1 sm:grid-cols-2 gap-1.5">
+                            {PERMISSOES_ACESSO_LISTA.map((p) => (
+                              <label
+                                key={p.key}
+                                className="flex items-center gap-2 px-2.5 py-1.5 rounded-lg bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 text-[11px] text-slate-700 dark:text-slate-300 cursor-pointer"
+                              >
+                                <input
+                                  type="checkbox"
+                                  checked={Boolean(acessoPermissoes[p.key])}
+                                  onChange={(e) =>
+                                    setAcessoPermissoes((prev) => ({ ...prev, [p.key]: e.target.checked }))
+                                  }
+                                  className="rounded border-slate-300 text-blue-600 focus:ring-blue-500"
+                                />
+                                <span>{p.label}</span>
+                              </label>
+                            ))}
+                          </div>
+                        </div>
+                      </>
+                    )}
+                  </div>
+                )}
               </div>
 
               <div className="flex items-center justify-end gap-2.5 px-5 py-3.5 border-t border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-800/40">

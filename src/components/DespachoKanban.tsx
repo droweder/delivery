@@ -1,5 +1,6 @@
 import React, { useState } from 'react';
-import { Entregador, Pedido, TurnoEntregador, Usuario } from '../types';
+import { Colaborador, Entregador, Pedido, TurnoEntregador, Usuario } from '../types';
+import { avaliarAptidaoRhEntregador } from '../lib/vinculoRh';
 import { formatarMoeda, formatarDataHora } from '../lib/thermalPrinter';
 import { TABLE_TH_CLASS, TABLE_THEAD_CLASS, TABLE_TR_CLASS } from './DataTable';
 import { nomeItemComCodigo } from '../lib/produto';
@@ -50,6 +51,8 @@ interface Props {
   pedidos: Pedido[];
   entregadores: Entregador[];
   turnos?: TurnoEntregador[];
+  colaboradores?: Colaborador[];
+  usuarios?: Usuario[];
   usuarioLogado?: Usuario | null;
   activeTab?: MainTab;
   setActiveTab?: (tab: MainTab) => void;
@@ -67,6 +70,8 @@ export const DespachoKanban: React.FC<Props> = ({
   pedidos,
   entregadores,
   turnos = [],
+  colaboradores = [],
+  usuarios = [],
   usuarioLogado,
   activeTab = 'despacho',
   setActiveTab = (_tab?: MainTab) => {},
@@ -86,15 +91,22 @@ export const DespachoKanban: React.FC<Props> = ({
   const regrasOp = React.useMemo(() => regrasOperacaoDaEmpresa(empresa), [empresa]);
   const [selecionados, setSelecionados] = useState<string[]>([]);
 
-  // Quando frota_jornadas está ativo, restringe a entregadores com turno aberto; caso contrário libera todos os entregadores da loja.
+  // Quando frota_jornadas está ativo, restringe a entregadores com turno aberto e vínculo RH ativo; caso contrário libera todos os entregadores da loja.
   const entregadoresComTurnoAberto = React.useMemo(() => {
     if (!temFrota) return entregadores;
     return entregadores.filter((e) => {
-      if (e.turnoAtivoId) return true;
-      if (turnos && turnos.some((t) => t.entregadorId === e.id && t.status === 'EM_ANDAMENTO')) return true;
-      return false;
+      const temTurno =
+        Boolean(e.turnoAtivoId) ||
+        Boolean(turnos && turnos.some((t) => t.entregadorId === e.id && t.status === 'EM_ANDAMENTO'));
+      if (!temTurno) return false;
+      return avaliarAptidaoRhEntregador({
+        ent: e,
+        colaboradores,
+        usuarios,
+        exigirCnh: false,
+      }).apto;
     });
-  }, [entregadores, turnos, temFrota]);
+  }, [entregadores, turnos, temFrota, colaboradores, usuarios]);
 
   const [entregadorDestino, setEntregadorDestino] = useState<string>(entregadoresComTurnoAberto[0]?.id || '');
   const [imprimirComanda, setImprimirComanda] = useState(() => {
@@ -413,20 +425,35 @@ export const DespachoKanban: React.FC<Props> = ({
     }
   };
 
+  const entregadoresRomaneio = React.useMemo(() => {
+    if (!temFrota) return entregadores;
+    return entregadores.filter((e) => {
+      const temTurnoAberto =
+        Boolean(e.turnoAtivoId) ||
+        turnos.some((t) => t.entregadorId === e.id && t.status === 'EM_ANDAMENTO');
+      if (temTurnoAberto) return true;
+      return pedidos.some(
+        (p) => p.entregadorId === e.id && (p.status === 'EM_ROTA' || p.status === 'ENTREGUE')
+      );
+    });
+  }, [temFrota, entregadores, turnos, pedidos]);
+
   const handleAbrirRomaneio = () => {
     const alvo =
-      (filtroEntregador !== 'TODOS' ? filtroEntregador : '') ||
-      entregadorDestino ||
-      entregadoresComTurnoAberto[0]?.id ||
-      entregadores[0]?.id ||
+      (filtroEntregador !== 'TODOS' && entregadoresRomaneio.some((e) => e.id === filtroEntregador)
+        ? filtroEntregador
+        : '') ||
+      (entregadorDestino && entregadoresRomaneio.some((e) => e.id === entregadorDestino)
+        ? entregadorDestino
+        : '') ||
+      entregadoresRomaneio[0]?.id ||
       '';
-    if (!alvo) {
-      toast.aviso('Nenhum entregador disponível para emitir romaneio.');
-      return;
-    }
     setEntregadorRomaneioId(alvo);
+    setRomaneioDados(null);
     setRomaneioAberto(true);
-    void carregarRomaneio(alvo);
+    if (alvo) {
+      void carregarRomaneio(alvo);
+    }
   };
 
   const handleImprimirRomaneio = () => {
@@ -717,20 +744,35 @@ export const DespachoKanban: React.FC<Props> = ({
     }
   };
 
+  const entregadoresRomaneio = React.useMemo(() => {
+    if (!temFrota) return entregadores;
+    return entregadores.filter((e) => {
+      const temTurnoAberto =
+        Boolean(e.turnoAtivoId) ||
+        turnos.some((t) => t.entregadorId === e.id && t.status === 'EM_ANDAMENTO');
+      if (temTurnoAberto) return true;
+      return pedidos.some(
+        (p) => p.entregadorId === e.id && (p.status === 'EM_ROTA' || p.status === 'ENTREGUE')
+      );
+    });
+  }, [temFrota, entregadores, turnos, pedidos]);
+
   const handleAbrirRomaneio = () => {
     const alvo =
-      (filtroEntregador !== 'TODOS' ? filtroEntregador : '') ||
-      entregadorDestino ||
-      entregadoresComTurnoAberto[0]?.id ||
-      entregadores[0]?.id ||
+      (filtroEntregador !== 'TODOS' && entregadoresRomaneio.some((e) => e.id === filtroEntregador)
+        ? filtroEntregador
+        : '') ||
+      (entregadorDestino && entregadoresRomaneio.some((e) => e.id === entregadorDestino)
+        ? entregadorDestino
+        : '') ||
+      entregadoresRomaneio[0]?.id ||
       '';
-    if (!alvo) {
-      toast.aviso('Nenhum entregador disponível para emitir romaneio.');
-      return;
-    }
     setEntregadorRomaneioId(alvo);
+    setRomaneioDados(null);
     setRomaneioAberto(true);
-    void carregarRomaneio(alvo);
+    if (alvo) {
+      void carregarRomaneio(alvo);
+    }
   };
 
   const handleImprimirRomaneio = () => {
@@ -1182,21 +1224,30 @@ export const DespachoKanban: React.FC<Props> = ({
                 </div>
               </div>
               <div className="flex items-center gap-2">
-                <select
-                  value={entregadorRomaneioId}
-                  onChange={(e) => {
-                    setEntregadorRomaneioId(e.target.value);
-                    void carregarRomaneio(e.target.value);
-                  }}
-                  className="px-2.5 py-1 rounded-lg bg-slate-800 border border-slate-700 text-xs font-bold text-white"
-                >
-                  {entregadores.map((ent) => (
-                    <option key={ent.id} value={ent.id}>
-                      {ent.nome}
-                    </option>
-                  ))}
-                </select>
-                {romaneioDados && (
+                {entregadoresRomaneio.length > 0 && (
+                  <select
+                    value={entregadorRomaneioId}
+                    onChange={(e) => {
+                      setEntregadorRomaneioId(e.target.value);
+                      void carregarRomaneio(e.target.value);
+                    }}
+                    className="px-2.5 py-1 rounded-lg bg-slate-800 border border-slate-700 text-xs font-bold text-white"
+                  >
+                    {entregadoresRomaneio.map((ent) => {
+                      const emTurno =
+                        !temFrota ||
+                        Boolean(ent.turnoAtivoId) ||
+                        turnos.some((t) => t.entregadorId === ent.id && t.status === 'EM_ANDAMENTO');
+                      return (
+                        <option key={ent.id} value={ent.id}>
+                          {ent.nome}
+                          {!emTurno ? ' (Sem turno • pendente acerto)' : ''}
+                        </option>
+                      );
+                    })}
+                  </select>
+                )}
+                {romaneioDados && entregadoresRomaneio.length > 0 && (
                   <button
                     type="button"
                     onClick={handleImprimirRomaneio}
@@ -1209,7 +1260,7 @@ export const DespachoKanban: React.FC<Props> = ({
                 <button
                   type="button"
                   onClick={() => setRomaneioAberto(false)}
-                  className="p-1 text-slate-400 hover:text-white rounded-lg"
+                  className="p-1 text-slate-400 hover:text-white rounded-lg cursor-pointer"
                 >
                   <X className="w-5 h-5" />
                 </button>
@@ -1217,7 +1268,34 @@ export const DespachoKanban: React.FC<Props> = ({
             </div>
 
             <div className="p-4 overflow-y-auto space-y-4 text-xs">
-              {carregandoRomaneio ? (
+              {entregadoresRomaneio.length === 0 ? (
+                <div className="py-10 px-4 text-center space-y-3">
+                  <div className="w-12 h-12 rounded-2xl bg-amber-100 dark:bg-amber-950/50 text-amber-600 mx-auto flex items-center justify-center">
+                    <PlayCircle className="w-6 h-6" />
+                  </div>
+                  <div className="space-y-1">
+                    <h4 className="font-black text-sm text-slate-900 dark:text-white">
+                      Nenhum entregador com turno iniciado
+                    </h4>
+                    <p className="text-xs text-slate-500 dark:text-slate-400 max-w-md mx-auto">
+                      Inicie um turno de entregador (com veículo e troco inicial) para gerar e imprimir o Romaneio Físico de Carga.
+                    </p>
+                  </div>
+                  {temFrota && onAbrirTurnoModal && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setRomaneioAberto(false);
+                        onAbrirTurnoModal();
+                      }}
+                      className="inline-flex items-center gap-1.5 px-4 py-2 rounded-xl bg-blue-600 hover:bg-blue-700 text-white font-bold text-xs cursor-pointer"
+                    >
+                      <PlayCircle className="w-4 h-4" />
+                      <span>Iniciar Turno</span>
+                    </button>
+                  )}
+                </div>
+              ) : carregandoRomaneio ? (
                 <div className="py-12 text-center text-slate-500">Carregando romaneio...</div>
               ) : !romaneioDados ? (
                 <div className="py-12 text-center text-slate-500">
@@ -1225,6 +1303,14 @@ export const DespachoKanban: React.FC<Props> = ({
                 </div>
               ) : (
                 <>
+                  {romaneioDados.semTurnoAtivo && (
+                    <div className="p-2.5 rounded-xl bg-amber-50 dark:bg-amber-950/40 border border-amber-200 dark:border-amber-800 text-amber-900 dark:text-amber-200 flex items-center gap-2">
+                      <AlertTriangle className="w-4 h-4 text-amber-600 shrink-0" />
+                      <span>
+                        Este entregador está <strong>sem turno ativo no momento</strong>; exibindo apenas pedidos em rota ou entregues pendentes de acerto.
+                      </span>
+                    </div>
+                  )}
                   <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
                     <div className="p-3 rounded-xl bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700">
                       <span className="text-[10px] font-bold text-slate-500 uppercase">Entregador / Veículo</span>

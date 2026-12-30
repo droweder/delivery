@@ -359,6 +359,8 @@ export interface Role {
   vagasOcupadas?: number;
   vagasDisponiveis?: number;
   permissions: Partial<PermissoesUsuario>;
+  realizaEntregas?: boolean;
+  atuaNaProducao?: boolean;
   isActive: boolean;
   createdAt: string;
   currentHolder?: RoleHolderResolution | null;
@@ -673,6 +675,8 @@ export interface Colaborador {
   dataAdmissao?: string;
   dataDemissao?: string;
   cargo: string; // Ex: 'Entregador', 'Motorista', 'Atendente'
+  tipoVinculo?: 'CLT' | 'FREELANCER';
+  atuaComoEntregador?: boolean;
   usuarioIdVinculado?: string; // ID da conta de Usuario do sistema
   veiculoIdAtual?: string;
   status: 'ATIVO' | 'INATIVO' | 'AFASTADO';

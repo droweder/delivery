@@ -1,6 +1,7 @@
 import type { Express, Response } from 'express';
 import type { ServerRouteContext } from '../types.js';
 import { rotuloComCodigo } from '../../lib/produto.js';
+import { empresaPossuiModulo } from '../../config/modulesCatalog.js';
 import type {
   ContaPagar,
   FrotaAbastecimento,
@@ -523,6 +524,7 @@ export function registerLogisticaFrotaRoutes(app: Express, ctx: ServerRouteConte
     ctx.requireModule('delivery_rotas'),
     async (req: any, res) => {
       await ctx.ensureInitialSync();
+      await Promise.all([ctx.getFreshTurnos(), ctx.getFreshPedidos(), ctx.getFreshEntregadores()]);
       const { entregadorId } = req.params;
       const empId = ctx.getTargetEmpresaId(req);
       const state = ctx.getState();
@@ -536,15 +538,17 @@ export function registerLogisticaFrotaRoutes(app: Express, ctx: ServerRouteConte
 
       const empresaIdEfetiva = entregador.empresaId || empId || 'emp1';
       const empresa = state.empresas.find((e) => e.id === empresaIdEfetiva);
+      const temFrota = empresaPossuiModulo(empresa, 'frota_jornadas');
       const turno = state.turnos.find(
         (t) =>
           t.entregadorId === entregador.id &&
           t.status === 'EM_ANDAMENTO' &&
           ctx.belongsToTenant(t.empresaId, empresaIdEfetiva)
       );
+      const semTurnoAtivo = Boolean(temFrota && !turno);
       const veiculo = turno?.veiculoId
         ? state.veiculos.find((v) => v.id === turno.veiculoId)
-        : entregador.veiculoIdAtual
+        : !temFrota && entregador.veiculoIdAtual
         ? state.veiculos.find((v) => v.id === entregador.veiculoIdAtual)
         : undefined;
 
@@ -675,21 +679,30 @@ export function registerLogisticaFrotaRoutes(app: Express, ctx: ServerRouteConte
       pedidosEmRota.forEach((p) => somarPagamentos(p, false));
       pedidosEntregues.forEach((p) => somarPagamentos(p, true));
 
-      const trocoInicial = Number(turno?.trocoInicial ?? entregador.trocoInicialAtual ?? 0);
+      const trocoInicial = Number(
+        turno?.trocoInicial ?? (!temFrota ? entregador.trocoInicialAtual : 0) ?? 0
+      );
       const totalPedidosEmRota = pedidosEmRota.reduce((acc, p) => acc + Number(p.total || 0), 0);
       const totalPedidosEntregues = pedidosEntregues.reduce((acc, p) => acc + Number(p.total || 0), 0);
+      const veiculoExibicao = turno
+        ? `${turno.veiculoModelo}${turno.veiculoPlaca ? ` (${turno.veiculoPlaca})` : ''}`
+        : temFrota
+        ? 'Sem turno ativo'
+        : entregador.veiculo;
+      const placaExibicao = turno ? turno.veiculoPlaca || '' : temFrota ? '' : entregador.placa;
 
       res.json({
         geradoEm: new Date().toISOString(),
         empresa: empresa
           ? { id: empresa.id, nomeFantasia: empresa.nomeFantasia, cidade: empresa.cidade }
           : null,
+        semTurnoAtivo,
         entregador: {
           id: entregador.id,
           nome: entregador.nome,
           telefone: entregador.telefone,
-          veiculo: entregador.veiculo,
-          placa: entregador.placa,
+          veiculo: veiculoExibicao,
+          placa: placaExibicao,
         },
         veiculo: veiculo || null,
         turno: turno || null,

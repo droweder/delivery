@@ -103,6 +103,8 @@ CREATE TABLE IF NOT EXISTS delivery.roles (
     department VARCHAR(80),
     quantidade_vagas INT NOT NULL DEFAULT 1 CHECK (quantidade_vagas >= 1),
     permissions JSONB NOT NULL DEFAULT '{}'::jsonb,
+    realiza_entregas BOOLEAN NOT NULL DEFAULT FALSE,
+    atua_na_producao BOOLEAN NOT NULL DEFAULT FALSE,
     is_active BOOLEAN NOT NULL DEFAULT TRUE,
     created_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP,
     UNIQUE (empresa_id, name)
@@ -661,6 +663,8 @@ CREATE TABLE IF NOT EXISTS delivery.colaboradores (
     data_admissao VARCHAR(20),
     data_demissao VARCHAR(20),
     cargo VARCHAR(100) NOT NULL DEFAULT 'Entregador de Rota',
+    tipo_vinculo VARCHAR(20) NOT NULL DEFAULT 'CLT',
+    atua_como_entregador BOOLEAN NOT NULL DEFAULT FALSE,
     usuario_id_vinculado VARCHAR(36),
     veiculo_id_atual VARCHAR(36),
     status VARCHAR(20) NOT NULL DEFAULT 'ATIVO',

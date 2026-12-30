@@ -1,6 +1,11 @@
 import React, { useState, useEffect, useMemo } from 'react';
 import { Entregador, Veiculo, TurnoEntregador, Colaborador, Usuario } from '../types';
-import { encontrarColaboradorDoEntregador } from '../lib/vinculoRh';
+import {
+  avaliarAptidaoRhEntregador,
+  dataHojeLocalIso,
+  encontrarColaboradorDoEntregador,
+  isBicicletaVeiculo,
+} from '../lib/vinculoRh';
 import {
   Bike,
   DollarSign,
@@ -88,31 +93,55 @@ export const AberturaTurnoModal: React.FC<Props> = ({
       setErrorMsg('');
       setTrocoInicial('100');
       setObservacoes('');
-      setMotivoAssumir('');
+      setMotivoAssumir('Troca de Turno / Plantão');
       setObsAssumir('');
-      setModo('abrir');
-      if (entregadoresSemTurno.length > 0) {
-        setEntregadorId(entregadoresSemTurno[0].id);
-        setEntregadorAssumindoId(entregadoresSemTurno[0].id);
-      } else {
-        setEntregadorId('');
-        setEntregadorAssumindoId('');
-      }
+      setModo('ABRIR');
 
-      if (veiculosDisponiveis.length > 0) {
-        const v = veiculosDisponiveis[0];
-        setVeiculoId(v.id);
-        setKmInicial(v.kmAtual.toString());
+      const vecInicial = veiculosDisponiveis[0];
+      if (vecInicial) {
+        setVeiculoId(vecInicial.id);
+        setKmInicial(vecInicial.kmAtual.toString());
       } else {
         setVeiculoId('');
         setKmInicial('');
       }
 
-      if (turnosAtivos.length > 0) {
-        setTurnoAssumirId(turnosAtivos[0].id);
+      const turnoInicial = turnosAtivos[0];
+      if (turnoInicial) {
+        setTurnoAssumirId(turnoInicial.id);
       } else {
         setTurnoAssumirId('');
       }
+
+      const primeiroAptoAbrir = entregadoresSemTurno.find(
+        (e) =>
+          avaliarAptidaoRhEntregador({
+            ent: e,
+            colaboradores,
+            usuarios,
+            veiculo: vecInicial,
+            exigirCnh: Boolean(vecInicial),
+          }).apto
+      );
+      setEntregadorId(primeiroAptoAbrir?.id || '');
+
+      const vecAssumirInicial = turnoInicial?.veiculoId
+        ? veiculos.find((v) => v.id === turnoInicial.veiculoId)
+        : turnoInicial
+        ? { tipo: '', modelo: turnoInicial.veiculoModelo, placa: turnoInicial.veiculoPlaca }
+        : undefined;
+      const primeiroAptoAssumir = entregadoresSemTurno.find(
+        (e) =>
+          e.id !== turnoInicial?.entregadorId &&
+          avaliarAptidaoRhEntregador({
+            ent: e,
+            colaboradores,
+            usuarios,
+            veiculo: vecAssumirInicial,
+            exigirCnh: Boolean(turnoInicial),
+          }).apto
+      );
+      setEntregadorAssumindoId(primeiroAptoAssumir?.id || '');
     }
   }, [isOpen]);
 
@@ -140,133 +169,124 @@ export const AberturaTurnoModal: React.FC<Props> = ({
   const entregadorAssumindoSel = entregadores.find((e) => e.id === entregadorAssumindoId);
   const colabAssumindoSel = getColaboradorDeEntregador(entregadorAssumindoSel);
 
-  const isBicicletaVeiculo = (tipo?: string, modelo?: string, placa?: string): boolean => {
-    const t = String(tipo || '').toUpperCase();
-    const m = String(modelo || '').toLowerCase();
-    const p = String(placa || '').toUpperCase();
-    return (
-      t === 'BICICLETA' ||
-      m.includes('bicicleta') ||
-      m.includes('bike') ||
-      p.startsWith('BIKE')
-    );
-  };
-
-  const isMotoVeiculo = (tipo?: string, modelo?: string): boolean => {
-    const t = String(tipo || '').toUpperCase();
-    const m = String(modelo || '').toLowerCase();
-    return (
-      t === 'MOTO' ||
-      t === 'TRICICLO' ||
-      m.includes('moto') ||
-      m.includes('fan') ||
-      m.includes('titan') ||
-      m.includes('cg') ||
-      m.includes('fazer') ||
-      m.includes('bros') ||
-      m.includes('factor') ||
-      m.includes('pcx') ||
-      m.includes('biz')
-    );
-  };
-
   const veiculoSelecionadoEhBicicleta = isBicicletaVeiculo(
     veiculoSel?.tipo,
     veiculoSel?.modelo,
     veiculoSel?.placa
   );
 
+  const hojeLocal = dataHojeLocalIso();
+
+  const avaliacoesAbertura = useMemo(() => {
+    return entregadores.map((ent) => {
+      const emTurno = entregadoresComTurnoIds.has(ent.id);
+      if (emTurno) {
+        return {
+          ent,
+          emTurno: true,
+          apto: false,
+          resumoCurto: 'Em turno',
+          motivo: `O entregador ${ent.nome} já possui um turno ativo em andamento.`,
+        };
+      }
+      const res = avaliarAptidaoRhEntregador({
+        ent,
+        colaboradores,
+        usuarios,
+        veiculo: veiculoSel,
+        exigirCnh: Boolean(veiculoSel),
+      });
+      return {
+        ent,
+        emTurno: false,
+        apto: res.apto,
+        resumoCurto: res.resumoCurto,
+        motivo: res.motivo,
+      };
+    });
+  }, [entregadores, entregadoresComTurnoIds, colaboradores, usuarios, veiculoSel]);
+
+  const entregadoresAptosAbertura = useMemo(
+    () => avaliacoesAbertura.filter((a) => a.apto),
+    [avaliacoesAbertura]
+  );
+
+  const avaliacaoSelAbertura = avaliacoesAbertura.find((a) => a.ent.id === entregadorId);
+
   // Validação do Colaborador para Abertura de Turno
   const checagemAptidaoAbertura = useMemo(() => {
-    if (!entregadorSel) return { apto: false, motivo: 'Selecione um entregador.' };
-    if (entregadoresComTurnoIds.has(entregadorSel.id)) {
-      return {
-        apto: false,
-        motivo: `O entregador ${entregadorSel.nome} já possui um turno ativo em andamento.`,
-      };
+    if (!entregadorSel) return { apto: false, motivo: 'Selecione um entregador apto.' };
+    if (avaliacaoSelAbertura) {
+      return { apto: avaliacaoSelAbertura.apto, motivo: avaliacaoSelAbertura.motivo };
     }
-    if (!colabSel) {
-      return {
-        apto: false,
-        motivo: `O entregador "${entregadorSel.nome}" não possui colaborador de RH cadastrado. Cadastre o colaborador antes de iniciar turno.`,
-      };
-    }
-    if (colabSel.status !== 'ATIVO') {
-      return {
-        apto: false,
-        motivo: `O colaborador "${colabSel.nome}" está com status "${colabSel.status}". Somente colaboradores ATIVOS podem abrir turno.`,
-      };
-    }
-    const hojeLocal = (() => {
-      const d = new Date();
-      return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
-    })();
-    if (colabSel.dataDemissao) {
-      if (colabSel.dataDemissao <= hojeLocal) {
-        return {
-          apto: false,
-          motivo: `Colaborador desligado/demitido em ${colabSel.dataDemissao}.`,
-        };
-      }
-    }
-
-    if (veiculoSel && isBicicletaVeiculo(veiculoSel.tipo, veiculoSel.modelo, veiculoSel.placa)) {
-      return { apto: true };
-    }
-
-    // CNH obrigatória para veículos motorizados
-    const cnhNum = (colabSel.cnh || entregadorSel.cnh || '').trim();
-    if (!cnhNum) {
-      return {
-        apto: false,
-        motivo: `Colaborador "${colabSel.nome}" não possui número de CNH cadastrado.`,
-      };
-    }
-    const validade = colabSel.validadeCnh || entregadorSel.validadeCnh || '';
-    if (!validade) {
-      return {
-        apto: false,
-        motivo: `Colaborador "${colabSel.nome}" não possui data de validade da CNH informada.`,
-      };
-    }
-    if (validade < hojeLocal) {
-      return {
-        apto: false,
-        motivo: `CNH do colaborador "${colabSel.nome}" está vencida desde ${validade}.`,
-      };
-    }
-
-    // Compatibilidade CNH com veículo
-    if (veiculoSel) {
-      const isMoto = isMotoVeiculo(veiculoSel.tipo, veiculoSel.modelo);
-      const cat = (colabSel.categoriaCnh || entregadorSel.categoriaCnh || '').toUpperCase();
-
-      if (isMoto && !cat.includes('A')) {
-        return {
-          apto: false,
-          motivo: `A CNH do colaborador (Cat. ${cat || 'N/A'}) não possui Categoria A exigida para moto.`,
-        };
-      }
-      if (!isMoto && !['B', 'C', 'D', 'E'].some((c) => cat.includes(c))) {
-        return {
-          apto: false,
-          motivo: `A CNH do colaborador (Cat. ${cat || 'N/A'}) não possui Categoria B para veículo de 4 rodas.`,
-        };
-      }
-    }
-
-    return { apto: true };
-  }, [entregadorSel, colabSel, veiculoSel, entregadoresComTurnoIds]);
+    return avaliarAptidaoRhEntregador({
+      ent: entregadorSel,
+      colaboradores,
+      usuarios,
+      veiculo: veiculoSel,
+      exigirCnh: Boolean(veiculoSel),
+    });
+  }, [entregadorSel, avaliacaoSelAbertura, colaboradores, usuarios, veiculoSel]);
 
   const veiculoAssumir = useMemo(
     () => (turnoSelAssumir?.veiculoId ? veiculos.find((v) => v.id === turnoSelAssumir.veiculoId) : undefined),
     [turnoSelAssumir, veiculos]
   );
 
+  const avaliacoesAssumir = useMemo(() => {
+    const vecRef =
+      veiculoAssumir ||
+      (turnoSelAssumir
+        ? { tipo: '', modelo: turnoSelAssumir.veiculoModelo, placa: turnoSelAssumir.veiculoPlaca }
+        : undefined);
+    return entregadoresSemTurno.map((ent) => {
+      if (turnoSelAssumir && ent.id === turnoSelAssumir.entregadorId) {
+        return {
+          ent,
+          apto: false,
+          resumoCurto: 'Cedente',
+          motivo: 'O entregador que vai assumir deve ser diferente do entregador atual do turno.',
+        };
+      }
+      const res = avaliarAptidaoRhEntregador({
+        ent,
+        colaboradores,
+        usuarios,
+        veiculo: vecRef,
+        exigirCnh: Boolean(turnoSelAssumir),
+      });
+      return {
+        ent,
+        apto: res.apto,
+        resumoCurto: res.resumoCurto,
+        motivo: res.motivo,
+      };
+    });
+  }, [entregadoresSemTurno, turnoSelAssumir, veiculoAssumir, colaboradores, usuarios]);
+
+  const entregadoresAptosAssumir = useMemo(
+    () => avaliacoesAssumir.filter((a) => a.apto),
+    [avaliacoesAssumir]
+  );
+
+  useEffect(() => {
+    if (!isOpen) return;
+    if (!entregadoresAptosAbertura.some((a) => a.ent.id === entregadorId)) {
+      setEntregadorId(entregadoresAptosAbertura[0]?.ent.id || '');
+    }
+  }, [isOpen, entregadoresAptosAbertura, entregadorId]);
+
+  useEffect(() => {
+    if (!isOpen) return;
+    if (!entregadoresAptosAssumir.some((a) => a.ent.id === entregadorAssumindoId)) {
+      setEntregadorAssumindoId(entregadoresAptosAssumir[0]?.ent.id || '');
+    }
+  }, [isOpen, entregadoresAptosAssumir, entregadorAssumindoId]);
+
   // Validação do Colaborador para Assumir Turno
   const checagemAptidaoAssumir = useMemo(() => {
     if (!turnoSelAssumir) return { apto: false, motivo: 'Nenhum turno ativo em andamento selecionado para assumir.' };
-    if (!entregadorAssumindoSel) return { apto: false, motivo: 'Selecione quem vai assumir o turno.' };
+    if (!entregadorAssumindoSel) return { apto: false, motivo: 'Selecione um entregador apto para assumir o turno.' };
     if (entregadorAssumindoSel.id === turnoSelAssumir.entregadorId) {
       return { apto: false, motivo: 'O entregador que vai assumir deve ser diferente do entregador atual do turno.' };
     }
@@ -276,73 +296,19 @@ export const AberturaTurnoModal: React.FC<Props> = ({
         motivo: `O entregador "${entregadorAssumindoSel.nome}" já possui outro turno aberto. Finalize o turno atual dele antes de assumir outro.`,
       };
     }
-    if (!colabAssumindoSel) {
-      return {
-        apto: false,
-        motivo: `O entregador "${entregadorAssumindoSel.nome}" não possui colaborador de RH vinculado.`,
-      };
-    }
-    if (colabAssumindoSel.status !== 'ATIVO') {
-      return {
-        apto: false,
-        motivo: `O colaborador "${colabAssumindoSel.nome}" está com status "${colabAssumindoSel.status}". Somente colaboradores ATIVOS podem assumir turno.`,
-      };
-    }
-    const hojeLocal = (() => {
-      const d = new Date();
-      return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
-    })();
-    if (colabAssumindoSel.dataDemissao && colabAssumindoSel.dataDemissao <= hojeLocal) {
-      return {
-        apto: false,
-        motivo: `Colaborador "${colabAssumindoSel.nome}" desligado/demitido em ${colabAssumindoSel.dataDemissao}.`,
-      };
-    }
-
-    const ehBike = isBicicletaVeiculo(
-      veiculoAssumir?.tipo,
-      veiculoAssumir?.modelo || turnoSelAssumir.veiculoModelo,
-      veiculoAssumir?.placa || turnoSelAssumir.veiculoPlaca
-    );
-    if (ehBike) {
-      return { apto: true };
-    }
-
-    const cnhNum = (colabAssumindoSel.cnh || entregadorAssumindoSel.cnh || '').trim();
-    if (!cnhNum) {
-      return {
-        apto: false,
-        motivo: `O colaborador "${colabAssumindoSel.nome}" não possui número de CNH cadastrado.`,
-      };
-    }
-    const validade = colabAssumindoSel.validadeCnh || entregadorAssumindoSel.validadeCnh || '';
-    if (!validade || validade < hojeLocal) {
-      return {
-        apto: false,
-        motivo: `A CNH do colaborador "${colabAssumindoSel.nome}" está vencida ou não cadastrada.`,
-      };
-    }
-
-    const isMoto = isMotoVeiculo(
-      veiculoAssumir?.tipo,
-      veiculoAssumir?.modelo || turnoSelAssumir.veiculoModelo
-    );
-    const cat = (colabAssumindoSel.categoriaCnh || entregadorAssumindoSel.categoriaCnh || '').toUpperCase();
-    if (isMoto && !cat.includes('A')) {
-      return {
-        apto: false,
-        motivo: `A CNH do substituto "${colabAssumindoSel.nome}" (Cat. ${cat || 'N/A'}) não possui Categoria A exigida para este veículo.`,
-      };
-    }
-    if (!isMoto && !['B', 'C', 'D', 'E'].some((c) => cat.includes(c))) {
-      return {
-        apto: false,
-        motivo: `A CNH do substituto "${colabAssumindoSel.nome}" (Cat. ${cat || 'N/A'}) não possui Categoria B/C/D/E exigida para este veículo.`,
-      };
-    }
-
-    return { apto: true };
-  }, [turnoSelAssumir, entregadorAssumindoSel, colabAssumindoSel, entregadoresComTurnoIds, veiculoAssumir]);
+    const vecRef = veiculoAssumir || {
+      tipo: '',
+      modelo: turnoSelAssumir.veiculoModelo,
+      placa: turnoSelAssumir.veiculoPlaca,
+    };
+    return avaliarAptidaoRhEntregador({
+      ent: entregadorAssumindoSel,
+      colaboradores,
+      usuarios,
+      veiculo: vecRef,
+      exigirCnh: true,
+    });
+  }, [turnoSelAssumir, entregadorAssumindoSel, entregadoresComTurnoIds, veiculoAssumir, colaboradores, usuarios]);
 
   // Iniciar Novo Turno
   const handleIniciarTurno = async (e: React.FormEvent) => {
@@ -517,15 +483,44 @@ export const AberturaTurnoModal: React.FC<Props> = ({
                 onChange={(e) => setEntregadorId(e.target.value)}
                 className="w-full px-3 py-2 bg-slate-50 dark:bg-slate-900 border border-slate-300 dark:border-slate-600 rounded-xl text-xs text-slate-900 dark:text-white font-medium focus:ring-2 focus:ring-blue-500"
               >
-                {entregadores.map((e) => {
-                  const emTurno = entregadoresComTurnoIds.has(e.id);
-                  return (
-                    <option key={e.id} value={e.id} disabled={emTurno}>
-                      {e.nome} {emTurno ? '🔴 (Já está com turno aberto)' : '🟢 (Disponível)'}
-                    </option>
-                  );
-                })}
+                {entregadoresAptosAbertura.length === 0 && (
+                  <option value="">
+                    {entregadoresSemTurno.length === 0
+                      ? 'Nenhum entregador disponível'
+                      : 'Nenhum entregador apto no RH/CNH para este veículo'}
+                  </option>
+                )}
+                {avaliacoesAbertura.map(({ ent, emTurno, apto, resumoCurto }) => (
+                  <option key={ent.id} value={ent.id} disabled={emTurno || !apto}>
+                    {ent.nome}{' '}
+                    {emTurno
+                      ? '🔴 (Já está com turno aberto)'
+                      : apto
+                      ? '🟢 (Disponível)'
+                      : `🔴 (${resumoCurto || 'Bloqueado no RH'})`}
+                  </option>
+                ))}
               </select>
+              {entregadoresSemTurno.length > 0 && entregadoresAptosAbertura.length === 0 && (
+                <div className="mt-2 p-2.5 rounded-xl bg-rose-50 dark:bg-rose-950/40 border border-rose-200 dark:border-rose-800 text-[11px] text-rose-800 dark:text-rose-200 space-y-1">
+                  <div className="font-bold flex items-center gap-1.5">
+                    <ShieldAlert className="w-3.5 h-3.5 text-rose-600 shrink-0" />
+                    <span>Nenhum entregador disponível está apto no RH/CNH:</span>
+                  </div>
+                  <ul className="list-disc pl-4 space-y-0.5">
+                    {avaliacoesAbertura
+                      .filter((a) => !a.emTurno && !a.apto)
+                      .map((a) => (
+                        <li key={a.ent.id}>
+                          <strong>{a.ent.nome}</strong>: {a.motivo}
+                        </li>
+                      ))}
+                  </ul>
+                  <p className="text-[10px] text-rose-700 dark:text-rose-300 pt-0.5">
+                    Regularize em <strong>Cadastros → Equipe → Colaboradores</strong>.
+                  </p>
+                </div>
+              )}
             </div>
 
             {/* Painel de Habilitação & RH do Colaborador Selecionado */}
@@ -576,7 +571,7 @@ export const AberturaTurnoModal: React.FC<Props> = ({
                             <span className="text-slate-500 dark:text-slate-400">Validade CNH: </span>
                             <strong
                               className={
-                                colabSel.validadeCnh && colabSel.validadeCnh >= new Date().toISOString().slice(0, 10)
+                                colabSel.validadeCnh && colabSel.validadeCnh >= hojeLocal
                                   ? 'text-emerald-700 dark:text-emerald-400 font-mono font-bold'
                                   : 'text-rose-600 dark:text-rose-400 font-mono font-bold'
                               }
@@ -586,7 +581,7 @@ export const AberturaTurnoModal: React.FC<Props> = ({
                                 : 'Não informada'}
                             </strong>
                           </div>
-                          {colabSel.validadeCnh && colabSel.validadeCnh < new Date().toISOString().slice(0, 10) && (
+                          {colabSel.validadeCnh && colabSel.validadeCnh < hojeLocal && (
                             <span className="text-[10px] font-black text-rose-600 bg-rose-50 px-1.5 py-0.5 rounded">
                               CNH VENCIDA
                             </span>
@@ -780,12 +775,42 @@ export const AberturaTurnoModal: React.FC<Props> = ({
                     onChange={(e) => setEntregadorAssumindoId(e.target.value)}
                     className="w-full px-3 py-2 bg-slate-50 dark:bg-slate-900 border border-slate-300 dark:border-slate-600 rounded-xl text-xs text-slate-900 dark:text-white font-medium focus:ring-2 focus:ring-blue-500"
                   >
-                    {entregadoresSemTurno.map((e) => (
-                      <option key={e.id} value={e.id}>
-                        🛵 {e.nome} (Disponível sem turno)
+                    {entregadoresAptosAssumir.length === 0 && (
+                      <option value="">
+                        {entregadoresSemTurno.length === 0
+                          ? 'Nenhum entregador sem turno disponível'
+                          : 'Nenhum entregador apto no RH/CNH para assumir este veículo'}
+                      </option>
+                    )}
+                    {avaliacoesAssumir.map(({ ent, apto, resumoCurto }) => (
+                      <option key={ent.id} value={ent.id} disabled={!apto}>
+                        🛵 {ent.nome}{' '}
+                        {apto
+                          ? '🟢 (Disponível e apto)'
+                          : `🔴 (${resumoCurto || 'Bloqueado no RH'})`}
                       </option>
                     ))}
                   </select>
+                  {entregadoresSemTurno.length > 0 && entregadoresAptosAssumir.length === 0 && (
+                    <div className="mt-2 p-2.5 rounded-xl bg-rose-50 dark:bg-rose-950/40 border border-rose-200 dark:border-rose-800 text-[11px] text-rose-800 dark:text-rose-200 space-y-1">
+                      <div className="font-bold flex items-center gap-1.5">
+                        <ShieldAlert className="w-3.5 h-3.5 text-rose-600 shrink-0" />
+                        <span>Nenhum entregador disponível está apto no RH/CNH para assumir este turno:</span>
+                      </div>
+                      <ul className="list-disc pl-4 space-y-0.5">
+                        {avaliacoesAssumir
+                          .filter((a) => !a.apto)
+                          .map((a) => (
+                            <li key={a.ent.id}>
+                              <strong>{a.ent.nome}</strong>: {a.motivo}
+                            </li>
+                          ))}
+                      </ul>
+                      <p className="text-[10px] text-rose-700 dark:text-rose-300 pt-0.5">
+                        Regularize em <strong>Cadastros → Equipe → Colaboradores</strong>.
+                      </p>
+                    </div>
+                  )}
                 </div>
 
                 {/* Conferência do Novo Entregador */}
@@ -812,7 +837,7 @@ export const AberturaTurnoModal: React.FC<Props> = ({
                           Validade:{' '}
                           <strong
                             className={
-                              colabAssumindoSel.validadeCnh && colabAssumindoSel.validadeCnh >= new Date().toISOString().slice(0, 10)
+                              colabAssumindoSel.validadeCnh && colabAssumindoSel.validadeCnh >= hojeLocal
                                 ? 'text-emerald-700 font-mono'
                                 : 'text-rose-600 font-mono'
                             }

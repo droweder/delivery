@@ -466,7 +466,7 @@ export default function App() {
         fetch('/api/usuarios', { headers }),
         fetch('/api/empresas', { headers }),
         temFrota ? fetch('/api/veiculos', { headers }) : Promise.resolve(null),
-        temFrota ? fetch('/api/colaboradores', { headers }) : Promise.resolve(null),
+        (temFrota || temDelivery) ? fetch('/api/colaboradores', { headers }) : Promise.resolve(null),
         temFrota ? fetch('/api/turnos/historico', { headers }) : Promise.resolve(null),
         temProducao ? fetch('/api/producao/ordens', { headers }) : Promise.resolve(null),
       ]);
@@ -999,7 +999,16 @@ export default function App() {
     await carregarDadosServidor();
   };
 
-  const handleSalvarColaborador = async (colaborador: Partial<Colaborador>) => {
+  const handleSalvarColaborador = async (
+    colaborador: Partial<Colaborador> & {
+      entregadorIdParaVincular?: string;
+      veiculo?: string;
+      placa?: string;
+      capacidadeP13?: number;
+      capacidadeP20l?: number;
+      capacidadeP45?: number;
+    }
+  ): Promise<Colaborador> => {
     const isEdicao = Boolean(colaborador.id);
     const url = isEdicao ? `/api/colaboradores/${colaborador.id}` : '/api/colaboradores';
     const method = isEdicao ? 'PUT' : 'POST';
@@ -1013,7 +1022,9 @@ export default function App() {
       const err = await res.json();
       throw new Error(err.error || 'Erro ao salvar colaborador');
     }
+    const salvo = (await res.json()) as Colaborador;
     await carregarDadosServidor();
+    return salvo;
   };
 
   const handleExcluirColaborador = async (id: string, excluirUsuario?: boolean) => {
@@ -1245,6 +1256,8 @@ export default function App() {
           bairros={bairros}
           entregadores={entregadores}
           clientes={clientes}
+          usuarioLogado={usuarioLogado}
+          empresa={empresaAtual}
           onPedidoAtualizado={carregarDadosServidor}
           onVisualizarComanda={(p) => setPedidoComandaModal(p)}
         />
@@ -1257,6 +1270,8 @@ export default function App() {
           pedidos={pedidos}
           entregadores={entregadores}
           turnos={turnos}
+          colaboradores={colaboradores}
+          usuarios={usuarios}
           usuarioLogado={usuarioLogado}
           activeTab={tabActiveProp}
           setActiveTab={openOrFocusTab}
